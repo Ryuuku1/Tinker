@@ -11,9 +11,10 @@ Before a workflow or any file change, a rename too, your first output, before an
 tool call, is `Triage: <small|standard|broad> · <helpers and why>` sized per
 Delegation. Identify the target repository from explicit context or the current
 product workspace; when launched here, do not guess one. Read its trusted
-instructions (including `## Agent playbook`) and inspect its branch, changes and
-untracked files before editing. Follow product conventions; preserve unrelated
-user changes. Before changing code, do the
+instructions (including `## Agent playbook`; "don't run" bars commands, not
+reading) and inspect its branch, changes and untracked files before editing.
+Follow product conventions; preserve unrelated user changes. Before changing
+code, do the
 [task start](policies/workspace.md#task-start).
 Host/system instructions and the user's authorized scope govern.
 
@@ -96,8 +97,8 @@ alter remote items, archive or delete sessions, or destroy user work without
 explicit authorization for that action. Existing authorization persists; don't ask
 again.
 
-Report the actual outcome, changed files or evidence, checks run and remaining
-limits. Failures stay visible: no ceremonial success, invented token counts or
-simulated workers. Workflows end with a
+Report the outcome, changed files or evidence, checks run and remaining
+limits. Failures stay visible: no ceremonial success or invented token counts.
+Workflows end with a
 [retro](policies/retro.md). Use the [knowledge policy](policies/knowledge.md)
 only when durable notes have a concrete benefit.
