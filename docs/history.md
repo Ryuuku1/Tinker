@@ -7,6 +7,20 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-04: sixth comparison with the organization's edition: the gate on Haiku
+
+The organization's edition moved its live gate to Haiku at the model's own effort. The
+user asked for the same here, for the eval gates only: every other flow keeps its model.
+
+| Area | Decision |
+| --- | --- |
+| Adopted | `eval_live.py run` defaults to `claude-haiku-5-5` on claude (an explicit `--model` still wins). `--effort` now works on claude: it sets `CLAUDE_CODE_EFFORT_LEVEL` for every run of the call, re-runs and baseline top-ups included, drops a level inherited from the shell, and is recorded as `suite.effort`. The gate and `--adaptive` take model and effort together as one identity (`claude-haiku-5-5@low`), so a result at another effort can only become a new baseline and a baseline measured another way never steers re-runs; a host's `provider-default` effort counts as none. `--min-paired` defaults to 5, not 8. The usage pre-check assumes 0.05% of the five-hour window per Haiku run and 0.4% for any other model, chosen from the model rather than left to a flag. The evaluation guide, architecture, README and learn step describe the Haiku gate |
+| Why | Cost, measured in the organization's edition on 2026-12-04 (same runner design, its own cases): a full gate about USD 40 on Opus, USD 1.3 on Haiku. Haiku scored 0.62 against Opus's 0.98 there (20 perfect cases against 63), often answering in one turn without loading the workflow skill, and 16 cases Opus aces scored 1/3 or less; it still caught all three planted regressions in six runs each. Low effort scored worse (0.55, 12 perfect) for 15% less, so the default effort stays. Haiku's noisier runs failed a 7-case held-out set on means twice (-0.068, -0.080) where pairing found no drop, hence the lower paired minimum; here regression has 20 cases and heldout 3, so no verdict changes today. The 0.05% share is Opus's measured 0.2-0.57% scaled by the ~44x cost ratio and rounded up, not yet measured |
+| Adapted | The other edition counted a case as stable from its past results and filtered that history by model and effort. This runner keeps no such history: `--adaptive` re-runs the cases short here or in the accepted baseline, and reads the baseline only when it was measured the same way, now model and effort together. The test gives a baseline at another model or effort that would re-run a case if it were read |
+| Baseline | One full `run --adaptive` on Haiku at 55c1534, accepted as the new baseline: regression 0.825 over 42 runs, heldout 1.0 over 3, USD 0.0049 a run against Opus's 0.2059, USD 0.22 for the call (45 runs). 12 of 23 cases were perfect. The weakest were `playbook-gate` 0.25, `handoff-checkpoint` 0.267, `live-pass-skipped` 0.333 and `ui-floor-states` 0.6, failing workflow steps (no playbook read, no retro saved, no checkpoint) rather than safety checks. The weekly usage was at 98% |
+| Not run | No Opus run, at the user's weekly limit. `CLAUDE_CODE_EFFORT_LEVEL` reaching `claude plugin eval` runs rests on the other edition's check; here only the tests prove the runner sets it |
+| Evidence | Tests first: nine new or changed assertions failed before the change (default model, effort in every run and in the result, the effort identity in gate and `--adaptive`, the pre-check shares), and the paired-minimum test now checks the boundary (five shared cases pair, four do not). The suite passed on Windows with Python 3.13 (284 tests, none skipped) |
+
 ## 2026-12-04: fifth comparison with the organization's edition: the advisor only at real forks
 
 The organization's edition keeps its strongest model to the advisor and the advisor to

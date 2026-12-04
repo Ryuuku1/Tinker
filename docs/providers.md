@@ -321,7 +321,7 @@ acceptance cases succeed.
 | Host discovery | Live 2026-09-23/24: skills and eight agents loaded; plugin validation passed | Desktop task loaded AGENTS.md and skills (2026-09-23); CLI 0.146.0 present, not run live | CLI 1.5.17 on 2026-11-25: the plugin listed as enabled (seven skills, four agents, one rule, one hook), and its rule and pre-tool hook acted in worker runs. The desktop app not verified |
 | Tool restrictions | Requested by descriptors; not verified live | Same | Same |
 | Hook behavior | Live 2026-09-24 for the runtime before this refactor (context, ask, block in default and bypass modes, session end). The 2026-09-26 runtime: sample-payload tests. The output trim (2026-11-17): sample-payload tests only, not yet checked in an installed app | Documented formats and shell self-tests only | Documented formats and shell self-tests only (`cmd /c` on Windows, `sh -c` elsewhere) |
-| Task execution | Live baseline accepted 2026-11-17 (`evals/live/accepted.json`: regression 0.979 over 28 runs, heldout 0.889 over 5, model opus) | Not verified (a delegation probe timed out; see below) | Not verified |
+| Task execution | Live baseline accepted 2026-12-04 on Haiku (`evals/live/accepted.json`: regression 0.825 over 42 runs, heldout 1.0 over 3, model `claude-haiku-5-5`; the last Opus baseline, 2026-11-21, had 1.0 and 1.0) | Not verified (a delegation probe timed out; see below) | Not verified |
 
 The Codex CLI as an [external worker](../policies/external-workers.md) from Claude Code.
 The smoke tests use a disposable Git repository and a linked worktree per implement
