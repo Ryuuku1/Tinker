@@ -34,10 +34,10 @@ graph request, a justified broad topology question, or task start under
   [artifacts](.agents/skills/tinker-artifacts/SKILL.md).
 - Status, schedules, learn, eval, playbook drafts and `/tinker` forms: [front door](.agents/skills/tinker/SKILL.md).
 - Research, testing or delivery alone: only that phase (research per the
-  [Researcher](roles/researcher.md) charter), with no unrelated implementation phases.
+  [Researcher](roles/researcher.md) charter).
 
 An addressed role ("Designer, ...") selects that expertise: a native specialist
-when available, else say the Lead applies it; no command is required. Substantial
+when available, else say the Lead applies it. Substantial
 or delegated work keeps the [workspace](policies/workspace.md) checkpoint; no
 ceremonial stage approvals.
 
@@ -75,10 +75,14 @@ spawning**. The Lead integrates results and owns the final answer.
 Before delegation read [delegation policy](policies/delegation.md), then only the
 selected charter: [Engineer](roles/engineer.md), [Reviewer](roles/reviewer.md),
 [Researcher](roles/researcher.md) or the cheap search-only [Explorer](roles/explorer.md).
-Product, design, writing, testing and delivery expertise lives in the workflows.
 Missing capability or quota means transparent Lead execution; never simulate
-teammate dialogue or call role switching independent review. A worker is not a
-contribution until its actual result returns and is checked.
+teammate dialogue or call role switching independent review.
+
+[Advisor](policies/delegation.md#advisor): the strongest tier runs only as the
+advisor (a Fable chat's Triage line suggests `/model opus`). Call it early, once
+per task, only when options still compete after the evidence or before an
+irreversible step; never for small work, as a closing check, or from a helper or
+spawned session.
 
 ## Boundaries and completion
 

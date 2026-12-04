@@ -31,6 +31,25 @@ spans independent areas or repositories. Recount aloud only when the work change
   when a new independent piece appears. Several specialists may contribute in
   sequence. The host's concurrency limit and any limit the user states apply.
 
+## Advisor
+
+Where the host offers an advisor, a stronger model that rereads the whole
+transcript, uncached, on every call, the strongest model tier runs only there:
+never as the chat's model or a helper's. On Claude that tier is Fable; a chat that
+starts on it suggests `/model opus` in its Triage line.
+
+- Consult it only at a real fork: after gathering evidence two causes or options
+  still compete, or an irreversible step is next. Call it early, while the
+  transcript is short.
+- One call per task; a second only when new evidence contradicts the first answer.
+- Never for a small task, never as a closing check, never from a helper or from a
+  session another session started.
+- Primary evidence outranks it: a file, a test result or a source that
+  contradicts its answer wins, and the report says so.
+- Helpers never call it; they report open doubts to the Lead. On Claude, Tinker's
+  helper descriptors run on Opus (the Explorer on Haiku). When the chat runs Fable,
+  give any other helper Opus and fork none, since a fork keeps the chat's model.
+
 ## Running helpers
 
 Reuse a worker when its context remains useful. Do not spawn a replacement for a timed-out

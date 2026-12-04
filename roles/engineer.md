@@ -26,4 +26,5 @@ Acquire writing ownership of your assigned working tree before editing or runnin
 writing commands; nobody else writes there meanwhile. Operate within explicit paths and permissions.
 Return actual changes,
 verification and unresolved risks. Do not spawn workers or claim completion from
-intent alone. The Lead integrates the result and answers the user.
+intent alone. Never call the advisor; report open doubts to the Lead. The Lead
+integrates the result and answers the user.

@@ -126,9 +126,13 @@ class PackageTests(unittest.TestCase):
                 if path.is_file() and "worktrees" not in path.relative_to(ROOT).parts and not third_party(path):
                     text = path.read_text(encoding="utf-8")
                     self.assertNotRegex(text, r"(?i)(?:(?<![a-z])[A-Z]:[\\/]|file:///|/Users/|/home/\w+/)")
-                    if path.relative_to(ROOT).as_posix() == ".claude/agents/tinker-explorer.md":
-                        # the one cost hint: the search-only Explorer (tier: light) runs on Claude's small model
-                        self.assertEqual(re.findall(r"(?im)^\s*model\s*[:=].*$", text), ["model: haiku"])
+                    rel = path.relative_to(ROOT).as_posix()
+                    if rel.startswith(".claude/agents/tinker-"):
+                        # two cost guards: the search-only Explorer (tier: light) runs on Claude's small model, and
+                        # every other helper on Opus, so none inherits a Fable chat's model
+                        light = rel == ".claude/agents/tinker-explorer.md"
+                        self.assertEqual(re.findall(r"(?im)^\s*model\s*[:=].*$", text),
+                                         ["model: haiku" if light else "model: opus"], rel)
                         continue
                     self.assertNotRegex(text, r"(?im)^\s*model\s*[:=]")
 

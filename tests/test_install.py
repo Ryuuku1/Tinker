@@ -175,7 +175,7 @@ class RenderTests(InstallCase):
         self.assertIn("model: haiku\neffort: low\n", explorer)  # the light tier's cost hint, Claude only
         self.assertNotIn("AGENTS.md", explorer)  # and a charter-only brief,
         self.assertIn("omitClaudeMd: true\n", explorer)  # without the CLAUDE.md that would import the Lead charter
-        self.assertNotIn("model:", reviewer)
+        self.assertIn("model: opus\n", reviewer)  # a helper never inherits a Fable chat's model
         agents = sorted((self.home / ".codex" / "agents").glob("tinker-*.toml"))
         self.assertEqual(len(agents), 4)
         import tomllib

@@ -7,6 +7,24 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-04: fifth comparison with the organization's edition: the advisor only at real forks
+
+The organization's edition keeps its strongest model to the advisor and the advisor to
+real forks. Its user asked for the same principle here, adapted to this edition's
+files and budgets; no text was copied.
+
+| Area | Decision |
+| --- | --- |
+| Cause | Measured 2026-12-04 from the local Claude Code transcripts of the last 14 days: an advisor call rereads the whole transcript uncached, on average about 177k input and 10.7k output tokens, some $1.85 at list price (Fable: $8 in, $40 out per million tokens). In this checkout's project folder Fable ran as the chat model for 1,146 requests (287M input tokens) and as the helper model for 399 (67M), since helpers inherit the chat's model; the advisor was called 76 times from main chats and 53 times from helpers |
+| Advisor rule | Adopted, short in [AGENTS.md](../AGENTS.md) and in full in the [delegation policy](../policies/delegation.md#advisor): the strongest model tier runs only as the advisor; consult it only at a real fork (after gathering evidence two causes or options still compete, or an irreversible step is next), early, once per task, a second time only when new evidence contradicts the first answer; never for a small task, as a closing check, from a helper or from a session another session started; primary evidence outranks it. The wording is provider-neutral, since Codex and Antigravity have no Fable. To fit the 6000-byte budget the charter dropped four clauses that repeat nearby text: "expertise lives in the workflows" (the routing list), "a worker is not a contribution until ..." (the evidence rule, "no simulated workers" and the policy's checks), "no command is required" and "with no unrelated implementation phases" ("only that phase") |
+| Helper model | Changed for Claude only: every helper descriptor but the Explorer runs on `opus` (written by the installer, drift-tested); the Explorer stays on `haiku`, and Codex and Antigravity keep their provider defaults. Reason: a pin holds where a prose rule depends on a Fable chat remembering it, and helpers inherited Fable for 399 requests in 14 days. This narrows the 2026-11-17 "provider defaults, except the Explorer" decision. Built-in helper types and forks are not Tinker descriptors, so the policy gives them Opus in prose and forks none from a Fable chat (a fork keeps the chat's model) |
+| No advisor in helpers | Prose in all four charters ("Never call the advisor; report open doubts to the Lead"): `disallowedTools: advisor` in an agent's front matter left the tool in the helper (probed 2026-12-04, Claude Code 2.1.331) |
+| Triage | A chat that starts on Fable suggests `/model opus` in its Triage line |
+| Usage report | `usage_report.py` counts advisor calls, until now invisible: they are recorded only in `message.usage.iterations[]` entries of type `advisor_message`, with their own model and tokens, and the top-level usage leaves them out. Each response counts once (it repeats on every content block), priced at the advisor model's family; a cache line splits main and helper calls and lists the advisor models by id, so a `claude-fable-5-1` call shows. The workflow table's cost includes them, its token columns do not. On this machine's last 14 days: 669 calls (583 main, 86 helper), $1,217.56, 171k input per call, all on `claude-fable-5-2` |
+| Advisor pin | Documented in [providers](providers.md#claude-code) and the README: `"advisorModel": "claude-fable-5-2"` in the user's Claude Code settings (the full id is accepted; the `fable` alias resolved to `claude-fable-5-1` on Claude Code 2.1.311). The user's settings are theirs; nothing here writes them |
+| Not adopted | The other edition's wording, its placement in its own `CLAUDE.md`, and a per-size model table: the charter's "provider defaults, never a model matrix" stands beside the two Claude helper pins |
+| Evidence | The new usage test failed first (no `advisor` key) and passed after the change. The suite passed on Windows with Python 3.13 (281 tests, none skipped). The live gate was not run: the [learning policy](../policies/learning.md) requires it for a learn pass's edits, not for a port the user asked for, and no live case measures advisor calls or a helper's model. A full adaptive gate cost $5.02 for 29 runs on 2026-11-19 |
+
 ## 2026-11-25: Antigravity as an external worker, pinned to the user's model
 
 Decision: the Antigravity CLI joins the external-worker recipe on the same terms as

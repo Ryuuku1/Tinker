@@ -70,8 +70,10 @@ TOOLS = {
 }
 # A role's optional `tier: light` marks a search-only helper: Claude runs it on its small model at low effort, and every
 # host gives it only its own charter (on Claude also without CLAUDE.md, which would load the Lead charter), so a lookup
-# costs a fraction of a full specialist. A cost hint, not a model matrix.
+# costs a fraction of a full specialist. Every other Claude helper runs on Opus, so none inherits a Fable chat's model:
+# Fable runs only as the advisor. Codex and Antigravity keep their provider defaults. Cost guards, not a model matrix.
 TIERS = {"light": {"claude": "model: haiku\neffort: low\nomitClaudeMd: true\n"}}
+CLAUDE_HELPER_MODEL = "model: opus\n"
 FINAL = {"read": "Read/search and return findings only; the Lead saves any requested artifact.",
          "write": "Edit or execute writing commands only while explicitly holding sole writing ownership."}
 # The third-party skills policies/frontend-design.md and policies/engineering-skills.md route work to, pinned to the
@@ -122,7 +124,7 @@ def instructions(role, access, where, tier=None):
 
 
 def claude_agent(name, fields, body):
-    tier = TIERS[fields["tier"]]["claude"] if fields.get("tier") else ""
+    tier = TIERS[fields["tier"]]["claude"] if fields.get("tier") else CLAUDE_HELPER_MODEL
     return (f"---\nname: {name}\ndescription: {json.dumps(fields['description'])}\n"
             f"tools: {TOOLS[fields['access']]['claude']}\n{tier}---\n\n{body}\n")
 

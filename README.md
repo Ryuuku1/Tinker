@@ -259,8 +259,9 @@ bypass mode. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,
-rebuilds after it expired, compactions, a new chat's first request per folder and the
-helpers' share; `--cache-detail` adds the rest.
+rebuilds after it expired, compactions, a new chat's first request per folder, the
+helpers' share and the advisor's calls (main and helper, priced at the advisor's own
+model); `--cache-detail` adds the rest.
 
 ## Use it
 
@@ -319,7 +320,10 @@ stay with the Lead. UI work also follows [frontend design](policies/frontend-des
 before the first edit, the design skills it picks, an anti-generic floor and screenshot evidence. Unavailable helpers mean transparent Lead
 work; role switching is never presented as independent review. The Explorer is the
 one cost-tiered helper: in Claude Code it runs on the small model at low effort with
-only its own charter (no `CLAUDE.md`); everything else uses your session's model.
+only its own charter (no `CLAUDE.md`); the other helpers run on Opus, so none inherits
+a Fable chat's model. Fable runs only as the advisor, called at real forks
+([delegation](policies/delegation.md#advisor)); pin it with
+`"advisorModel": "claude-fable-5-2"` in your Claude Code user settings.
 
 From Claude Code, the Codex CLI joins as an [external worker](policies/external-workers.md)
 only when you ask in plain words, in any language: "consult Codex" for one read-only

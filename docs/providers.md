@@ -54,9 +54,21 @@ Reader roles allow only Read, Grep and Glob; they have no web tools, so research
 that needs current documentation uses sources the Lead collects. Writers also allow
 Edit, Write and Bash, constrained by parent permissions and sole-writer assignment.
 No helper descriptor receives Agent, external MCP tools, personal memory or hooks.
-The one model setting is a cost hint: the search-only Explorer (`tier: light` in its
-charter) runs on `haiku` and reads only its own charter; every other descriptor uses
-the session's model. Installed session hooks still run for helper tool calls.
+Two model settings, both cost guards: the search-only Explorer (`tier: light` in its
+charter) runs on `haiku` and reads only its own charter; every other descriptor runs
+on `opus`, so no helper inherits a Fable chat's model. Installed session hooks still
+run for helper tool calls.
+
+The advisor tool runs a stronger model that rereads the whole transcript, uncached,
+on every call; the [delegation policy](../policies/delegation.md#advisor) keeps it to
+real forks and keeps Fable there alone. Pin its model in your own
+`~/.claude/settings.json` with `"advisorModel": "claude-fable-5-2"`: the full id is
+accepted, while the `fable` alias resolved to `claude-fable-5-1` on Claude Code
+2.1.311. Helpers cannot be barred from it by descriptor: `disallowedTools: advisor`
+in an agent's front matter left the tool in a helper (probed 2026-12-04, Claude Code
+2.1.331), so the helper charters forbid it in prose. Its calls are recorded only in
+each response's `message.usage.iterations[]` entries of type `advisor_message`, with
+their own model and tokens; `scripts/usage_report.py` counts and prices them.
 
 Chats opened in this checkout also load `.claude/settings.json`: deny rules for
 destructive Git through both the Bash and PowerShell tools (force or mirror pushes,
