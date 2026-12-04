@@ -8,7 +8,8 @@ tool call or slash command naming tinker); a plain tinker is the front door; any
 table counts every request in those files, so a chat that began before the window counts in full. The cache lines count
 only requests made inside the window, by request time, each response once across all files: the share read from the
 prompt cache, the cost split, rebuilds after the cache expired, compactions, the first request of a new chat per project
-folder and the helpers' share. Costs are estimates at API list prices (PRICES_AS_OF) and are comparable between weeks
+folder, the helpers' share and the advisor's calls (main and helper, each response once, priced at the advisor's own
+model; the workflow table's cost includes them, its token columns do not). Costs are estimates at API list prices (PRICES_AS_OF) and are comparable between weeks
 and workflows, not with an invoice.
 Codex: rollout files, last cumulative token total per session, tokens only. Antigravity is not supported. Message
 content is never printed. Standard library only.
@@ -74,6 +75,14 @@ def claude_usage(raw):
     write = number(raw.get("cache_creation_input_tokens")) or one_hour + five_minutes
     return {"input": number(raw.get("input_tokens")), "output": number(raw.get("output_tokens")),
             "cache_read": number(raw.get("cache_read_input_tokens")), "cache_write": write, "cache_write_1h": one_hour}
+
+
+def advisor_calls(raw):
+    """[(model, usage)] of the advisor calls in one response: `iterations` entries of type advisor_message, with their
+    own model; the top-level usage leaves them out."""
+    found = raw.get("iterations")
+    return [(item.get("model"), claude_usage(item)) for item in found
+            if isinstance(item, dict) and item.get("type") == "advisor_message"] if isinstance(found, list) else []
 
 
 def read_jsonl(path):
@@ -142,11 +151,12 @@ def read_claude_session(files, session):
             session["requests"] += 1
             for field in FIELDS:
                 session[field] += usage[field]
-            cost = request_cost(message.get("model"), usage)
-            if cost is None:
-                session["unpriced"].add(str(message.get("model") or "unknown"))
-            else:
-                session["cost"] += cost
+            for model, part in [(message.get("model"), usage), *advisor_calls(message["usage"])]:
+                cost = request_cost(model, part)
+                if cost is None:
+                    session["unpriced"].add(str(model or "unknown"))
+                else:
+                    session["cost"] += cost
 
 
 def recent(directory, pattern, days):
@@ -207,7 +217,7 @@ def cache_threads(path, helper):
             old["usage"]["output"] = max(old["usage"]["output"], usage["output"])
         else:
             requests[message["id"]] = {"id": message["id"], "start": when, "end": when, "model": message.get("model"),
-                                       "tools": tools, "usage": usage}
+                                       "tools": tools, "usage": usage, "advisor": advisor_calls(message["usage"])}
     return [(side, sorted(reqs.values(), key=lambda r: r["start"])) for (side, _), reqs in threads.items()]
 
 
@@ -236,6 +246,7 @@ def cache_lines(directory, days):
             "usd": dict.fromkeys(("input", "read", "write", "output"), 0.0)}
     rebuilds, compactions = [0, 0.0], [0, 0.0]
     helpers = {"threads": 0, "requests": 0, "usd": 0.0, "families": {}}
+    advisor = {"main": 0, "helpers": 0, "input": 0, "output": 0, "usd": 0.0, "models": {}}
     # the oldest file owns a response, so history copied into a resumed chat counts once
     for path in sorted(recent(directory, "*.jsonl", days), key=lambda found: (mtime(found), str(found))):
         parts = path.relative_to(directory).parts
@@ -251,6 +262,13 @@ def cache_lines(directory, days):
                 ttl = 60 if usage["cache_write_1h"] else 5 if usage["cache_write"] else ttl
                 counted = fresh and r["start"] >= since
                 cost = cost_parts(r["model"], usage) or dict.fromkeys(main["usd"], 0.0)
+                for model, part in r["advisor"] if counted else ():
+                    advisor["helpers" if side else "main"] += 1
+                    advisor["input"] += part["input"] + part["cache_read"] + part["cache_write"]
+                    advisor["output"] += part["output"]
+                    advisor["usd"] += request_cost(model, part) or 0.0
+                    name = str(model or "unknown")
+                    advisor["models"][name] = advisor["models"].get(name, 0) + 1
                 if counted and side:
                     helpers["requests"] += 1
                     helpers["usd"] += sum(cost.values())
@@ -296,7 +314,10 @@ def cache_lines(directory, days):
                                         sorted(folders.items(), key=lambda item: (-len(item[1]), item[0]))]},
         "helpers": {"threads": helpers["threads"], "requests": helpers["requests"], "est_usd": round(helpers["usd"], 4),
                     "share_of_usd": round(helpers["usd"] / ((main_usd + helpers["usd"]) or 1), 4),
-                    "requests_by_family": dict(sorted(helpers["families"].items()))}}
+                    "requests_by_family": dict(sorted(helpers["families"].items()))},
+        "advisor": {"calls": advisor["main"] + advisor["helpers"], "main": advisor["main"], "helpers": advisor["helpers"],
+                    "input": advisor["input"], "output": advisor["output"], "est_usd": round(advisor["usd"], 4),
+                    "calls_by_model": dict(sorted(advisor["models"].items()))}}
 
 
 def codex_text(payload):
@@ -403,6 +424,11 @@ def render_cache(cache, detail):
             + (", ".join(f"{f['folder']} {f['median'] / 1000:.0f}k ({f['chats']})" for f in folders[:3]) or "none"),
             f"  helpers: {helpers['share_of_usd']:.0%} of the cost; requests by family: "
             + (", ".join(f"{name} {count / (helpers['requests'] or 1):.0%}" for name, count in families) or "none")]
+    advisor = cache["advisor"]
+    if advisor["calls"]:
+        out.append(f"  advisor: {advisor['calls']} calls (main {advisor['main']}, helpers {advisor['helpers']}), "
+                   f"${advisor['est_usd']:,.2f}, {advisor['input'] / advisor['calls'] / 1000:.0f}k input per call; "
+                   + ", ".join(f"{model} {count}" for model, count in advisor["calls_by_model"].items()))
     if detail:
         shares = main["tool_call_shares"]
         out.append(f"  tool calls per request: none {shares['none']:.0%}, one {shares['one']:.0%}, two or more "

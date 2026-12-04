@@ -43,6 +43,17 @@ def opus(message_id, minutes, read=0, written=0, tools=0, output=1_000):
                                                                           "ephemeral_5m_input_tokens": 0})
 
 
+def with_advisor(entry, model="claude-fable-5-2", input_tokens=100_000, output_tokens=10_000):
+    """The entry with one advisor call, recorded as Claude Code does: an advisor_message iteration with its own model,
+    left out of the top-level usage."""
+    entry["message"]["usage"]["iterations"] = [
+        {"type": "message", "input_tokens": 2, "output_tokens": 100},
+        {"type": "advisor_message", "model": model, "input_tokens": input_tokens, "output_tokens": output_tokens,
+         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        {"type": "message", "input_tokens": 2, "output_tokens": 200}]
+    return entry
+
+
 def skill_call(name):
     return [{"type": "tool_use", "name": "Skill", "input": {"skill": name}}]
 
@@ -199,6 +210,30 @@ class UsageReportTests(unittest.TestCase):
         self.assertLessEqual(len(block), 6)
         _, detail = run("--cache-detail")
         self.assertGreater(len(detail), len(block))
+
+    def test_advisor_calls_count_once_per_response_at_their_own_model_split_by_side(self):
+        advised = with_advisor(opus("m1", 0, written=50_000, tools=1))
+        # the response repeats on every content block, each row carrying the same iterations
+        self.write(self.project / "s1.jsonl", [advised, advised, opus("m2", 1, read=50_000)])
+        self.write(self.project / "s1" / "subagents" / "agent-a.jsonl", [with_advisor(
+            assistant("h1", "h1", model="claude-opus-5-5", timestamp=at(2)), model="claude-fable-5-1",
+            input_tokens=50_000, output_tokens=0)])
+        report = usage_report.build_report(7, self.claude, self.codex)
+        cache = report["hosts"][0]["cache"]
+        advisor = cache["advisor"]
+        self.assertEqual((advisor["calls"], advisor["main"], advisor["helpers"]), (2, 1, 1))
+        self.assertEqual((advisor["input"], advisor["output"]), (150_000, 10_000))
+        # fable: 100k in at $8 + 10k out at $40, then 50k in
+        self.assertAlmostEqual(advisor["est_usd"], 0.80 + 0.40 + 0.40)
+        self.assertEqual(advisor["calls_by_model"], {"claude-fable-5-1": 1, "claude-fable-5-2": 1})
+        self.assertAlmostEqual(cache["main"]["est_usd"], 0.42 + 0.03)  # the chat's own cost, without the advisor
+        row = report["hosts"][0]["workflows"][0]
+        self.assertEqual(row["requests"], 3)  # an advisor call is part of its response, not a request of its own
+        self.assertAlmostEqual(row["est_usd"], 0.42 + 0.03 + 0.00014 + 1.60, places=4)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            usage_report.main(["--claude-dir", str(self.claude), "--codex-dir", str(self.codex)])
+        self.assertIn("advisor: 2 calls (main 1, helpers 1)", out.getvalue())
 
     def test_days_window_uses_file_modification_time(self):
         old = self.write(self.project / "old.jsonl", [assistant("m1", "r1")])
