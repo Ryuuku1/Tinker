@@ -7,6 +7,18 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-04: one collapsed case fails the gate
+
+The organization's edition found that its gate passed a single-case regression; the
+user asked for the same fix here.
+
+| Area | Decision |
+| --- | --- |
+| Adopted | `run` re-runs a case whose mean fell 0.67 or more below a baseline measured the same way (model and effort, judge, adaptive mode; same `case.yaml`), pooled with any `baselineTopUp`, until it has six runs, plugin arm only, after any `--adaptive` re-runs and top-ups, and lists it under `collapse.rechecked` (`--collapse-drop`; 0 turns it off). `gate` fails a set on one shared case still 0.5 or more below its baseline over six or more runs, paired or not: `FAIL: case`, named with both means and the run count (`--case-drop`, `--case-min-runs`). With fewer runs the case stays a listed drop |
+| Why | There, one case falling from 1.0 to 0 moved a 63-case set by 0.016, under its noise margin (about 0.03 between two Haiku runs of one tree), so the paired bound passed it and the gate only listed it as a drop. Here regression has 20 cases: such a case moves the set by 0.05, and a paired bound over 20 cases still passes it. Two Haiku runs of one tree there moved no case by 0.67, so the re-runs are rare |
+| Adapted | The other edition runs a collapsed case three more times, which lands on six because it runs a case that fell short three times. Here a case runs once unless `--adaptive` adds two, so the re-runs fill up to six: three after `--adaptive`, five without |
+| Evidence | New tests: a case collapsed over six runs fails its set while the same result passes with `--case-min-runs 7`, and a collapsed case runs again with `--ablation none` to six runs, plain and `--adaptive`, while a smaller drop, a baseline at another effort or `--collapse-drop 0` starts nothing more. The suite passed on Windows with Python 3.13 (286 tests) |
+
 ## 2026-12-04: sixth comparison with the organization's edition: the gate on Haiku
 
 The organization's edition moved its live gate to Haiku at the model's own effort. The

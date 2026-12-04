@@ -34,7 +34,8 @@ needs the `claude` CLI; see the [evaluation guide](../evals/README.md).
    a workflow detail is worth a few Opus runs of its cases, branch against base, when the
    week allows. When a set shares at least five unchanged cases with the baseline, the gate compares
    them case by case with a 95% bound, so one flaky case does not fail it while a broad
-   slide does; new or changed cases are listed, not gated. Graders are judged by one
+   slide does, and so does one case still 0.5 or more below its baseline over six runs
+   (the runner re-runs a case that collapsed); new or changed cases are listed, not gated. Graders are judged by one
    pinned model: a result judged by another only becomes a new baseline (`--accept`),
    after the user confirms that run's cost. With `--adaptive`, a case that falls short on either side
    ends with the same number of runs on both, measuring the baseline again at its own

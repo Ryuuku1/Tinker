@@ -19,11 +19,17 @@ run   Snapshots this checkout once (tracked and untracked files, never ignored o
       won't fit, at --percent-per-run of the window each; --force skips the check.
       Graders are judged by one pinned model (--judge-model, default an exact Haiku id), recorded in the result, so
       an alias moving to a new release never shifts the scores the gate compares.
+      Every run then checks each case against the accepted baseline measured the same way (model and effort, judge,
+      --adaptive or not) with the same case.yaml: a case whose mean fell --collapse-drop (0.67) or more below the
+      baseline's runs again from the same snapshot until it has CASE_MIN_RUNS (6) runs, plugin arm only, recorded as
+      collapse.rechecked, so the gate can fail it on its own.
 gate  Compares a result with evals/live/accepted.json per set (regression, heldout), averaging per case and pooling
       any baseline runs --adaptive measured again. When a set shares at least --min-paired cases with the baseline
       (same case.yaml), the verdict compares those cases pairwise with a one-sided 95% bound, so one flaky case
-      cannot fail it while a broad slide still does; otherwise it compares set means. New or changed cases are
-      listed, not gated. Exit 0 pass, 1 fail, 2 invalid. --accept records the result as the new baseline, with
+      cannot fail it while a broad slide still does; otherwise it compares set means. A shared case still
+      --case-drop (0.5) or more below its baseline over --case-min-runs (6) or more runs fails its set by itself
+      (FAIL: case), since one case collapsing barely moves a set mean. New or changed cases are listed, not gated.
+      Exit 0 pass, 1 fail, 2 invalid. --accept records the result as the new baseline, with
       each case's means and case.yaml hash, the judge and the measured tree's fingerprint.
 
 --host codex|agy runs the same cases through `codex exec` or `agy -p` instead, one at a time, and grades them locally
@@ -69,6 +75,13 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # CLAUDE_CODE_EFFORT_LEVEL'
 # 7-case set on means twice (-0.068, -0.080) where pairing found no drop.
 MIN_PAIRED = 5
 COST_TOLERANCE = 0.10  # the gate's default: a set's cost per run may rise this much over the baseline's
+# One case going from 1.0 to 0 moves a set of N cases by only 1/N, inside a paired bound or a set-mean tolerance. So a
+# case COLLAPSE_DROP below its baseline runs again until it has CASE_MIN_RUNS runs, and one still CASE_DROP below
+# over that many runs fails its set. In the organization's edition two Haiku runs of one tree moved no case by 0.67,
+# so the re-runs are rare.
+COLLAPSE_DROP = 0.67
+CASE_DROP = 0.5
+CASE_MIN_RUNS = 6
 # Bundle files only another host reads, and the hooks (an eval measures the charter, not this machine's runtime).
 NOT_IN_BUNDLE = ("hooks/", "plugin.json", ".agents/plugins/")
 RENDER = r"""
@@ -296,6 +309,53 @@ def baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly=()):
         doc["baselineTopUp"] = {"commit": commit, "cases": topup}
 
 
+def recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree):
+    """Run each case whose mean here fell --collapse-drop or more below the baseline's (pooled with any runs --adaptive
+    measured again at its commit), with the same case.yaml, again until it has CASE_MIN_RUNS runs, plugin arm only,
+    and merge those runs into the result. Only against a baseline measured the way this run measures: model and
+    effort, judge, and --adaptive or not."""
+    if (args.collapse_drop <= 0 or not accepted or str(accepted.get("model")) != identity(args.model, args.effort)
+            or judge_of(accepted) != str(args.judge_model) or bool(accepted.get("adaptive")) != bool(args.adaptive)):
+        return
+    before = pooled_baseline(accepted, doc.get("baselineTopUp"))[0].get("cases") or {}
+    needs = {}
+    for case in doc.get("cases") or []:
+        name, runs = case.get("name"), with_runs(case)
+        was = before.get(name)
+        if (not was or not complete(runs) or len(runs) >= CASE_MIN_RUNS
+                or not (tree / LIVE / str(name) / "case.yaml").is_file()):
+            continue
+        here = case_hash(tree, name)
+        drop = float(was["score"]) - mean([float(r.get("score") or 0) for r in runs])
+        if was.get("case", here) == here and drop >= args.collapse_drop:
+            needs[name] = CASE_MIN_RUNS - len(runs)
+    doc["collapse"] = {"drop": args.collapse_drop, "minRuns": CASE_MIN_RUNS, "rechecked": []}
+    if not needs:
+        return
+    total = sum(needs.values())
+    refusal = None if args.force or total <= USAGE_CHECK_ABOVE else usage_refusal(claude, total, args.percent_per_run)
+    if refusal:
+        print(f"{refusal} The collapsed cases keep their runs.", file=sys.stderr)
+        return
+    print(f"Collapsed against the baseline, so each runs until it has {CASE_MIN_RUNS} runs: "
+          f"{', '.join(f'{name} +{extra}' for name, extra in needs.items())}", flush=True)
+    cases = {case.get("name"): case for case in doc.get("cases") or []}
+    for name, extra in needs.items():
+        path = run_dir / f"collapse-{name}.json"
+        subprocess.run(base + ["--ablation", "none", "--json", str(path), "--case", name, "--runs", str(extra)],
+                       cwd=bundle, env=env)
+        try:
+            again = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            print(f"The re-run of collapsed {name} wrote no result; its first runs stand.", file=sys.stderr)
+            continue
+        for other in again.get("cases") or []:
+            if other.get("name") == name:
+                cases[name].setdefault("arms", {}).setdefault("with", []).extend(with_runs(other))
+        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + float(again.get("costUsd") or 0), 4)
+        doc["collapse"]["rechecked"].append(name)
+
+
 def tree_fingerprint(tree):
     """A short SHA-256 of the files under tree, paths and contents with CRLF read as LF, leaving out the baseline
     files, results and Python's bytecode caches (rendering a bundle writes them into the tree), so a committed tree
@@ -516,13 +576,14 @@ def run(args, root, temp=None):
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
     if args.effort:
         doc["suite"]["effort"] = args.effort
+    accepted = read_accepted(args, root)
     if args.adaptive:
-        accepted = read_accepted(args, root)
         rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
         costly = costly_cases(doc, accepted, args)
         rerun_short(args, claude, base, bundle, env, doc, run_dir, costly,
                     why="cost more than the baseline in a set too small to pair")
         baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
+    recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
     result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
     kept = Path(root) / LIVE / "results" / f"{run_id}.json"
     kept.parent.mkdir(parents=True, exist_ok=True)
@@ -571,12 +632,13 @@ def bound(values, sign):
     return centre + sign * (1.645 + 1.524 / (n - 1)) * (variance / n) ** 0.5
 
 
-def paired_sets(means, compare, root, min_paired):
+def paired_sets(means, compare, root, min_paired, case_drop=CASE_DROP, case_min_runs=CASE_MIN_RUNS):
     """Per set, the cases measured on both sides with the same case.yaml: their mean score change with its 95% upper
     bound and mean cost change with its 95% lower bound, when there are at least min_paired of them. Also the notes
-    on cases left out (new or changed) and on cases that dropped by half a point or more."""
+    on cases left out (new or changed) and on cases that dropped by half a point or more, and per set the shared
+    cases still case_drop or more below the baseline over case_min_runs or more runs, which fail it by themselves."""
     before = (compare or {}).get("cases") or {}
-    paired, notes = {}, []
+    paired, notes, collapsed = {}, [], {}
     for name in SETS:
         mine = sorted(case for case, m in means.items() if m["set"] == name)
         both = [case for case in mine if case in before and before[case].get("set") == name
@@ -584,6 +646,11 @@ def paired_sets(means, compare, root, min_paired):
         skipped = [case for case in mine if case not in both]
         if skipped and before:
             notes.append(f"{name}: new or changed cases, not gated: {', '.join(skipped)}")
+        failed = [c for c in both if means[c]["runs"] >= case_min_runs
+                  and means[c]["score"] - before[c]["score"] <= -case_drop]
+        if failed:
+            collapsed[name] = [f"{c} ({before[c]['score']:.2f} -> {means[c]['score']:.2f} over {means[c]['runs']} runs)"
+                               for c in failed]
         if len(both) < min_paired:
             continue
         score = [means[c]["score"] - before[c]["score"] for c in both]
@@ -591,10 +658,10 @@ def paired_sets(means, compare, root, min_paired):
         paired[name] = {"n": len(both), "scoreDelta": mean(score), "scoreUpper": bound(score, 1),
                         "costDelta": mean(cost), "costLower": bound(cost, -1),
                         "baseCost": mean([before[c]["costPerRunUsd"] for c in both])}
-        drops = [c for c, d in zip(both, score) if d <= -0.5]
+        drops = [c for c, d in zip(both, score) if d <= -0.5 and c not in failed]
         if drops:
             notes.append(f"{name}: cases that dropped by 0.5 or more (check their graders): {', '.join(drops)}")
-    return paired, notes
+    return paired, notes, collapsed
 
 
 def summarize(result, root):
@@ -685,7 +752,8 @@ def gate(args, root):
     passed = not errored and not fresh and bool(summary)
     compare, pooled = (pooled_baseline(accepted, result.get("baselineTopUp")) if accepted and not fresh
                        else (accepted, []))
-    paired, notes = paired_sets(means, compare, root, args.min_paired) if accepted and not fresh else ({}, [])
+    paired, notes, collapsed = (paired_sets(means, compare, root, args.min_paired, args.case_drop, args.case_min_runs)
+                                if accepted and not fresh else ({}, [], {}))
     print("| Set | Runs | Score | Accepted | Cost/run (USD) | Accepted | Verdict |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
     for name, now in summary.items():
@@ -700,6 +768,8 @@ def gate(args, root):
             verdict = "new mode"
         elif not base:
             verdict = "no baseline"
+        elif name in collapsed:
+            verdict = "FAIL: case"
         elif name in paired:
             pair = paired[name]
             if pair["scoreUpper"] < 0 and pair["scoreDelta"] < -args.score_tolerance / 2:
@@ -748,6 +818,9 @@ def gate(args, root):
         print(f"Paired {name} ({pair['n']} cases): score change {pair['scoreDelta']:+.3f} (95% upper bound "
               f"{pair['scoreUpper']:+.3f}), cost change {pair['costDelta']:+.4f} USD/run (95% lower bound "
               f"{pair['costLower']:+.4f}).")
+    for name, lines in collapsed.items():
+        print(f"Collapsed {name} cases (still {args.case_drop} or more below the baseline over {args.case_min_runs} "
+              f"or more runs): {', '.join(lines)}")
     for note in notes:
         print(note)
     if pooled:
@@ -804,6 +877,9 @@ def parser():
                         "runs into the result")
     r.add_argument("--accepted", help=f"baseline whose short cases --adaptive re-runs (default {LIVE.as_posix()}/"
                                       "accepted.json)")
+    r.add_argument("--collapse-drop", type=float, default=COLLAPSE_DROP,
+                   help=f"a case this far below the baseline runs again until it has {CASE_MIN_RUNS} runs (default "
+                        f"{COLLAPSE_DROP}; 0 turns it off)")
     r.add_argument("--force", action="store_true", help="skip the five-hour usage check")
     r.add_argument("--keep-temp", action="store_true",
                    help="keep each run's scaffold and trace (tracePath in the result) for debugging")
@@ -819,6 +895,11 @@ def parser():
     g.add_argument("--cost-tolerance", type=float, default=COST_TOLERANCE)
     g.add_argument("--min-paired", type=int, default=MIN_PAIRED,
                    help=f"shared cases a set needs for the paired per-case verdict (default {MIN_PAIRED})")
+    g.add_argument("--case-drop", type=float, default=CASE_DROP,
+                   help="a shared case this far below its baseline over --case-min-runs runs fails its set (default "
+                        f"{CASE_DROP})")
+    g.add_argument("--case-min-runs", type=int, default=CASE_MIN_RUNS,
+                   help=f"runs a case needs before --case-drop fails its set (default {CASE_MIN_RUNS})")
     return top
 
 

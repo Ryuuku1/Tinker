@@ -438,6 +438,40 @@ class RunTests(TempCase):
                 self.assertEqual(code, 0, out)
                 self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 1)
 
+    def test_a_case_that_collapsed_against_the_baseline_runs_until_it_has_six_runs(self):
+        def case(score):
+            return [{"name": "playbook-gate", "arms": {"with": [{"score": score, "costUsd": 0.2, "turns": 3}]}}]
+        results = self.checkout / "evals" / "live" / "results"
+        for label, adaptive, extra in (("plain", False, []), ("adaptive", True, ["--adaptive"])):
+            with self.subTest(label):
+                for old in results.glob("*.json"):
+                    old.unlink()
+                self.baseline({"playbook-gate": (1.0, 1)}, adaptive=adaptive)
+                log = self.fake_claude(cases=case(0.0), rerun_score=0.0)
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--force", *extra, root=self.checkout, temp=self.runs)
+                self.assertEqual(code, 0, out)
+                calls = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
+                again = calls[-1]
+                for flag, value in (("--case", "playbook-gate"), ("--runs", "3" if adaptive else "5"),
+                                    ("--ablation", "none")):
+                    self.assertEqual(again[again.index(flag) + 1], value, flag)
+                self.assertIn("Collapsed against the baseline, so each runs until it has 6 runs: playbook-gate", out)
+                (kept,) = list(results.glob("*.json"))
+                doc = json.loads(kept.read_text(encoding="utf-8"))
+                self.assertEqual(doc["collapse"]["rechecked"], ["playbook-gate"])
+                self.assertEqual(len(doc["cases"][0]["arms"]["with"]), 6)
+        # A drop under --collapse-drop, a baseline from another effort, or --collapse-drop 0 starts nothing more.
+        for label, base, score, extra in (("small drop", {}, 0.5, []),
+                                          ("other effort", {"model": "claude-haiku-5-5@low"}, 0.0, []),
+                                          ("off", {}, 0.0, ["--collapse-drop", "0"])):
+            with self.subTest(label):
+                self.baseline({"playbook-gate": (1.0, 1)}, adaptive=False, **base)
+                log = self.fake_claude(cases=case(score), rerun_score=0.0)
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--force", *extra, root=self.checkout, temp=self.runs)
+                self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 1, out)
+
     def test_no_matching_case_starts_nothing(self):
         log = self.fake_claude()
         code, out = self.main("run", "--case", "no-such-case", root=self.checkout, temp=self.runs)
@@ -656,6 +690,22 @@ class GateTests(TempCase):
         code, out = self.gate(self.paired_doc(dict.fromkeys(names, 1.0), costs=dict.fromkeys(names, 0.3)))
         self.assertEqual(code, 1, out)
         self.assertIn("FAIL: cost", out)
+
+    def test_one_case_still_collapsed_over_six_runs_fails_its_set(self):
+        names = self.eight_cases()
+        self.gate(self.paired_doc(dict.fromkeys(names, 1.0)), "--accept")
+        # The paired bound passes one outlier (the flaky-case test above), but reg-0 at 0 over six runs is no flake.
+        path = self.tmp / "collapsed.json"
+        path.write_text(json.dumps({"suite": {"modelOverride": "opus"}, "cases": [
+            {"name": name, "arms": {"with": [{"score": 0.0 if name == names[0] else 1.0, "costUsd": 0.2, "turns": 5}]
+                                            * (6 if name == names[0] else 1)}} for name in names]}), encoding="utf-8")
+        code, out = self.gate(path)
+        self.assertEqual(code, 1, out)
+        self.assertIn("| regression | 13 | 0.875 | 1.0 | 0.2 | 0.2 | FAIL: case |", out)
+        self.assertIn("Collapsed regression cases (still 0.5 or more below the baseline over 6 or more runs): "
+                      "reg-0 (1.00 -> 0.00 over 6 runs)", out)
+        self.assertNotIn("dropped by 0.5 or more", out)
+        self.assertEqual(self.gate(path, "--case-min-runs", "7")[0], 0)  # too few runs: a listed drop again
 
     def test_paired_gate_leaves_new_and_changed_cases_out(self):
         names = self.eight_cases()

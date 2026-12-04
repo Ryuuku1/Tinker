@@ -215,7 +215,9 @@ cases Opus aces that Haiku seldom passes. Graders run on one pinned judge, an ex
 model id recorded in the result. A set that shares at least five unchanged cases with
 the baseline (same `case.yaml` hash) is judged pairwise, case by case, with a one-sided
 95% bound, so one flaky case cannot fail it; new or changed cases are listed, not
-gated. `run --adaptive` runs each case that fell short, here or in the baseline,
+gated. A case 0.67 or more below its baseline runs again until it has six runs, and
+one still 0.5 or more below over six runs fails its set by itself (`FAIL: case`), since
+one collapsed case barely moves a set mean. `run --adaptive` runs each case that fell short, here or in the baseline,
 twice more, and runs a case short in the baseline again at the baseline's own commit
 (found by its tree fingerprint, recorded as `baselineTopUp`), so both sides compare
 equal run counts. The learn pass depends on this gate. Live runs measure Claude Code

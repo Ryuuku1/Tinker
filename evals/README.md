@@ -34,9 +34,9 @@ system prompt (the `TINKER_AGENTS_MD` placeholder, filled in per run).
 python scripts/eval_live.py run [--case GLOB] [--tag TAG ...] [--runs N] [--model M] [--effort E]
                                 [-j N] [--ablation none|with-without] [--adaptive]
                                 [--accepted FILE] [--force] [--percent-per-run F]
-                                [--judge-model ID]
+                                [--judge-model ID] [--collapse-drop F]
 python scripts/eval_live.py gate --result evals/live/results/<runId>.json [--accept]
-                                 [--min-paired N]
+                                 [--min-paired N] [--case-drop F] [--case-min-runs N]
 ```
 
 `run` copies the checkout's tracked and untracked-but-not-ignored files once into
@@ -77,7 +77,7 @@ which records `adaptive` and `mergedFrom`.
 - A case that fell short here but has fewer runs in the baseline runs again at the
   baseline's own commit until the counts match. Usually that is a baseline case perfect
   in its one run. The runs are recorded under `baselineTopUp`, for `gate` to pool.
-- A set too small for a paired verdict (fewer than 8 baseline cases, such as heldout)
+- A set too small for a paired verdict (fewer than five baseline cases, such as heldout)
   whose cost per run passes the baseline's by more than 10% gets the same: each of its
   cases runs twice more here and again at the baseline's commit, so one costly draw on
   either side does not decide the cost verdict. It applies only when the run covers
@@ -90,6 +90,15 @@ which records `adaptive` and `mergedFrom`.
 One unlucky run then costs a case a third of its score instead of all of it, while a
 real regression still fails three times. Both sides of the comparison end with the same
 number of runs for every case that fell short on either.
+
+Every run, with `--adaptive` or without, then checks each case against a baseline
+measured the same way (model and effort, judge, adaptive mode) whose `case.yaml` is
+unchanged: a case whose mean fell 0.67 or more below the baseline's (`--collapse-drop`;
+0 turns it off) runs again from the same snapshot until it has six runs, plugin arm only,
+and the result lists it under `collapse.rechecked`. One case collapsing moves a set of
+N cases by only 1/N, inside the paired bound; these runs let the gate tell a flake from
+a real collapse. In the organization's edition two Haiku runs of one tree moved no case
+by 0.67, so the re-runs are rare.
 
 `gate` scores the plugin arm per set against `evals/live/accepted.json`: each case's
 mean score and mean cost per run, averaged over the set's cases (a case run three times
@@ -107,6 +116,10 @@ the accepted one minus 0.02 and its cost per run at most 10% higher
   inside that bound; a small slide across every case does not. The gate prints each
   set's paired change with its bound, and names cases that dropped by 0.5 or more so
   their graders get checked.
+- **One collapsed case:** a shared case still 0.5 or more below its baseline over six or
+  more runs (`--case-drop`, `--case-min-runs`) fails its set by itself (`FAIL: case`),
+  named with both means and its run count, paired or not. With fewer runs it stays a
+  listed drop, so one unlucky run still passes.
 - **New or changed cases:** a case missing from the baseline, or whose `case.yaml` hash
   differs from the one recorded, is listed and left out of the paired verdict: its old
   mean measured another prompt or grader.
