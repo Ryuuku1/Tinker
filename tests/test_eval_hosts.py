@@ -342,9 +342,6 @@ class HostRunTests(TempCase):
                 code, out = self.main("run", "--host", "codex", *argv, root=self.tmp)
             self.assertEqual(code, 1)
             self.assertIn(message, out)
-        code, out = self.main("run", "--effort", "high", root=self.tmp)
-        self.assertEqual(code, 1)
-        self.assertIn("--effort is for --host codex or agy", out)
 
     def test_host_defaults(self):
         args = eval_live.parser().parse_args(["run", "--host", "codex"])

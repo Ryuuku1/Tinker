@@ -212,13 +212,14 @@ baseline. Record it yourself once, on the machine and Claude account you use for
 Tinker (each run is a real Claude session and uses your plan):
 
 ```bash
-python scripts/eval_live.py run --adaptive             # every case once, a short one twice more
+python scripts/eval_live.py run --adaptive             # every case once on Haiku, a short one twice more
 python scripts/eval_live.py gate --result evals/live/results/<runId>.json --accept
 git add evals/live/accepted.json && git commit -m "chore(evals): accept the first live baseline"
 ```
 
 Read the failing graders before accepting: the first run is also where case wording
-gets tuned. See the [evaluation guide](evals/README.md#live-evals-claude-code).
+gets tuned. The gate runs on Haiku (about USD 1.3 a full gate, about 40 on Opus);
+add `--model opus` to a few runs of the cases a change aims at when the week allows. See the [evaluation guide](evals/README.md#live-evals-claude-code).
 
 ### 7. Keep it up to date
 

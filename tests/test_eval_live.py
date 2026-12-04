@@ -32,7 +32,7 @@ here = Path(__file__).resolve().parent
 config = json.loads((here / "fake.json").read_text(encoding="utf-8"))
 args = sys.argv[1:]
 with open(here / "calls.log", "a", encoding="utf-8") as log:
-    log.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
+    log.write(json.dumps({"args": args, "cwd": os.getcwd(), "effort": os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")}) + "\n")
 if args[:1] == ["-p"]:
     print(json.dumps({"type": "system", "subtype": "init"}))
     if config.get("usage") is not None:
@@ -141,7 +141,7 @@ class UsageCheckTests(TempCase):
         return code, out, any(c["args"][:1] == ["-p"] for c in calls), "stop here" in out
 
     def test_refuses_when_the_runs_would_not_fit(self):
-        code, out, probed, went_on = self.outcome("--runs", "60", usage=0.9)
+        code, out, probed, went_on = self.outcome("--runs", "60", usage=0.99)
         self.assertEqual(code, 1)
         self.assertTrue(probed)
         self.assertFalse(went_on)
@@ -153,7 +153,15 @@ class UsageCheckTests(TempCase):
         code, out, probed, went_on = self.outcome("--runs", "30", usage=0.1)
         self.assertTrue(probed)
         self.assertTrue(went_on)
-        self.assertIn("10% used, this run needs ~12% (30 runs)", out)
+        self.assertIn("10% used, this run needs ~2% (30 runs)", out)  # 0.05% a run on the default Haiku
+
+    def test_an_opus_run_assumes_its_larger_share(self):
+        code, out, probed, went_on = self.outcome("--runs", "30", "--model", "opus", usage=0.9)
+        self.assertEqual(code, 1)
+        self.assertIn("at about 0.4% of the five-hour window each they need ~12%", out)
+        code, out, probed, went_on = self.outcome("--runs", "30", "--model", "opus", "--percent-per-run", "0.1",
+                                                  usage=0.9)
+        self.assertTrue(went_on)
 
     def test_unreadable_usage_refuses_unless_forced(self):
         code, out, probed, went_on = self.outcome("--runs", "30", usage=None)
@@ -215,7 +223,7 @@ class RunTests(TempCase):
         (call,) = [c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         args = call["args"]
         self.assertEqual(Path(call["cwd"]).resolve(), bundle.resolve())
-        for flag, value in (("--model", "opus"), ("--concurrency", "4"), ("--ablation", "none"),
+        for flag, value in (("--model", "claude-haiku-5-5"), ("--concurrency", "4"), ("--ablation", "none"),
                             ("--eval-dir", "evals"), ("--case", "playbook-gate"),
                             ("--judge-model", eval_live.JUDGE_MODEL)):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
@@ -263,6 +271,26 @@ class RunTests(TempCase):
         self.assertNotIn("--case", args)
         self.assertEqual(len(list((self.checkout / "evals" / "live" / "results").glob("*.json"))), 1)
 
+    def test_effort_reaches_every_claude_run_and_is_recorded(self):
+        log = self.fake_claude(cases=[{"name": "alpha", "arms": {"with": [{"score": 0.5, "costUsd": 0.2, "turns": 3}]}}],
+                               rerun_score=1.0)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_EFFORT_LEVEL": "max"}):  # never a stray level from the shell
+            code, out = self.main("run", "--adaptive", "--force", "--effort", "low", root=self.checkout, temp=self.runs)
+            self.assertEqual(code, 0, out)
+            self.assertEqual([c["effort"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]],
+                             ["low", "low"])  # the first pass and the re-run of the case that fell short
+            (kept,) = list((self.checkout / "evals" / "live" / "results").glob("*.json"))
+            self.assertEqual(json.loads(kept.read_text(encoding="utf-8"))["suite"]["effort"], "low")
+            kept.unlink()
+            log.unlink()
+            code, out = self.main("run", "--case", "playbook-gate", "--force", root=self.checkout, temp=self.runs)
+            self.assertEqual([c["effort"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]], [None])
+            (kept,) = list((self.checkout / "evals" / "live" / "results").glob("*.json"))
+            self.assertNotIn("effort", json.loads(kept.read_text(encoding="utf-8"))["suite"])
+        code, out = self.main("run", "--effort", "extreme", root=self.checkout, temp=self.runs)
+        self.assertEqual(code, 1)
+        self.assertIn("--effort", out)
+
     def test_adaptive_reruns_only_complete_cases_that_fell_short_and_merges_them(self):
         def case(name, score, error=None):
             return {"name": name, "arms": {"with": [{"score": score, "costUsd": 0.2, "turns": 0 if error else 3,
@@ -285,7 +313,7 @@ class RunTests(TempCase):
         self.assertEqual({c["name"]: len(c["arms"]["with"]) for c in doc["cases"]}, {"alpha": 1, "beta": 3, "gamma": 1})
         self.assertEqual(doc["costUsd"], 0.7)
 
-    def baseline(self, cases, model="opus", adaptive=True, tree=None, judge=eval_live.JUDGE_MODEL):
+    def baseline(self, cases, model="claude-haiku-5-5", adaptive=True, tree=None, judge=eval_live.JUDGE_MODEL):
         path = self.checkout / "evals" / "live" / "accepted.json"
         path.write_text(json.dumps({"model": model, "judgeModel": judge, "adaptive": adaptive, "tree": tree, "cases": {
             name: {"set": "regression", "score": score, "costPerRunUsd": 0.2, "runs": runs}
@@ -354,7 +382,8 @@ class RunTests(TempCase):
         cases = {"h1": {"set": "heldout", "score": 1.0, "costPerRunUsd": 0.2, "runs": 1},
                  "h2": {"set": "heldout", "score": 1.0, "costPerRunUsd": 0.2, "runs": 1}}
         (self.checkout / "evals" / "live" / "accepted.json").write_text(json.dumps({
-            "model": "opus", "judgeModel": eval_live.JUDGE_MODEL, "adaptive": True, "tree": tree, "cases": cases,
+            "model": "claude-haiku-5-5", "judgeModel": eval_live.JUDGE_MODEL, "adaptive": True, "tree": tree,
+            "cases": cases,
             "sets": sets or {"heldout": {"score": 1.0, "costPerRunUsd": 0.2, "runs": 2}}}), encoding="utf-8")
 
     def test_adaptive_reruns_a_small_set_that_costs_more_on_both_sides(self):
@@ -395,8 +424,12 @@ class RunTests(TempCase):
     def test_adaptive_ignores_a_baseline_measured_another_way(self):
         def case(name):
             return {"name": name, "arms": {"with": [{"score": 1.0, "costUsd": 0.2, "turns": 3}]}}
-        for model, adaptive, judge in (("sonnet", True, eval_live.JUDGE_MODEL), ("opus", False, eval_live.JUDGE_MODEL),
-                                       ("opus", True, None)):  # None: judged by the CLI's moving default
+        # Each baseline would re-run alpha, short there, if this run read it: the short cases of Opus or of another
+        # effort are not this run's.
+        haiku = "claude-haiku-5-5"
+        for model, adaptive, judge in (("opus", True, eval_live.JUDGE_MODEL), (f"{haiku}@low", True, eval_live.JUDGE_MODEL),
+                                       (haiku, False, eval_live.JUDGE_MODEL),
+                                       (haiku, True, None)):  # None: judged by the CLI's moving default
             with self.subTest(model=model, adaptive=adaptive, judge=judge):
                 self.baseline({"alpha": (0.5, 3)}, model=model, adaptive=adaptive, judge=judge)
                 log = self.fake_claude(cases=[case("alpha")], rerun_score=1.0)
@@ -422,11 +455,12 @@ class GateTests(TempCase):
         self.accepted = self.tmp / "accepted.json"
         self.count = 0
 
-    def result(self, score=1.0, cost=0.2, error=None, model="opus", cases=("reg-case", "held-case")):
+    def result(self, score=1.0, cost=0.2, error=None, model="opus", cases=("reg-case", "held-case"), effort=None):
         self.count += 1
         def r(s, c, e):
             return {"score": s, "costUsd": c, "turns": 0 if e else 5, "error": e}
-        doc = {"startedAt": "2026-10-19T00:00:00Z", "suite": {"modelOverride": model},
+        suite = {"modelOverride": model, **({"effort": effort} if effort else {})}
+        doc = {"startedAt": "2026-10-19T00:00:00Z", "suite": suite,
                "cases": [{"name": name, "arms": {"with": [r(score, cost, error), r(score, cost, None)]}}
                          for name in cases]}
         path = self.tmp / f"result{self.count}.json"
@@ -479,6 +513,15 @@ class GateTests(TempCase):
             code, out = self.gate(path)
             self.assertEqual(code, 2)
             self.assertIn("is not a result file", out)
+
+    def test_another_effort_is_another_model(self):
+        self.gate(self.result(model="claude-haiku-5-5"), "--accept")
+        code, out = self.gate(self.result(model="claude-haiku-5-5", effort="low"))
+        self.assertEqual(code, 1)
+        self.assertIn("new model", out)
+        self.assertIn("claude-haiku-5-5 -> claude-haiku-5-5@low", out)
+        self.gate(self.result(model="claude-haiku-5-5", effort="low"), "--accept")
+        self.assertEqual(json.loads(self.accepted.read_text(encoding="utf-8"))["model"], "claude-haiku-5-5@low")
 
     def test_another_model_never_passes_but_can_be_accepted(self):
         self.gate(self.result(), "--accept")
@@ -618,11 +661,19 @@ class GateTests(TempCase):
         names = self.eight_cases()
         self.gate(self.paired_doc(dict.fromkeys(names, 1.0)), "--accept")
         write_case(self.tmp, "reg-new", ["review", "regression"])
-        yaml = self.tmp / "evals" / "live" / names[1] / "case.yaml"
-        yaml.write_text(yaml.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
-        code, out = self.gate(self.paired_doc({**dict.fromkeys(names, 1.0), "reg-new": 0.0}))
-        self.assertIn(f"regression: new or changed cases, not gated: {names[1]}, reg-new", out)
-        self.assertNotIn("Paired regression", out)  # seven shared cases are too few: the set means decide
+        def change(name):
+            yaml = self.tmp / "evals" / "live" / name / "case.yaml"
+            yaml.write_text(yaml.read_text(encoding="utf-8") + "# changed\n", encoding="utf-8")
+        for name in names[1:4]:
+            change(name)
+        doc = {**dict.fromkeys(names, 1.0), "reg-new": 0.0}
+        code, out = self.gate(self.paired_doc(doc))
+        self.assertIn(f"regression: new or changed cases, not gated: {', '.join(names[1:4])}, reg-new", out)
+        self.assertIn("Paired regression (5 cases)", out)  # five shared cases pair, and the new case's 0 is not gated
+        self.assertEqual(code, 0, out)
+        change(names[4])
+        code, out = self.gate(self.paired_doc(doc))
+        self.assertNotIn("Paired regression", out)  # four shared cases are too few: the set means decide
         self.assertEqual(code, 1, out)
 
     def test_another_judge_never_passes_but_can_be_accepted(self):

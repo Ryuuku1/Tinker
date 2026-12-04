@@ -5,15 +5,18 @@ run   Snapshots this checkout once (tracked and untracked files, never ignored o
       (no hooks), copies evals/live there as the bundle's eval suite and runs `claude plugin eval` on it. Each case
       scaffold builds its workspace as a Tinker root from the snapshot, so an edit made during a run never reaches a
       case and runs can go in parallel. The run folder stays behind as the record of what was measured; the JSON
-      result is copied to evals/live/results/<runId>.json. Defaults: --model opus, -j 4, one run per case unless the
-      case says `runs:`, --ablation none. --adaptive then runs each case that fell short, in this run or in the
+      result is copied to evals/live/results/<runId>.json. Defaults: --model claude-haiku-5-5 at its own effort, -j 4,
+      one run per case unless the case says `runs:`, --ablation none. --effort sets CLAUDE_CODE_EFFORT_LEVEL for
+      every claude run of the call, re-runs and baseline runs included (`claude plugin eval` has no effort flag), and
+      is recorded as suite.effort; the gate takes model and effort together as the model it compares.
+      --adaptive then runs each case that fell short, in this run or in the
       accepted baseline, twice more and merges those runs into the result; a case that fell short here but has fewer
       baseline runs runs again at the baseline's own commit (found by its tree fingerprint), so both sides end with
       the same count and one unlucky run on either side does not decide a gate. A set too small for a paired verdict
-      (fewer than 8 baseline cases, such as heldout) whose cost per run here passes the baseline's by more than 10%
+      (fewer than 5 baseline cases, such as heldout) whose cost per run here passes the baseline's by more than 10%
       gets the same treatment for each of its cases, so one costly draw does not decide it. A call that starts more
       than 20 agent runs first reads the account's five-hour usage (one Haiku turn) and refuses when the runs likely
-      won't fit; --force skips the check.
+      won't fit, at --percent-per-run of the window each; --force skips the check.
       Graders are judged by one pinned model (--judge-model, default an exact Haiku id), recorded in the result, so
       an alias moving to a new release never shifts the scores the gate compares.
 gate  Compares a result with evals/live/accepted.json per set (regression, heldout), averaging per case and pooling
@@ -57,7 +60,14 @@ USAGE_CHECK_ABOVE = 20
 RERUNS = 2  # --adaptive: more runs for a case that fell short, so a single miss weighs a third of its score
 JUDGE_MODEL = "claude-haiku-5-5"  # an exact id: the CLI's `haiku` alias moves with each release
 UNRECORDED_JUDGE = "haiku"  # what a result or baseline without a judgeModel was judged by (the CLI default)
-MIN_PAIRED = 8
+CLAUDE_MODEL = "claude-haiku-5-5"  # the gate's model: a full gate cost about USD 1.3 on it, about USD 40 on Opus
+# Five-hour window share of one agent run: Opus measured 0.2-0.57% (2026-10); Haiku's is that scaled by the ~44x
+# cost ratio and rounded up, not yet measured.
+PERCENT_PER_RUN = {"haiku": 0.05, "other": 0.4}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")  # CLAUDE_CODE_EFFORT_LEVEL's levels
+# Shared cases a set needs for the paired verdict. 5, not 8, since the gate runs on Haiku: its noisier runs failed a
+# 7-case set on means twice (-0.068, -0.080) where pairing found no drop.
+MIN_PAIRED = 5
 COST_TOLERANCE = 0.10  # the gate's default: a set's cost per run may rise this much over the baseline's
 # Bundle files only another host reads, and the hooks (an eval measures the charter, not this machine's runtime).
 NOT_IN_BUNDLE = ("hooks/", "plugin.json", ".agents/plugins/")
@@ -433,9 +443,17 @@ def judge_of(record):
     return str(record.get("judgeModel") or suite.get("judgeModel") or UNRECORDED_JUDGE)
 
 
+def identity(model, effort=None):
+    """The model as the gate compares it: with its effort when one was set (`claude-haiku-5-5@low`), since effort
+    changes behaviour as much as the model does. A host's "provider-default" effort is no set effort."""
+    return f"{model}@{effort}" if effort and effort != "provider-default" else str(model)
+
+
 def measured_alike(accepted, args):
-    """Whether the baseline was measured the way this run measures: same model and judge, --adaptive."""
-    return (bool(accepted) and str(accepted.get("model")) == str(args.model) and bool(accepted.get("adaptive"))
+    """Whether the baseline was measured the way this run measures: same model, effort and judge, --adaptive. Only
+    then do its short cases and costs steer this run's re-runs: a case Opus aces is no stable case on Haiku."""
+    return (bool(accepted) and str(accepted.get("model")) == identity(args.model, args.effort)
+            and bool(accepted.get("adaptive"))
             and judge_of(accepted) == str(args.judge_model))
 
 
@@ -456,8 +474,8 @@ def run(args, root, temp=None):
     if args.host != "claude":
         import eval_hosts  # noqa: PLC0415 (only another host needs it)
         return eval_hosts.run_host(args, root, temp, sys.modules[__name__])
-    if args.effort:
-        raise EvalError("--effort is for --host codex or agy; claude plugin eval takes none.")
+    if args.effort and args.effort not in EFFORTS:
+        raise EvalError(f"--effort on claude is one of {', '.join(EFFORTS)}; leave it out for the model's own.")
     claude = shutil.which("claude")
     if not claude:
         raise EvalError("claude is not on PATH.")
@@ -469,6 +487,9 @@ def run(args, root, temp=None):
         if refusal:
             raise EvalError(refusal)
     env = scaffold_env()
+    env.pop("CLAUDE_CODE_EFFORT_LEVEL", None)  # every claude child of this call, re-runs and top-ups too, reads it
+    if args.effort:
+        env["CLAUDE_CODE_EFFORT_LEVEL"] = args.effort
 
     run_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     run_dir = Path(temp or tempfile.gettempdir()) / f"tinker_eval_{run_id}"
@@ -493,6 +514,8 @@ def run(args, root, temp=None):
     doc = json.loads(result.read_text(encoding="utf-8-sig"))
     doc["tree"] = fingerprint  # what --accept records, so a later --adaptive run can find this tree's commit
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
+    if args.effort:
+        doc["suite"]["effort"] = args.effort
     if args.adaptive:
         accepted = read_accepted(args, root)
         rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
@@ -650,7 +673,8 @@ def gate(args, root):
         print(f"INVALID: the result was measured on {host} and the baseline {accepted_path} on "
               f"{host_of(accepted)}; hosts are never compared, so neither a verdict nor --accept applies.")
         return 2
-    model, adaptive = (result.get("suite") or {}).get("modelOverride"), bool(result.get("adaptive"))
+    suite = result.get("suite") or {}
+    model, adaptive = identity(suite.get("modelOverride"), suite.get("effort")), bool(result.get("adaptive"))
     judge = judge_of(result)
     new_model = bool(accepted) and str(accepted.get("model")) != str(model)
     new_judge = bool(accepted) and not new_model and judge_of(accepted) != judge  # another grader scores differently
@@ -767,9 +791,10 @@ def parser():
     r.add_argument("--runs", type=int, help="runs per case (default: the case's runs:, else 1)")
     r.add_argument("--host", choices=("claude", "codex", "agy"), default="claude",
                    help="the agent host (default claude: claude plugin eval)")
-    r.add_argument("--model", help="default opus on claude, the provider default on codex (no -m), "
+    r.add_argument("--model", help=f"default {CLAUDE_MODEL} on claude, the provider default on codex (no -m), "
                                    "gemini-4-hydrogen-xhigh on agy")
-    r.add_argument("--effort", help="reasoning effort, codex or agy only (default: codex's own, xhigh on agy)")
+    r.add_argument("--effort", help="reasoning effort (default: the model's own on claude and codex, xhigh on agy); "
+                                    f"on claude one of {', '.join(EFFORTS)}, recorded with the model")
     r.add_argument("--timeout", type=int, default=900, help="seconds per run, codex or agy only (default 900)")
     r.add_argument("--judge-model", default=JUDGE_MODEL, help=f"grader model, an exact id (default {JUDGE_MODEL})")
     r.add_argument("-j", "--jobs", type=int, default=4, help="agent runs at once (1-8; claude only)")
@@ -782,8 +807,9 @@ def parser():
     r.add_argument("--force", action="store_true", help="skip the five-hour usage check")
     r.add_argument("--keep-temp", action="store_true",
                    help="keep each run's scaffold and trace (tracePath in the result) for debugging")
-    r.add_argument("--percent-per-run", type=float, default=0.4,
-                   help="share of the five-hour window one agent run is assumed to use (default 0.4)")
+    r.add_argument("--percent-per-run", type=float,
+                   help="share of the five-hour window one agent run is assumed to use (default "
+                        f"{PERCENT_PER_RUN['haiku']} on a Haiku model, else {PERCENT_PER_RUN['other']})")
     g = sub.add_parser("gate", help="compare a result with the accepted baseline")
     g.add_argument("--result", required=True)
     g.add_argument("--accept", action="store_true", help="record this result as the new baseline")
@@ -799,7 +825,9 @@ def parser():
 def main(argv=None, root=ROOT, temp=None):
     args = parser().parse_args(argv)
     if args.command == "run" and not args.model and args.host != "codex":
-        args.model = "opus" if args.host == "claude" else "gemini-4-hydrogen-xhigh"
+        args.model = CLAUDE_MODEL if args.host == "claude" else "gemini-4-hydrogen-xhigh"
+    if args.command == "run" and args.percent_per_run is None:
+        args.percent_per_run = PERCENT_PER_RUN["haiku" if "haiku" in str(args.model).lower() else "other"]
     if args.command == "run" and args.host == "agy" and not args.effort:
         args.effort = "xhigh"
     try:

@@ -31,7 +31,7 @@ Eval runs do not load `CLAUDE.md`, so each case carries `AGENTS.md` as its appen
 system prompt (the `TINKER_AGENTS_MD` placeholder, filled in per run).
 
 ```text
-python scripts/eval_live.py run [--case GLOB] [--tag TAG ...] [--runs N] [--model M]
+python scripts/eval_live.py run [--case GLOB] [--tag TAG ...] [--runs N] [--model M] [--effort E]
                                 [-j N] [--ablation none|with-without] [--adaptive]
                                 [--accepted FILE] [--force] [--percent-per-run F]
                                 [--judge-model ID]
@@ -43,8 +43,8 @@ python scripts/eval_live.py gate --result evals/live/results/<runId>.json [--acc
 `<temp>/tinker_eval_<runId>/tinker` (never `.tinker/` or other ignored files), renders
 the Claude plugin bundle from that copy without hooks, and runs the cases there, so
 edits made during a run never reach it; the run folder stays behind as the record of
-what was measured. Defaults: `--model opus`, 4 runs at once, one run per case unless
-the case sets `runs:`, `--ablation none` (`with-without` adds a no-plugin arm and
+what was measured. Defaults: `--model claude-haiku-5-5` at the model's own effort, 4 runs
+at once, one run per case unless the case sets `runs:`, `--ablation none` (`with-without` adds a no-plugin arm and
 doubles the runs). It prints the result path and copies the JSON to the ignored
 `evals/live/results/<runId>.json`. Its exit code is `claude plugin eval`'s (1 when a
 case scores below 1.0). `llm` graders are judged by one pinned model, `--judge-model`
@@ -52,11 +52,25 @@ case scores below 1.0). `llm` graders are judged by one pinned model, `--judge-m
 release, and a new judge scores the same answers differently). The result records it as
 `suite.judgeModel`.
 
+The gate runs on Haiku to keep it off the weekly budget. In the organization's edition,
+with the same runner design and its own cases, a full gate cost about USD 40 on Opus and
+USD 1.3 on Haiku on 2026-12-04. What Haiku gives up there: a mean of 0.62 against Opus's
+0.98 (20 perfect cases against 63), often answering in one turn without loading the
+workflow skill, and 16 cases Opus aces scored 1/3 or less, so those barely move whatever
+the change. It still caught all three regressions planted to test it, in six runs each.
+Low effort scored worse (0.55, 12 perfect cases) for 15% less, so the gate keeps the
+model's own effort. A change aimed at a workflow detail is worth a few Opus runs of its
+cases (`--model opus --case <name>`), branch against base, when the week allows.
+`--effort low|medium|high|xhigh|max` sets `CLAUDE_CODE_EFFORT_LEVEL` for every run of the
+call (`claude plugin eval` has no effort flag) and is recorded as `suite.effort`; the gate
+takes model and effort together as the model it compares (`claude-haiku-5-5@low`), so a
+result at another effort can only become a new baseline.
+
 `--adaptive` then runs each case that fell short of 1.0 twice more, whether it fell
 short in this run or in the accepted baseline, and merges those runs into the result,
 which records `adaptive` and `mergedFrom`.
-- The baseline's per-case means count only when it was measured with the same model,
-  the same judge and `--adaptive`. `--accepted` names another baseline file.
+- The baseline's per-case means count only when it was measured with the same model and
+  effort, the same judge and `--adaptive`: a case Opus aces is no stable case on Haiku. `--accepted` names another baseline file.
 - Only the plugin arm re-runs.
 - A case with an errored run is left as it is, since the result is invalid anyway.
 - A case that already has three runs is not re-run.
@@ -82,8 +96,10 @@ mean score and mean cost per run, averaged over the set's cases (a case run thre
 weighs what a case run once does). It passes (exit 0) when each set's score is at least
 the accepted one minus 0.02 and its cost per run at most 10% higher
 (`--score-tolerance`, `--cost-tolerance`); otherwise it fails (exit 1).
-- **Paired cases:** when a set shares at least eight cases with the baseline
-  (`--min-paired`) whose `case.yaml` is unchanged, the verdict compares those cases one
+- **Paired cases:** when a set shares at least five cases with the baseline
+  (`--min-paired`; five, not eight, since the gate moved to Haiku, whose noisier runs
+  failed a 7-case set on means twice where pairing found no drop) whose `case.yaml` is
+  unchanged, the verdict compares those cases one
   by one instead: it fails on score only when the 95% upper bound of the mean change is
   below zero and the mean change is below minus half the score tolerance, and on cost
   only when the 95% lower bound of the mean cost change is above zero and the change
@@ -129,8 +145,10 @@ code can outlast the 300-second default; give it `timeout_seconds: 600` under
 
 Cost and usage: every agent run is a full Claude session on your own account, sharing
 one rate limit. A call that starts more than 20 agent runs first reads the five-hour
-window with one Haiku turn and refuses when the runs (assumed `--percent-per-run`, 0.4%
-of the window each; measured Opus runs used about 0.2-0.6%) will not fit; it also
+window with one Haiku turn and refuses when the runs will not fit, at
+`--percent-per-run` of the window each: 0.05% on a Haiku model (measured Opus runs used
+about 0.2-0.6%; that scaled by the ~44x cost ratio and rounded up, not yet measured) and
+0.4% on any other; it also
 refuses when the usage cannot be read. `--adaptive` checks again before more than 20
 re-runs.
 `--force` skips the check. A run that hits the usage limit still costs what it spent

@@ -208,9 +208,11 @@ working tree into its own temporary folder, renders the plugin bundle there and 
 `claude plugin eval` over `evals/live/<case>/case.yaml` (regression and held-out sets),
 checking the five-hour usage window before large runs. Its `gate` compares a result
 with `evals/live/accepted.json` per set (score not lower, cost per run not higher,
-within small tolerances; errored runs are invalid; another model, judge or adaptive
-mode can only be accepted as a new baseline). Graders run on one pinned judge, an exact
-model id recorded in the result. A set that shares at least eight unchanged cases with
+within small tolerances; errored runs are invalid; another model or effort, judge or
+adaptive mode can only be accepted as a new baseline). Runs use Haiku at its own effort,
+about USD 1.3 a full gate against about 40 on Opus, at the price of lower scores and
+cases Opus aces that Haiku seldom passes. Graders run on one pinned judge, an exact
+model id recorded in the result. A set that shares at least five unchanged cases with
 the baseline (same `case.yaml` hash) is judged pairwise, case by case, with a one-sided
 95% bound, so one flaky case cannot fail it; new or changed cases are listed, not
 gated. `run --adaptive` runs each case that fell short, here or in the baseline,

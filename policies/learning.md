@@ -30,7 +30,9 @@ needs the `claude` CLI; see the [evaluation guide](../evals/README.md).
    to fit a change. First run each case the edits touch once (`run --case <name> --runs 1`);
    fix or drop an edit whose case is red before paying for the full gate. Then run the
    regression and held-out sets with the accepted baseline's arguments, then the gate.
-   When a set shares at least eight unchanged cases with the baseline, the gate compares
+   The gate runs on Haiku (about USD 1.3 a full gate, about 40 on Opus); an edit aimed at
+   a workflow detail is worth a few Opus runs of its cases, branch against base, when the
+   week allows. When a set shares at least five unchanged cases with the baseline, the gate compares
    them case by case with a 95% bound, so one flaky case does not fail it while a broad
    slide does; new or changed cases are listed, not gated. Graders are judged by one
    pinned model: a result judged by another only becomes a new baseline (`--accept`),
