@@ -250,13 +250,18 @@ survives pulls.
 ```bash
 python scripts/reload.py --dry-run [path ...]   # what a cleanup would remove; drop --dry-run to do it
 python scripts/usage_report.py --days 7         # tokens and estimated cost per workflow, and the cache lines
+python scripts/cleanup.py --dry-run             # idle temp leftovers it would delete; drop --dry-run to do it
 ```
 
 `reload.py` fetches, removes only worktrees and branches proven merged (an ancestor of
 the default branch, every commit already upstream, or the head of a merged pull
 request), keeps anything dirty, locked or in use, and fast-forwards the default branch.
 The installed gate asks before it runs without `--dry-run`, except in Claude Code's
-bypass mode. `usage_report.py` reads
+bypass mode. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
+temp folders after 3 days, Claude session scratchpads after 7 (a session parked on Friday
+is four days idle by Monday) and graph backups after 1. It never follows a link, keeps
+locked folders, and only reports evidence build output and Docker space; the gate asks
+the same way. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,

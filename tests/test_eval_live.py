@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,10 +73,24 @@ def git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
 
 
+def remove_tree(path):
+    """rmtree that also removes read-only files (git objects on Windows), which ignore_errors=True left behind."""
+    def retry(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=retry)
+        else:
+            shutil.rmtree(path, onerror=retry)
+    except OSError:
+        pass  # a file still held open; scripts/cleanup.py removes the folder once it has been idle three days
+
+
 class TempCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tinker_evaltest_"))
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(remove_tree, self.tmp)
 
     def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None):
         bin_dir = self.tmp / "bin"

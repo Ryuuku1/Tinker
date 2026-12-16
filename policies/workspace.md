@@ -114,9 +114,18 @@ helpers, mark the checkpoint released, then let the new host claim it after stat
 revalidation. If ownership is active or uncertain, do not start another writer;
 ask the user to stop the previous session. Checkpoints are not automatic locks.
 Multiple jobs use separate handoffs. Ordinary questions require no checkpoint.
-No auto-cleanup:
-delete only an explicitly selected owned artifact after checking it is inactive,
-inside the authorized root and no longer needed. Never follow links during deletion.
+Cleanup: delete only owned artifacts, after checking they are inactive, inside the
+authorized root and no longer needed. Never follow links during deletion.
+- When a task ends, delete the build output and tool copies it put under
+  `.tinker/evidence/<task>/` (`bin`, `obj`, `node_modules`, installed tools): the
+  commit rebuilds them, and logs, test results, screenshots and reports stay. Stop
+  and remove the containers and volumes the task started, unless its checkpoint
+  keeps one and says who needs it and until when. The report names what went and
+  what stayed; without a shell, it gives the commands.
+- A Lead that started side sessions runs `python scripts/cleanup.py` once none of
+  them is working, and its report names what that removed. The script deletes only
+  idle leftovers: Tinker temp folders after 3 days, Claude scratchpads after 7 and
+  graph backups after 1. It only reports Docker space and evidence build output.
 Sessions are never cleaned up: archive, end or delete a session (this one, a side
 session or any other) only when the user names it in that request; finished and idle
 sessions stay open.
