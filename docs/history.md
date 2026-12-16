@@ -7,6 +7,20 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-16: cleanup when a task, or a Lead with side sessions, ends
+
+A full disk on the user's machine was traced to leftovers that nothing removed. In
+order of size: container volumes, Claude session scratchpads, eval and test temp
+folders, emulator copies unpacked in temp, and build output kept as task evidence.
+The organization's edition made the same change the same day.
+
+| Area | Decision |
+| --- | --- |
+| Adopted | `scripts/cleanup.py` deletes only what nothing has written to for a while: Tinker's temp folders (`tinker_eval_*`, `tinker_evaltest_*`, `tinker-graphify-*`, `tinker-task-*`, `claude-eval-*`) after 3 days, Claude session scratchpads (`<temp>/claude/<project>/<session>`) after 7, and graphify's `.gfy-replace-bak-*` files after 1. It never walks into or deletes through a link, keeps a locked folder as in use, runs one sweep at a time, and only reports evidence build output, Docker's reclaimable space and ticket-named containers and volumes. The gate asks before it runs without `--dry-run`, as for `reload.py`. The workspace policy's "No auto-cleanup" became "Cleanup": a task deletes the build output and tool copies it put under `.tinker/evidence/<task>/` and the containers it started, unless its checkpoint keeps one with an owner and an end date, and a Lead that started side sessions runs the script once they are done. `tests/test_eval_live.py` now removes its read-only git objects |
+| Why | 250+ `tinker_evaltest_*` folders had survived `rmtree(ignore_errors=True)`: git objects are read-only on Windows, so the delete failed without a word. Scratchpads of finished sessions reached tens of GB. A script cannot ask the app which sessions are live, and a session parked on Friday is already four days idle on Monday, so scratchpads wait 7 days; the cleanup that freed the space used 2 days, with the live session list checked by hand |
+| Rejected | A session-end hook: it cannot tell a finished session from a parked one, and it would delete on every machine with no opt-in. Deleting containers, volumes or evidence from the script: those carry data a later step may need, so the task that made them decides |
+| Evidence | New tests cover the dry run, idle versus fresh folders, a folder whose only fresh file is deep inside, a junction to a folder outside, read-only files, graph backups next to AST entries, evidence build output reported once, the lock, and limits below 2 days refused. The suite passed on Windows with Python 3.13 (291 tests) |
+
 ## 2026-12-04: one collapsed case fails the gate
 
 The organization's edition found that its gate passed a single-case regression; the
