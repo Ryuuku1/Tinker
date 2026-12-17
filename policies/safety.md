@@ -14,14 +14,24 @@ not inherently read-only. Use host isolation and restricted credentials for
 untrusted repositories. Never execute an untrusted remote script automatically.
 
 Explicit authorization is required for consequential actions listed in
-[AGENTS.md](../AGENTS.md), credential changes, branch deletion, force operations
-and broad destructive deletion. Before asking, prepare the exact scope and
-reviewable result. Never infer permission to publish from permission to implement.
-When authorized already, proceed within that scope without repetitive approval.
-The optional installed plugin's pre-tool hook applies this list natively: the app
-asks, or denies with a request id the user approves in that chat, and unattended
-runs are denied. Claude Code's bypass and auto modes are the user's standing approval,
-so there the hook adds no prompt and still denies tampering and unattended runs. It classifies command text, so it is a guard, not a sandbox; the
+[AGENTS.md](../AGENTS.md), credential changes, remote branch deletion, force
+operations and broad destructive deletion. Before asking, prepare the exact scope
+and reviewable result. Never infer permission to publish from permission to
+implement. When authorized already, proceed within that scope without repetitive
+approval. The optional installed plugin's pre-tool hook applies this list natively
+(leaving local branch, worktree, `git restore`, `reload.py` and `cleanup.py`
+cleanup ungated in attended chats): Claude Code asks (or uses a typed request id in
+`dontAsk`), Codex denies with a request id the user approves in that chat, and both
+skip prompts and denials for judged calls in `bypassPermissions` and `auto` modes.
+Antigravity sends `allow` on normal judged calls so the user's permission preset
+(Turbo, Auto or Request Review) governs without `force_ask` overriding Turbo, using
+`force_ask` for unjudged calls (`payload.incomplete`) and unmarked schedules
+(`schedule.unmarked`), and `ask` if an explicit review mode is passed. Unjudged
+calls and unmarked schedules never pass silently, and tampering with Tinker's
+runtime, state, plugin or installer and unattended (`[tinker scheduled run]`)
+sessions (including local cleanup, commits and pushes) remain denied in every host
+and mode. It classifies
+command text, so it is a guard, not a sandbox; the
 [enforcement boundary](../docs/providers.md#what-is-enforced-where) lists which
 actions a hook enforces and which rest on these instructions alone.
 

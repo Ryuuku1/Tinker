@@ -7,6 +7,17 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-17: quiet preset modes across Codex and Antigravity, and ungated local git cleanup
+
+Gate prompts and project deny rules were still interrupting routine worktree cleanup and
+quiet permission presets across hosts, as in the organization's edition.
+
+| Area | Decision |
+| --- | --- |
+| Adopted | `scripts/tinker_runtime.py` skips gate denials and prompts for judged calls in `bypassPermissions` and `auto` on both Claude Code and Codex (`QUIET_MODES`), and returns `allow` on Antigravity (`QUIET_ANTIGRAVITY_MODES`, case-normalized across empty, `turbo`, `always-proceed`, `always proceed`, `auto` and `bypasspermissions`) while using `ask` for an explicit review mode and `force_ask` only for `ALWAYS_GATED_LABELS` (`payload.incomplete`, `schedule.unmarked`). Tampering with Tinker's runtime, state, plugin or installer and unattended (`[tinker scheduled run]`) sessions remain denied first in every host and mode. Local cleanup (`git branch -d/-D/-m/-M/-f` and long flags, `git worktree remove` including `-f`/`--force`, `git restore` without `--staged`, and `scripts/reload.py` and `scripts/cleanup.py` without `--dry-run`) moved from `RULES` to `UNATTENDED_RULES`, `.claude/settings.json` dropped the 16 local-cleanup `Bash`/`PowerShell` deny rules while keeping the 38 destructive Git denies, and `_classify_segment` blanks literal `-m`/`--message` arguments on `git commit`, `git merge` and `git tag` after global Git options |
+| Why | Users who chose `auto` or bypass mode in Codex or Claude Code, or Turbo/Auto in Antigravity, already chose their prompt level. Antigravity's `PreToolUse` payload carries no active permission preset on `stdin`, so returning `force_ask` overrode Turbo in both the desktop app and the CLI, whereas `allow` lets the user's preset (Turbo, Auto or Request Review) govern. Local branch, worktree and working-tree restore cleanup are everyday task-end hygiene rather than remote or repository-history destruction, while unattended scheduled runs still have no person to supervise them |
+| Evidence | Focused tests in `tests/test_hook.py` and `tests/test_package.py` failed before each runtime change (including capitalized and spaced Antigravity mode strings) and passed after (108 tests across `test_hook` and `test_package`; 291 tests across the full suite on Windows with Python 3.13) |
+
 ## 2026-12-16: cleanup when a task, or a Lead with side sessions, ends
 
 A full disk on the user's machine was traced to leftovers that nothing removed. In

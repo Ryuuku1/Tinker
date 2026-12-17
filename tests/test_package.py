@@ -320,16 +320,21 @@ class PackageTests(unittest.TestCase):
     def test_claude_project_settings_deny_destructive_git_for_both_shells(self):
         settings = json.loads((ROOT / '.claude/settings.json').read_text(encoding='utf-8'))
         deny, ask = settings['permissions']['deny'], settings['permissions']['ask']
-        for pattern in ('git *push*--force*', 'git *reset*--hard*', 'git clean -*', 'git restore *',
-                        'git *branch* -D *', 'git *stash clear*', 'git *worktree remove*--force*'):
+        for pattern in ('git *push*--force*', 'git *reset*--hard*', 'git clean -*',
+                        'git *checkout -- *', 'git *stash clear*', 'git *gc*--prune=now*'):
             for tool in ('Bash', 'PowerShell'):
                 self.assertIn(f'{tool}({pattern})', deny)
         # Claude Code shows an ask rule's prompt even in bypass mode, where the user chose no prompts.
         self.assertEqual(ask, [])
         # A rule ending in `:*` is the legacy prefix form, whose other `*` match literally.
         self.assertFalse([rule for rule in deny if rule.endswith(':*)')], deny)
-        for command in ('git push origin --delete feat', 'git push origin -d feat', 'git push origin :feat'):
-            self.assertFalse([rule for rule in deny if fnmatch.fnmatchcase(f'Bash({command})', rule)], command)
+        for command in ('git push origin --delete feat', 'git push origin -d feat', 'git push origin :feat',
+                        'git branch -D feat', 'git branch -M old new', 'git branch -f feat HEAD~1',
+                        'git worktree remove --force wt', 'git worktree remove -f wt',
+                        'git restore a.py', 'git -C C:/dev/x restore a.py'):
+            for tool in ('Bash', 'PowerShell'):
+                self.assertFalse([rule for rule in deny if fnmatch.fnmatchcase(f'{tool}({command})', rule)],
+                                 f'{tool}: {command}')
         env = settings['env']
         self.assertEqual(env['PLAYWRIGHT_MCP_ISOLATED'], 'true')
         for origin in env['PLAYWRIGHT_MCP_ALLOWED_ORIGINS'].split(';'):

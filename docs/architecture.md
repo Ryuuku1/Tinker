@@ -37,8 +37,8 @@ launcher.
 | `scripts/update.py` | Self-update: fast-forwards the default branch when the checkout is on it, clean and without commits of its own, then re-runs the installer for each stale installation made from this checkout; `--check` only fetches and records how far behind it is | By the user in a terminal (the gate allows an agent only `--check` and `--dry-run`); `--check` daily by the installer's scheduled check |
 | `scripts/graphify_project.py` | Clean-commit Graphify graphs | On a graph request, or at task start when a playbook says `Graph: auto` |
 | `scripts/filter_test_log.py` | Command line for the runtime's test-log filter: keeps failures and totals of a noisy log, states what it trimmed | By the Lead, on noisy output |
-| `scripts/reload.py` | Fetches, removes worktrees and branches proven merged, fast-forwards the default branch | By the user, or `/tinker reload` (the gate asks unless `--dry-run`) |
-| `scripts/cleanup.py` | Deletes idle leftovers only: Tinker temp folders (3 days), Claude session scratchpads (7 days), graphify backups (1 day); reports evidence build output and Docker space | By a Lead that started side sessions, when they are done, or by the user (the gate asks unless `--dry-run`) |
+| `scripts/reload.py` | Fetches, removes worktrees and branches proven merged, fast-forwards the default branch | By the user, or `/tinker reload` (ungated in attended chats; denied without `--dry-run` in unattended runs) |
+| `scripts/cleanup.py` | Deletes idle leftovers only: Tinker temp folders (3 days), Claude session scratchpads (7 days), graphify backups (1 day); reports evidence build output and Docker space | By a Lead that started side sessions, when they are done, or by the user (ungated in attended chats; denied without `--dry-run` in unattended runs) |
 | `scripts/usage_report.py` | Tokens and estimated cost per workflow from Claude Code and Codex session logs, plus prompt-cache and advisor lines by request time | By the user and `status` |
 | `scripts/eval_live.py` | Live Claude Code eval runner and gate | By the user, or `/tinker eval` and `learn` |
 | `scripts/eval_hosts.py` | The same live cases on Codex or Antigravity, graded locally, one baseline per host | Through `eval_live.py run --host codex\|agy` |
@@ -86,8 +86,12 @@ pre-tool, stop and session end for all three hosts. A gated call passes four ste
    tool input. A call missing a field the gate needs, or naming a tool without a
    contract, gets `payload.incomplete`: a visible restriction, never a silent pass.
 2. **Classify.** Command text is lexed per shell; file tools are judged by resolved
-   path; schedules by their prompt's unattended marker. Tampering with Tinker's
-   runtime, state, plugin or installer is never grantable.
+   path; schedules by their prompt's unattended marker. Local cleanup (`git branch
+   -d/-D/-M/-f`, `git worktree remove` including `-f`/`--force`, `git restore`,
+   `scripts/reload.py` and `scripts/cleanup.py`) is ungated in attended chats (only
+   remote branch deletes remain `git.deleteBranch`) and denied in unattended scheduled
+   runs along with commits and pushes. Tampering with Tinker's runtime, state, plugin
+   or installer is never grantable.
 3. **Session state.** Presence (state, directory, last action) is rewritten by every
    hook. The unattended restriction lives in its own sticky file under
    `~/.tinker/state/unattended/`, written by the scheduled-run marker, by an
@@ -95,16 +99,19 @@ pre-tool, stop and session end for all three hosts. A gated call passes four ste
    removes it, so stale or concurrent presence writes cannot relax a run. Missing
    state is simply a new chat. This fails closed: an attended chat whose state became
    unreadable stays restricted, and the user approves in a new chat instead.
-4. **Decide and respond.** Restricted runs are denied with no grant path. Claude
-   Code asks through its own prompt (exit 2 denies); Antigravity uses `force_ask` or
-   `deny`, and `allow` for no objection, which leaves the call to the user's own
-   permission policy (the Antigravity CLI reads `{}` as a deny). Codex parses but does not support `ask` (the hook
-   fails and the tool runs), so Codex denies with a request id; the user types
-   `approve <id>` in that chat. In Claude Code's `dontAsk` mode the same typed path
-   is used because no prompt appears. In its `bypassPermissions` and `auto` modes the gate
-   adds no prompt: the user chose none (auto leaves each call to Claude Code's own
-   classifier), so a labelled call runs, while tampering with Tinker's state and
-   restricted runs are still denied.
+4. **Decide and respond.** Tampering and restricted (`[tinker scheduled run]`) runs
+   are denied in every host and mode with no grant path, and `payload.incomplete` and
+   `schedule.unmarked` never pass silently. For judged calls in attended chats, Claude
+   Code and Codex both skip gate prompts and denials in `bypassPermissions` and `auto`
+   modes (leaving `auto` to the host's own classifier). Otherwise Claude Code asks
+   through its own prompt (exit 2 denies) or uses a typed `approve <id>` grant in
+   `dontAsk` mode, and Codex (where `ask` is parsed but unsupported, failing open)
+   denies with a request id for typed `approve <id>` in that chat. Antigravity sends
+   `allow` for judged calls in normal payloads so the user's permission preset (Turbo,
+   Auto or Request Review) governs without `force_ask` overriding Turbo (the
+   Antigravity CLI reads `{}` as a deny); `force_ask` is used for
+   `payload.incomplete` and `schedule.unmarked`, and `ask` when an explicit review
+   mode is passed.
 
 A typed grant binds to a versioned operation fingerprint: host, chat, tool, working
 directory and the complete tool input, including edit and patch contents, argv array

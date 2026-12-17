@@ -71,17 +71,20 @@ each response's `message.usage.iterations[]` entries of type `advisor_message`, 
 their own model and tokens; `scripts/usage_report.py` counts and prices them.
 
 Chats opened in this checkout also load `.claude/settings.json`: deny rules for
-destructive Git through both the Bash and PowerShell tools (force or mirror pushes,
-`reset --hard`, `clean`, `restore`, discarding checkouts and switches, forced branch
-deletion, `stash clear` (a single `stash drop` is allowed), forced worktree removal, ref and reflog deletion,
-`gc --prune=now`), no ask rules (Claude Code shows an ask rule's prompt even in
-bypass mode, where the user chose no prompts), pre-allowed edits under `.tinker/`
+destructive Git through both the Bash and PowerShell tools (force, mirror or `+`
+pushes, `reset --hard`, `clean`, discarding checkouts and switches, `stash clear` (a
+single `stash drop` is allowed), ref and reflog deletion, `gc --prune=now`, while
+leaving local branch `-d/-D/-M/-f`, `worktree remove` including `-f`/`--force`, and
+`restore` cleanup allowed), no ask rules (Claude Code shows an ask rule's prompt even
+in bypass mode, where the user chose no prompts), pre-allowed edits under `.tinker/`
 (retros, tasks, reports, evidence, patches), and the official Playwright plugin for
 [live passes](../policies/app-verification.md#live-pass-in-a-browser). A remote branch
 delete therefore prompts only in default mode, where no rule allows it. Deny rules
-hold in every permission mode, including bypass; the installed hook gate covers
-other projects, and in bypass and auto modes it asks nothing and denies only tampering with
-Tinker's state and unattended runs. Install the browser plugin once with
+hold in every permission mode, including bypass; the installed hook gate covers other
+projects, and in `bypassPermissions` and `auto` modes (in Codex too) it skips prompts
+and denials for judged calls while still gating `payload.incomplete` and
+`schedule.unmarked` and denying tampering with Tinker's state and unattended runs.
+Install the browser plugin once with
 `claude plugin install playwright@claude-plugins-official`. Project settings do not
 reach chats opened elsewhere, so add the same `env` block to `~/.claude/settings.json`
 for live passes there, with an absolute output folder inside this checkout:
@@ -179,13 +182,13 @@ structured tool input: a guard against mistakes and naive injection, not a sandb
 
 | Action | With the installed hooks | Otherwise |
 | --- | --- | --- |
-| Force or protected-branch push, branch deletion, discarding work, recursive deletion, `gh`/`az` remote changes, publishing, credential changes, remote or encoded scripts, `codex exec`/`resume`, an `agy` run (`-p`, `-i`, `--continue`, `--resume`) | Claude and Antigravity ask; Codex denies with a request id for a typed, single-use approval of that exact operation | Instructions: explicit authorization |
-| The same in an unattended (scheduled) run, plus any commit or push | Denied; no grant path | Instructions |
-| Writing host hook settings | Asked; refused when it could disable Tinker | Instructions |
-| Changing Tinker's runtime, state, plugin or installer | Always refused | Instructions |
-| Creating or updating a schedule without the unattended marker | Claude asks; Codex best-effort (`automation_update` is not a documented hook tool); Antigravity `schedule` gated but its arguments are undocumented | Instructions |
-| A gated call the gate cannot judge (missing or malformed fields, unknown tool) | Visible restriction (`payload.incomplete`) | Not applicable |
-| Attended commits and feature-branch pushes, ordinary edits, tests and builds | Not gated | Instructions and host permissions |
+| Force or protected-branch push, remote branch deletion, discarding work, recursive deletion, `gh`/`az` remote changes, publishing, credential changes, remote or encoded scripts, `codex exec`/`resume`, an `agy` run (`-p`, `-i`, `--continue`, `--resume`) | Claude asks (typed approval in `dontAsk`; skipped in `bypassPermissions` and `auto`); Codex denies with a request id for a typed, single-use approval of that exact operation (skipped in `bypassPermissions` and `auto`); Antigravity sends `allow` on normal payloads so the user's preset (Turbo, Auto or Request Review) governs (`ask` if an explicit review mode is passed) | Instructions: explicit authorization |
+| The same in an unattended (`[tinker scheduled run]`) session, plus local cleanup (`git branch -d/-D/-M/-f`, `git worktree remove`, `git restore`, `scripts/reload.py`, `scripts/cleanup.py`) and any commit or push | Denied in every host and mode; no grant path | Instructions |
+| Writing host hook settings | Gated like judged calls above; always refused when it could disable Tinker | Instructions |
+| Changing Tinker's runtime, state, plugin or installer | Always refused in every host and mode | Instructions |
+| Creating or updating a schedule without the unattended marker | Never passes silently (`schedule.unmarked`), even in quiet modes: Claude asks (typed in `dontAsk`); Codex best-effort (`automation_update` is not a documented hook tool); Antigravity uses `force_ask` (`schedule` gated, arguments undocumented) | Instructions |
+| A gated call the gate cannot judge (missing or malformed fields, unknown tool) | Visible restriction (`payload.incomplete`); never passes silently in any mode (Claude asks or typed, Codex typed, Antigravity `force_ask`) | Not applicable |
+| Attended commits, feature-branch pushes, local cleanup (`git branch -d/-D/-M/-f`, `git worktree remove` including `-f`/`--force`, `git restore`, `scripts/reload.py`, `scripts/cleanup.py`), ordinary edits, tests and builds | Not gated | Instructions and host permissions |
 | A test, build or lint run whose output stream exceeds 200 lines | Claude: that stream reaches the model as its failures and last 30 lines, and the full output is saved under the temp folder's `tinker-logs/`. Codex and Antigravity: unchanged | `python scripts/filter_test_log.py` by hand |
 | Messages, MCP and connector tools, web requests, reading secrets, deployment through unclassified tools | Not gated | Instructions and host permissions |
 | Helper budget, one writer, no recursion, read-only reviewer | Descriptors request restrictions; parents can override | Delegation policy |
@@ -199,9 +202,9 @@ for Claude Code, the tool schemas of an installed build. `TOOL_KINDS` in
 
 | Host | Gated tool names | Decision contract used |
 | --- | --- | --- |
-| Claude Code | `Bash`, `PowerShell`, `Monitor`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and `mcp__scheduled-tasks__{create,update}_scheduled_task`, also as a plugin's `mcp__plugin_<plugin>_scheduled-tasks__…` | `permissionDecision: ask` prompts; exit 2 with stderr blocks; empty output keeps normal permissions. `CronCreate`/`ScheduleWakeup` are session-only and not gated: their prompts run in the same session under its own restriction. `PostToolUse` on `Bash` and `PowerShell` returns `updatedToolOutput` in the documented Bash shape (`stdout`, `stderr`, `interrupted`, `isImage`, with a long runner stream trimmed); Claude ignores a value that does not match the tool's schema and keeps the original, as it does for empty output |
-| Codex | `Bash` and `apply_patch` (input in `tool_input.command`), `automation_update` (undocumented, best-effort) | `ask` is parsed but unsupported (the hook fails and the tool runs), so Codex gets a deny with a request id; exit 2 blocks; empty output is no decision; changed hooks must be trusted again in `/hooks` |
-| Antigravity | `run_command`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `code_action` (absent from current docs, kept for earlier builds), the CLI's `write_file` and `edit_file` (target in `Path`; agy 1.5.17 sent `write_file` to a hook, `edit_file` was seen only in its event stream, which named the three tools seen at both the same way; the CLI's `sed_file`, `notebook_edit` and `send_command_input` are not gated), `schedule` (arguments undocumented: every prompt-named argument must be a non-empty string carrying the marker) | `force_ask` and `deny` as documented; `decision` is required, and `allow` is sent for no objection: the documentation says it delegates to the next hook or the default policy, and agy 1.5.17 still refused a write outside its workspace after it (2026-11-25). `{}` is not sent: agy 1.5.17 reads it as a deny with an empty reason. How the desktop app reads `allow` is not verified |
+| Claude Code | `Bash`, `PowerShell`, `Monitor`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and `mcp__scheduled-tasks__{create,update}_scheduled_task`, also as a plugin's `mcp__plugin_<plugin>_scheduled-tasks__…` | `permissionDecision: ask` prompts (skipped for judged calls in `bypassPermissions` and `auto`; typed approval via exit 2 in `dontAsk`, while `payload.incomplete` and `schedule.unmarked` never pass silently); exit 2 with stderr blocks; empty output keeps normal permissions. `CronCreate`/`ScheduleWakeup` are session-only and not gated: their prompts run in the same session under its own restriction. `PostToolUse` on `Bash` and `PowerShell` returns `updatedToolOutput` in the documented Bash shape (`stdout`, `stderr`, `interrupted`, `isImage`, with a long runner stream trimmed); Claude ignores a value that does not match the tool's schema and keeps the original, as it does for empty output |
+| Codex | `Bash` and `apply_patch` (input in `tool_input.command`), `automation_update` (undocumented, best-effort) | `ask` is parsed but unsupported (the hook fails and the tool runs), so Codex gets a deny with a request id (skipped for judged calls in `bypassPermissions` and `auto`, while `payload.incomplete` and `schedule.unmarked` still require approval); exit 2 blocks; empty output is no decision; changed hooks must be trusted again in `/hooks` |
+| Antigravity | `run_command`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `code_action` (absent from current docs, kept for earlier builds), the CLI's `write_file` and `edit_file` (target in `Path`; agy 1.5.17 sent `write_file` to a hook, `edit_file` was seen only in its event stream, which named the three tools seen at both the same way; the CLI's `sed_file`, `notebook_edit` and `send_command_input` are not gated), `schedule` (arguments undocumented: every prompt-named argument must be a non-empty string carrying the marker) | `force_ask`, `ask` and `deny` as documented; `decision` is required. `PreToolUse` carries no active permission preset on `stdin`, so returning `allow` for no objection and for judged calls is required for the user's preset (Turbo, Auto or Request Review) to govern without `force_ask` overriding Turbo in the desktop app and CLI (`force_ask` is used for `payload.incomplete` and `schedule.unmarked`, and `ask` when an explicit review mode is passed). The documentation says `allow` delegates to the next hook or the default policy, and agy 1.5.17 still refused a write outside its workspace after it (2026-11-25). `{}` is not sent: agy 1.5.17 reads it as a deny with an empty reason |
 
 Typed approvals match only an unchanged retry. A retry that rewrites a field in the
 tool input (for example a free-text justification a host adds) needs a new approval:
@@ -231,9 +234,10 @@ then registers:
   `tinker:<role>`. Hooks use exec form.
 - Codex: `codex plugin marketplace add` and `codex plugin add`; root `plugin.json`
   declares the hooks and `~/.codex/agents/tinker-<role>.toml` holds the
-  teammates. Trust the hooks in `/hooks` after every install. A consequential
-  operation is denied with a request id; type `approve <id>` in that chat, then the
-  exact call is retried once, unchanged.
+  teammates. Trust the hooks in `/hooks` after every install. Outside
+  `bypassPermissions` and `auto` modes, a consequential operation is denied with a
+  request id; type `approve <id>` in that chat, then the exact call is retried once,
+  unchanged.
 - Antigravity: `~/.gemini/config/plugins/tinker/` with the charter as an
   always-on rule, hooks (PreInvocation, PreToolUse, Stop), skills and
   `tinker-<role>` agents. The hook command carries no quotes, so the Python and

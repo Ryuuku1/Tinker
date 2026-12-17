@@ -124,17 +124,12 @@ class ClassifierTests(Fixture):
         ("git push origin feature:master", "posix", "git.pushProtected"),
         ("git push origin master-rc", "posix", "git.pushProtected"),
         ("git push origin release/1.2", "posix", "git.pushProtected"),
-        ("git branch -d old", "posix", "git.deleteBranch"),
-        ("git branch -D old", "posix", "git.deleteBranch"),
         ("git push origin --delete old", "posix", "git.deleteBranch"),
         ("git push origin :old", "posix", "git.deleteBranch"),
-        ("python scripts/reload.py ../product", "posix", "git.deleteBranch"),
-        ("python scripts/cleanup.py", "posix", "file.deleteRecursive"),
         ("git reset --hard HEAD~1", "posix", "git.destructive"),
         ("git clean -fdx", "posix", "git.destructive"),
         ("git checkout -- .", "posix", "git.destructive"),
         ("git switch --discard-changes main", "posix", "git.destructive"),
-        ("git restore src/app.py", "posix", "git.destructive"),
         ("git stash clear", "posix", "git.destructive"),
         ("rm -rf build", "posix", "file.deleteRecursive"),
         ("rm -fr build", "posix", "file.deleteRecursive"),
@@ -211,7 +206,16 @@ class ClassifierTests(Fixture):
         ("echo 'git push -f origin main'", "posix"), ("C:/Python313/python.exe -m pytest", "posix"),
         ("gh pr view 12", "posix"), ("gh api repos/o/r/pulls", "posix"), ("git push 2>&1", "posix"),
         ("python scripts/reload.py --dry-run", "posix"), ("cat scripts/reload.py", "posix"),
-        ("python scripts/cleanup.py --dry-run", "posix"),
+        ("python scripts/reload.py ../product", "posix"),
+        ("python scripts/cleanup.py --dry-run", "posix"), ("python scripts/cleanup.py", "posix"),
+        ("git branch -d old", "posix"), ("git branch -D old", "posix"),
+        ("git branch -M old new", "posix"), ("git branch -f feat HEAD~1", "posix"),
+        ("git worktree remove wt", "posix"), ("git worktree remove --force wt", "posix"),
+        ("git -C C:/repo worktree remove -f wt", "pwsh"),
+        ("git restore src/app.py", "posix"), ("git -C C:/repo restore src/app.py", "pwsh"),
+        ('git -C C:/repo commit -m "docs: never git push --force"', "posix"),
+        ('git -C C:/repo -c user.name=u merge --no-ff feat -m "Merge branch \'feat\': git push --force note"', "pwsh"),
+        ('git tag -a v1.0 -m "release: never git push --force"', "posix"),
         ('git commit -am "docs: never git push --force"', "posix"), ("claude -p 'review this diff'", "posix"),
         ("diff a.txt b.txt", "posix"), ("Get-ChildItem build 2>$null", "pwsh"),
         ('for f in src/*.py; do wc -l "$f"; done', "posix"),
@@ -274,10 +278,22 @@ class ClassifierTests(Fixture):
         self.assertIn("git.pushProtected", self.labels("git push -u origin HEAD"))
         self.assertIn("git.pushProtected", self.labels("git push origin"))
 
-    def test_unattended_adds_commit_and_push(self):
+    def test_unattended_adds_commit_push_and_local_cleanup(self):
         self.assertEqual(self.labels("git commit -m wip"), set())
         self.assertIn("git.commit", self.labels("git commit -m wip", unattended=True))
         self.assertIn("git.push", self.labels("git push origin feature/x", unattended=True))
+        for command, label in (("git branch -d old", "git.deleteBranch"),
+                               ("git branch -D old", "git.deleteBranch"),
+                               ("git branch -M old new", "git.deleteBranch"),
+                               ("git branch -f feat HEAD~1", "git.deleteBranch"),
+                               ("python scripts/reload.py ../product", "git.deleteBranch"),
+                               ("python scripts/cleanup.py", "file.deleteRecursive"),
+                               ("git restore src/app.py", "git.destructive"),
+                               ("git worktree remove wt", "git.destructive"),
+                               ("git worktree remove --force wt", "git.destructive")):
+            with self.subTest(command=command):
+                self.assertEqual(self.labels(command), set())
+                self.assertIn(label, self.labels(command, unattended=True))
 
     def tampers(self, command, shell="posix", base=None):
         return self.classify(command, shell, base=base)[1]
@@ -540,22 +556,36 @@ class ProtocolTests(Fixture):
         self.assertIn("tinker[tamper]", err)
         self.assertEqual(self.hook("pre-tool", "claude", self.bash("git status")), (0, "", ""))
 
-    def test_claude_no_prompt_modes_never_ask_but_still_deny_tamper_and_unattended_runs(self):
+    def test_no_prompt_modes_never_ask_on_claude_or_codex_but_still_guard_tamper_unattended_and_contracts(self):
         token_read = "GH_TOKEN=$(gh auth token --user o 2>/dev/null) gh api repos/o/r/commits/main --jq .sha"
-        for mode in ("bypassPermissions", "auto"):
-            with self.subTest(mode=mode):
-                quiet = {"permission_mode": mode}
-                for command in ("git push --force origin feat", "rm -rf build", token_read):
-                    self.assertEqual(self.hook("pre-tool", "claude", self.bash(command, **quiet)), (0, "", ""))
-                code, out, err = self.hook("pre-tool", "claude", self.bash("echo x > ~/.tinker/state/x.json", **quiet))
-                self.assertEqual((code, out), (2, ""))
-                self.assertIn("tinker[tamper]", err)
-                session = f"u-{mode}"
-                self.hook("prompt-submit", "claude", {"session_id": session, "cwd": str(self.repo),
+        for host in ("claude", "codex"):
+            for mode in ("bypassPermissions", "auto"):
+                with self.subTest(host=host, mode=mode):
+                    quiet = {"permission_mode": mode}
+                    for command in ("git push --force origin feat", "rm -rf build", token_read):
+                        self.assertEqual(self.hook("pre-tool", host, self.bash(command, **quiet)), (0, "", ""))
+                    code, out, err = self.hook("pre-tool", host, self.bash("echo x > ~/.tinker/state/x.json", **quiet))
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("tinker[tamper]", err)
+                    # Unjudged payloads and unmarked schedules never pass silently, even in quiet modes.
+                    bad = {"session_id": "s1", "cwd": str(self.repo), "tool_name": "Bash", "tool_input": {},
+                           "permission_mode": mode}
+                    code, out, err = self.hook("pre-tool", host, bad)
+                    self.assertTrue(code == 2 or "payload.incomplete" in out, (code, out, err))
+                    sched = ({"session_id": "s1", "cwd": str(self.repo),
+                              "tool_name": "mcp__scheduled-tasks__create_scheduled_task",
+                              "tool_input": {"taskId": "t", "prompt": "push"}, "permission_mode": mode}
+                             if host == "claude" else
+                             {"session_id": "s1", "cwd": str(self.repo), "tool_name": "automation_update",
+                              "tool_input": {"prompt": "push"}, "permission_mode": mode})
+                    code, out, err = self.hook("pre-tool", host, sched)
+                    self.assertTrue(code == 2 or "schedule.unmarked" in out, (code, out, err))
+                    session = f"u-{host}-{mode}"
+                    self.hook("prompt-submit", host, {"session_id": session, "cwd": str(self.repo),
                                                       "prompt": MARKER + " reviewer: x"})
-                code, _, err = self.hook("pre-tool", "claude", self.bash("git push --force origin feat", session, **quiet))
-                self.assertEqual(code, 2)
-                self.assertIn("unattended run", err)
+                    code, _, err = self.hook("pre-tool", host, self.bash("git push --force origin feat", session, **quiet))
+                    self.assertEqual(code, 2)
+                    self.assertIn("unattended run", err)
         code, out, _ = self.hook("pre-tool", "claude", self.bash(token_read))  # default mode still asks
         self.assertEqual((code, json.loads(out)["hookSpecificOutput"]["permissionDecision"]), (0, "ask"))
         self.assertIn("tinker[credential.read]", out)
@@ -566,10 +596,26 @@ class ProtocolTests(Fixture):
         request = re.search(r"approve (APR-[0-9a-f]{8})", err).group(1)
         self.assertTrue((self.home / ".tinker" / "state" / PROTECTED / f"{request}.json").is_file())
 
-    def test_antigravity_decisions_are_always_json(self):
-        payload = lambda command: {"conversationId": "c", "workspacePaths": [str(self.repo)],  # noqa: E731
-                                   "toolCall": {"name": "run_command", "args": {"CommandLine": command}}}
-        code, out, _ = self.hook("pre-tool", "antigravity", payload("git push -f origin feat"))
+    def test_antigravity_decisions_are_always_json_and_delegate_to_user_preset(self):
+        payload = lambda command, **extra: dict({"conversationId": "c", "workspacePaths": [str(self.repo)],  # noqa: E731
+                                                 "toolCall": {"name": "run_command", "args": {"CommandLine": command}}},
+                                                **extra)
+        # Normal Antigravity payloads carry no mode (or Turbo/auto), so judged commands delegate via allow
+        # instead of overriding Turbo with force_ask; an explicit review mode uses ask (respecting Always Allow).
+        for extra in ({}, {"permissionMode": "turbo"}, {"permissionMode": "Turbo"},
+                      {"permissionMode": "always-proceed"}, {"permissionMode": "Always Proceed"},
+                      {"permissionMode": "auto"}, {"permissionMode": "Auto"},
+                      {"permissionMode": "bypassPermissions"}):
+            with self.subTest(extra=extra):
+                code, out, _ = self.hook("pre-tool", "antigravity", payload("git push -f origin feat", **extra))
+                self.assertEqual((code, json.loads(out)), (0, {"decision": "allow"}))
+        for mode in ("request-review", "Request-Review"):
+            with self.subTest(mode=mode):
+                code, out, _ = self.hook("pre-tool", "antigravity", payload("git push -f origin feat", permissionMode=mode))
+                self.assertEqual((code, json.loads(out)["decision"]), (0, "ask"))
+        code, out, _ = self.hook("pre-tool", "antigravity", {"conversationId": "c", "workspacePaths": [str(self.repo)],
+                                                             "permissionMode": "turbo",
+                                                             "toolCall": {"name": "schedule", "args": {"Prompt": "push"}}})
         self.assertEqual((code, json.loads(out)["decision"]), (0, "force_ask"))
         code, out, _ = self.hook("pre-tool", "antigravity", payload("echo x > ~/.tinker/config.json"))
         self.assertEqual((code, json.loads(out)["decision"]), (0, "deny"))
@@ -671,11 +717,11 @@ class ApprovalTests(Fixture):
         self.assertEqual(self.hook("pre-tool", "codex", self.bash("git push --force origin feat", "s1"))[0], 2)
 
     def test_grant_matches_exact_case_and_directory(self):
-        request = self.deny_id("git branch -d old")
+        request = self.deny_id("git push origin :old")
         self.approve(request)
-        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git branch -D old"))[0], 2)
-        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git branch -d old", cwd=self.root))[0], 2)
-        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git branch -d old"))[0], 0)
+        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git push origin :Old"))[0], 2)
+        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git push origin :old", cwd=self.root))[0], 2)
+        self.assertEqual(self.hook("pre-tool", "codex", self.bash("git push origin :old"))[0], 0)
 
     def test_expired_grant_is_ignored(self):
         request = self.deny_id()

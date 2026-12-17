@@ -155,9 +155,10 @@ says so. Do this once per project, and let `/tinker learn` refine it over time.
 #### Claude Code extras
 
 - **Destructive-Git guard.** Chats opened in this checkout load `.claude/settings.json`,
-  which denies force pushes, `reset --hard`, `clean`, `restore`, forced branch and
-  worktree deletion and similar. It has no ask rules, so bypass mode never stops for
-  an approval. Installed mode gets the equivalent from the approval gate.
+  which denies force pushes, `reset --hard`, `clean`, discarding `checkout`/`switch`,
+  `stash clear` and ref/reflog pruning, while leaving local branch, worktree and
+  `restore` cleanup allowed. It has no ask rules, so bypass mode never stops for an
+  approval. Installed mode gets the equivalent from the approval gate.
 - **Browser live passes.** Install the official Playwright plugin once:
   `claude plugin install playwright@claude-plugins-official`. Chats opened here are
   already configured for it (isolated profile, `localhost` and `127.0.0.1` only).
@@ -256,12 +257,12 @@ python scripts/cleanup.py --dry-run             # idle temp leftovers it would d
 `reload.py` fetches, removes only worktrees and branches proven merged (an ancestor of
 the default branch, every commit already upstream, or the head of a merged pull
 request), keeps anything dirty, locked or in use, and fast-forwards the default branch.
-The installed gate asks before it runs without `--dry-run`, except in Claude Code's
-bypass mode. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
+Attended chats run it without a gate prompt; unattended scheduled runs deny it without
+`--dry-run`. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
 temp folders after 3 days, Claude session scratchpads after 7 (a session parked on Friday
 is four days idle by Monday) and graph backups after 1. It never follows a link, keeps
-locked folders, and only reports evidence build output and Docker space; the gate asks
-the same way. `usage_report.py` reads
+locked folders, and only reports evidence build output and Docker space; attended and
+unattended runs treat it the same way. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,
@@ -426,11 +427,16 @@ registers it with `claude`, `codex` and as an Antigravity plugin. It replaces or
 deletes only files it recorded with their hash, restores the previous files if an
 update fails, and reports each app separately: one app can be current while another
 is stale or waiting for a recovery command. Force pushes, protected-branch pushes,
-branch deletion, discarding work, recursive deletes, remote changes, publishing and
-credential changes need your approval; scheduled runs cannot approve anything. In
-Claude Code's bypass and auto modes it asks nothing: you chose no prompts (auto leaves
-each call to Claude Code's own classifier), so it denies only tampering with Tinker's
-state and unattended runs. It also
+remote branch deletion, discarding work, recursive deletes, remote changes, publishing
+and credential changes are gated, while local branch, worktree and `restore` cleanup
+runs without a gate prompt in attended chats. In Claude Code and Codex
+`bypassPermissions` and `auto` modes the gate skips prompts and denials for judged
+calls, and in Antigravity it sends `allow` on normal judged calls so your permission
+preset (Turbo, Auto or Request Review) governs without `force_ask` overriding Turbo.
+Unjudged calls (`payload.incomplete`) and unmarked schedules (`schedule.unmarked`)
+never pass silently, and tampering with Tinker's runtime, state, plugin or installer
+and unattended (`[tinker scheduled run]`) sessions (including local cleanup, commits
+and pushes) remain denied in every host and mode. It also
 schedules the daily update check of [section 7](#7-keep-it-up-to-date). See
 [per-app details and limits](docs/providers.md#optional-user-level-install).
 

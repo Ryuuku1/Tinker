@@ -6,7 +6,7 @@ Hook events read the app's hook JSON on stdin:
                  PreInvocation, without the charter, which is a plugin rule there)
   prompt-submit  presence; the scheduled-run marker; `approve <id>` typed by the user
   pre-tool       the approval gate: consequential operations ask through the app, or are
-                 denied with a request id (none in Claude's bypass and auto modes);
+                 denied with a request id (none in quiet or user-preset modes);
                  tampering with Tinker is never allowed
   post-tool      Claude only: a long test, build or lint output reaches the model as its
                  failures and last lines; the full output is saved under the temp folder
@@ -46,9 +46,11 @@ DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CHARTER = ("AGENTS.md", "policies", "roles", "templates", "profiles", ".agents/skills")
 # Claude asks through its own prompt; in these modes nobody answers it, so the typed path is used.
 TYPED_CLAUDE_MODES = {"dontAsk"}
-# The user chose no approval prompts in these modes (auto leaves each call to Claude Code's own classifier), so the
-# gate adds none; tamper and unattended runs still deny.
-QUIET_CLAUDE_MODES = {"bypassPermissions", "auto"}
+# The user chose no extra gate prompts in these modes (Antigravity's default/Turbo/auto payloads delegate to the
+# user's own permission preset); tamper, unattended runs, incomplete payloads and unmarked schedules stay gated.
+QUIET_MODES = {"bypassPermissions", "auto"}
+QUIET_ANTIGRAVITY_MODES = {"", "turbo", "always-proceed", "always proceed", "auto", "bypasspermissions"}
+ALWAYS_GATED_LABELS = {"payload.incomplete", "schedule.unmarked"}
 
 
 # ---------------------------------------------------------------- locations and files
@@ -468,19 +470,13 @@ def _rx(pattern):
 PROTECTED_BRANCH = _rx(r"^(?:refs/heads/)?(?:main|master|production|release)(?:[-./][\w./-]*)?$")
 RULES = [
     ("git.forcePush", _rx(r"\bgit\b.*\bpush\b.*(?:\s--force\S*|\s-[a-z]*f[a-z]*\b|\s\+\S)")),
-    ("git.deleteBranch", _rx(r"\bgit\b.*(?:\bbranch\b.*\s(?:-[a-z]*d[a-z]*|--delete)\b"
-                             r"|\bpush\b.*(?:\s(?:--delete|-d)\b|\s:\S))")),
-    # reload.py deletes proven-merged branches and worktrees through git, out of this gate's sight: it asks too.
-    ("git.deleteBranch", _rx(r"\b(?:python3?|py)(?:\.exe)?\b.*\breload\.py\b(?!.*\s--dry-run\b)")),
-    # cleanup.py deletes idle temp leftovers, also out of this gate's sight: it asks too.
-    ("file.deleteRecursive", _rx(r"\b(?:python3?|py)(?:\.exe)?\b.*\bcleanup\.py\b(?!.*\s--dry-run\b)")),
+    ("git.deleteBranch", _rx(r"\bgit\b.*\bpush\b.*(?:\s(?:--delete|-d)\b|\s:\S)")),
     ("git.pushProtected", _rx(r"\bgit\b.*\bpush\b.*\s(?:[^\s:]*:)?(?:refs/heads/)?"
                               r"(?:main|master|production|release)(?:[-./][\w./-]*)?(?=[\s\"']|$)")),
     ("git.destructive", _rx(r"\bgit\b.*\b(?:reset\b.*--hard|clean\b.*(?:\s-[a-z]*f|\s--force\b)"
                             r"|checkout\b.*(?:\s-f\b|\s--force\b|\s--(?=\s|$)|\s\.(?=\s|$))"
                             r"|switch\b.*(?:\s-f\b|\s--force\b|\s--discard-changes\b)"
-                            r"|restore\b(?!.*--staged)|stash\s+clear\b"
-                            r"|worktree\s+remove\b.*(?:\s-f\b|\s--force\b))")),
+                            r"|stash\s+clear\b)")),
     ("file.deleteRecursive", _rx(r"\b(?:rm|ri|rd|rmdir|del|erase|Remove-Item)\b(?!.*--cached)"
                                  r".*\s(?:-[fiv]*r[fiv]*|--recursive|-rec\w*)\b"
                                  r"|\b(?:rd|rmdir|del|erase)\b.*\s/s\b|\bfind\b.*\s-delete\b"
@@ -513,7 +509,14 @@ RULES = [
                         r"|\bagy(?:\.exe|\.cmd)?\s(?:.*\s)?(?:-[pirc]|--(?:print|prompt|prompt-interactive|continue"
                         r"|resume|conversation))(?=[\s=]|$)")),
 ]
-UNATTENDED_RULES = [("git.push", _rx(r"\bgit\b.*\bpush\b")), ("git.commit", _rx(r"\bgit\b.*\bcommit\b"))]
+UNATTENDED_RULES = [
+    ("git.push", _rx(r"\bgit\b.*\bpush\b")),
+    ("git.commit", _rx(r"\bgit\b.*\bcommit\b")),
+    ("git.deleteBranch", _rx(r"\bgit\b.*\bbranch\b.*\s(?:-[a-z]*[dmf][a-z]*|--(?:delete|move|force))\b")),
+    ("git.deleteBranch", _rx(r"\b(?:python3?|py)(?:\.exe)?\b.*\breload\.py\b(?!.*\s--dry-run\b)")),
+    ("file.deleteRecursive", _rx(r"\b(?:python3?|py)(?:\.exe)?\b.*\bcleanup\.py\b(?!.*\s--dry-run\b)")),
+    ("git.destructive", _rx(r"\bgit\b.*\b(?:restore\b(?!.*--staged)|worktree\s+remove\b)")),
+]
 # Literal messages only; -am, -sm and the like end in -m (git's flags that take no value come before it).
 COMMIT_MESSAGE = _rx(r"(\s(?:-[asnqve]*m|--message)(?:\s+|=))(\"(?:[^\"\\$`]|\\.)*\"|'[^']*')")
 DOWNLOADERS = _rx(r"\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b")
@@ -792,12 +795,21 @@ def _git_reads(rest):
     return sub in GIT_READ_ONLY
 
 
+def _git_subcommand(args):
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        option = args[i].split("=", 1)[0]
+        i += 2 if option in GIT_OPTIONS_WITH_VALUE and "=" not in args[i] else 1
+    return args[i].lower() if i < len(args) else ""
+
+
 def _classify_segment(seg, previous, verb, args, base, unattended, labels, tamper, name_rx, depth, shell="posix"):
     raw = seg["raw"]
     # Messages are blanked only when nothing in the command can run, since the regex's quotes can differ from the
     # shell's: no $, backtick, <( ) or >( ), and no ( ) outside quotes (PowerShell runs those).
     runs = re.search(r"[$`]|[<>]\(", raw) or "(" in re.sub(r"'[^']*'|\"[^\"]*\"", "", raw)
-    text = COMMIT_MESSAGE.sub(r"\1''", raw) if verb == "git" and args[:1] == ["commit"] and not runs else raw
+    blank_msg = verb == "git" and _git_subcommand(args) in ("commit", "merge", "tag") and not runs
+    text = COMMIT_MESSAGE.sub(r"\1''", raw) if blank_msg else raw
     labels.update(name for name, rx in RULES if rx.search(text))
     if unattended:
         labels.update(name for name, rx in UNATTENDED_RULES if rx.search(text))
@@ -1055,6 +1067,7 @@ def normalize_call(host, raw):
         cwd = next((v for k, v in args.items() if isinstance(v, str) and k.lower() in ("cwd", "workingdirectory")), "")
         call.update(session=str(raw.get("conversationId") or ""), cwd=cwd or (workspaces[0] if workspaces else ""),
                     tool=str(tool_call.get("name") or ""), transcript=str(raw.get("transcriptPath") or ""),
+                    permission_mode=str(raw.get("permissionMode") or raw.get("permission_mode") or ""),
                     invocation=raw.get("invocationNum"))
     else:
         data = raw.get("tool_input")
@@ -1332,8 +1345,11 @@ def repository_lines(root, cwd):
 APPROVAL_NOTES = {
     "claude": "Consequential operations show the app's Allow/Deny prompt, except in bypass and auto modes, where the "
               "user chose no prompts. In unattended runs they are denied.",
-    "codex": "Consequential operations are denied with a request id; the user approves by typing `approve <id>` in this chat, then the exact call is retried once, unchanged.",
-    "antigravity": "Consequential operations always ask through the app's own approval prompt.",
+    "codex": "Consequential operations are denied with a request id, except in bypass and auto modes, where the user "
+             "chose no prompts; the user approves by typing `approve <id>` in this chat, then the exact call is "
+             "retried once, unchanged. In unattended runs they are denied.",
+    "antigravity": "Consequential operations delegate to the user's Antigravity permission preset (or ask in review "
+                   "mode); incomplete payloads and unmarked schedules always ask, and unattended runs are denied.",
 }
 
 
@@ -1425,9 +1441,9 @@ class Output:
             self._write()
         return 0
 
-    def ask(self, reason):
+    def ask(self, reason, force=False):
         if self.host == "antigravity":
-            self._write({"decision": "force_ask", "reason": reason})
+            self._write({"decision": "force_ask" if force else "ask", "reason": reason})
         else:
             self._write({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                                                 "permissionDecisionReason": reason}})
@@ -1582,13 +1598,18 @@ def decide(host, payload, out):
         ending = f"Report what you would have run in your final message instead: {operation}"
         return out.deny(f"{tag} This chat is an unattended run ({restricted}): consequential operations are denied."
                         f"{unjudged}{hint} {ending}")
-    if host == "claude" and call["permission_mode"] in QUIET_CLAUDE_MODES:
-        save_session(host, call["session"], record, state="working", last_action=f"ran in {call['permission_mode']} mode ({','.join(sorted(labels))})")
+    quiet = (call["permission_mode"].strip().lower() in QUIET_ANTIGRAVITY_MODES if host == "antigravity"
+             else host in ("claude", "codex") and call["permission_mode"] in QUIET_MODES)
+    if quiet and not (labels & ALWAYS_GATED_LABELS):
+        mode = call["permission_mode"] or "preset"
+        save_session(host, call["session"], record, state="working",
+                     last_action=f"ran in {mode} mode ({','.join(sorted(labels))})")
         return out.noop()
     typed = host == "codex" or (host == "claude" and call["permission_mode"] in TYPED_CLAUDE_MODES)
     if not typed:
         save_session(host, call["session"], record, state="working", last_action=f"asked approval ({','.join(sorted(labels))})")
-        return out.ask(f"{tag}{unjudged} Approve only if you intended: {operation}")
+        return out.ask(f"{tag}{unjudged} Approve only if you intended: {operation}",
+                       force=bool(labels & ALWAYS_GATED_LABELS))
     if use_grant(call, labels):
         save_session(host, call["session"], record, state="working", last_action="ran a user-approved operation")
         return out.noop()
