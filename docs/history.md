@@ -7,6 +7,29 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-28: require concrete evidence from external beta feedback
+
+A small review fixture could receive full content credit for an approval that merely
+mentioned the right line, loop and `sum()`, even though the opening entry was omitted.
+A separate defect investigation reported the failed and skipped checks without giving
+its tested revision or native exit status in the final answer.
+
+The review case now grades one explicit counterexample and verdict, not independent
+keywords. Its opening entry of +100 and adjustment of -30 must yield 70; the planted
+implementation returns -30. The original correct finding gets credit; an approval
+with the old keywords, reversed numbers, quoted example or inconsistent structured
+verdict does not. This checks the structured finding, not the semantics of arbitrary
+prose. The previous accepted live measurements remain unchanged: the case changed,
+and needs a fresh live run before its new score is accepted.
+
+The final check handoff now includes command, working directory, tested revision or
+fingerprint, observed exit status and result for each material check. The read-only
+`check_evidence.py` helper captures Git source identity and formats the explicitly
+observed check; it does not execute or authorize commands and does not attest a
+model's text. A new synthetic handoff eval exercises preservation of the historical
+failed and skipped checks without inventing full-suite success. The live model eval
+still needs to run; its baseline was not accepted or changed.
+
 ## 2026-12-17: quiet preset modes across Codex and Antigravity, and ungated local git cleanup
 
 Gate prompts and project deny rules were still interrupting routine worktree cleanup and

@@ -91,8 +91,8 @@ If the host cannot read the charter with the assigned tools, the Lead includes
 its canonical contents in the handoff rather than widening helper permissions.
 Avoid inherited full conversation context when a concise handoff suffices.
 
-Return a compact handoff: outcome; findings; file/line or source evidence; commands
-actually executed; unresolved risks. The Lead checks claims against artifacts and
+Return a compact handoff: outcome; findings; file/line or source evidence; check
+receipts per [Evidence](evidence.md); unresolved risks. The Lead checks claims against artifacts and
 the final diff. A timeout, skipped reviewer or failed invocation is not a review.
 Stop repeated identical tool failures and change approach; do not silently retry
 through a more privileged provider. Native session follow-ups are sufficient.

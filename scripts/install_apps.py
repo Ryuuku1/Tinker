@@ -203,8 +203,9 @@ def charter_tree(root, lead_path="AGENTS.md", instance="", python=None):
                 return f"]({os.path.relpath(moved[source_rel], start).replace(os.sep, '/')}{anchor})"
             return f"]({source.as_posix()}{anchor})"
         text = LINK.sub(relink, text)
-        text = text.replace("python scripts/graphify_project.py",
-                            f"python \"{(root / 'scripts' / 'graphify_project.py').as_posix()}\"")
+        for script in ("graphify_project.py", "check_evidence.py"):
+            text = text.replace(f"python scripts/{script}",
+                                f'python "{(root / "scripts" / script).as_posix()}"')
         if instance:
             text = re.sub(r"~/\.tinker(?![\w-])", f"~/{tinker_runtime.instance_names(instance)['home']}", text)
             text = text.replace('scripts/tinker_runtime.py"`', f'scripts/tinker_runtime.py" --instance {instance}`')

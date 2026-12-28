@@ -63,7 +63,8 @@ End with a compact handoff:
 
 - Outcome: done, partial or blocked, in one line.
 - Files and lines: each path with its changed or cited lines.
-- Commands actually run, each with its result.
+- Checks: command, cwd, tested revision/fingerprint, observed exit status and
+  result per the evidence policy, including failed, skipped and unavailable checks.
 - Unresolved risks and open questions.
 
 Study adds, before the handoff: question; answer; evidence (`path:line`); verified

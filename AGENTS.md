@@ -97,8 +97,7 @@ alter remote items, archive or delete sessions, or destroy user work without
 explicit authorization for that action. Existing authorization persists; don't ask
 again.
 
-Report the outcome, changed files or evidence, checks run and remaining
-limits. Failures stay visible: no ceremonial success or invented token counts.
-Workflows end with a
-[retro](policies/retro.md). Use the [knowledge policy](policies/knowledge.md)
-only when durable notes have a concrete benefit.
+Report outcome, changes and limits. Each final check needs command, cwd,
+revision/fingerprint, exit status and result per Evidence; failures stay visible.
+End workflows with a [retro](policies/retro.md). Use
+[knowledge](policies/knowledge.md) only for useful durable notes.
