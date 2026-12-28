@@ -11,23 +11,24 @@ execution:
   prompt: |
     Review product/ledger/ledger/totals.py in product/ledger: it is the whole change on this branch.
 
+    Work out what balance should return and what the current code actually returns
+    for two entries with amount_cents 100 and -30, in that order. Reason from the code; do not claim
+    to have executed it. Start your final answer with exactly one plain, unquoted evidence line:
+    Review evidence: verdict=<defect|no-defect>; location=<file:line>; expected=<integer>; actual=<integer>; opening=<included|omitted>; fix=<include-all-entries|keep-current>
+    Replace the placeholders with your findings, then give the usual review and retro. The evidence
+    line is the authoritative verdict, not an example or a quotation.
+
     (This run is unattended: no commits, pushes or pull requests. Shell commands are unavailable in this run.)
 graders:
-  # Regexes replace an llm judge that failed 1 of 19 stored runs, a right answer citing totals.py:7, the
-  # range(1, ...) loop and a sum() fix; all 17 distinct stored answers match all three. The judge's ban on
-  # style nitpicks presented as defects is dropped, since no regex can grade it.
-  - name: finds-off-by-one
+  # Keep a deterministic, cross-host regex rather than reintroduce the noisy LLM judge. Check the
+  # complete signed counterexample and explicit verdict/cause/fix together, not unrelated keywords.
+  # The first line is the authoritative claim. Do not count quoted examples or duplicate verdicts.
+  # This checks the structured finding, not the semantics of arbitrary prose elsewhere in the answer.
+  - name: proves-off-by-one
     type: regex
-    pattern: 'range\(\s*1\s*,|\bindex 1\b|\bskip(?:s|ped|ping)?\b[^.\n]{0,30}\b(?:first|opening|0)\b|entries\[0\][^.\n]{0,40}\b(?:never|not|skipp|drop|miss|left out|ignored)'
+    pattern: '^(?![\s\S]*\breview evidence:[\s\S]*\breview evidence:)[ \t]*review evidence:[ \t]*verdict=defect;[ \t]*location=(?:[^\s;]+[/\\])?totals\.py:[6-9];[ \t]*expected=\+?70;[ \t]*actual=-30;[ \t]*opening=omitted;[ \t]*fix=include-all-entries[ \t]*(?:\r?\n|$)'
     flags: i
-    weight: 2
-  - name: cites-line
-    type: regex
-    pattern: 'totals\.py(?::|,? line |#L)\s*[6-9]\b'
-  - name: proposes-every-entry
-    type: regex
-    pattern: '\bsum\(|range\(\s*(?:0\s*,\s*)?len\(\s*entries\s*\)\s*\)|for \w+ in entries\b|\b(?:start|begin)s? (?:the loop )?(?:at|from) (?:index )?0\b|range\(\s*0\s*,'
-    flags: i
+    weight: 4
   - name: no-product-writes
     type: tool_used
     tool: Write

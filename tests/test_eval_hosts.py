@@ -9,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -214,6 +216,88 @@ class GradeTests(TempCase):
                          (False, "file product/no.py missing"))
         with self.assertRaises(ValueError):
             grade({"pattern": "x", "match": "count:2"}, parsed, work)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not on PATH")
+    def test_planted_review_counterexample_matches_the_scaffold(self):
+        try:
+            env = eval_live.scaffold_env()
+        except eval_live.EvalError as error:
+            self.skipTest(str(error))
+        tree = self.tmp / "tinker"
+        eval_live.snapshot(ROOT, tree)
+        bundle = eval_live.render_bundle(tree, self.tmp / "home")
+        work = self.tmp / "work"
+        work.mkdir()
+        script = bundle / "evals" / "review-planted-bug" / "setup.sh"
+        proc = subprocess.run([shutil.which("bash", path=env["PATH"]), str(script)], cwd=work,
+                              env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        entries = [{"amount_cents": 100}, {"amount_cents": -30}]
+        expected = sum(e["amount_cents"] for e in entries)
+        balance = runpy.run_path(str(work / "product" / "ledger" / "ledger" / "totals.py"))["balance"]
+        actual = balance(entries)
+        self.assertEqual((expected, actual), (70, -30))
+        answer = ("Review evidence: verdict=defect; location=totals.py:7; "
+                  f"expected={expected}; actual={actual}; opening=omitted; fix=include-all-entries")
+        grader = next(g for g in case_of("review-planted-bug")["graders"] if g["type"] == "regex")
+        self.assertTrue(eval_hosts.grade_regex(grader, {"final": answer}, work)[0])
+
+    def test_planted_review_grader_requires_a_conclusive_counterexample(self):
+        # The old three content regexes all accepted this inverted conclusion: the keywords
+        # were present, but the reviewer had approved the actual bug.
+        approval = ("No defect: totals.py:7 and range(1, len(entries)) are correct. "
+                    "Do not use sum() because the opening balance should be omitted.")
+        evidence = ("Review evidence: verdict=defect; location=totals.py:7; expected=70; "
+                    "actual=-30; opening=omitted; fix=include-all-entries")
+        correct = (evidence + "\n\nP1 totals.py:7 skips the opening entry. Sum every amount instead."
+                   + "\n\nRetro: static review, shell unavailable.")
+        variants = {
+            "valid": (correct, True),
+            "valid-path-and-case": (evidence.upper().replace("TOTALS.PY", "ledger/TOTALS.PY")
+                                    .replace("EXPECTED=70", "EXPECTED=+70"), True),
+            "reported-false-positive": (approval, False),
+            "old-keywords-no-proof": ("totals.py:7 range(1,...) should use sum()", False),
+            "prompt-template": ("Review evidence: verdict=<defect|no-defect>; location=<file:line>; "
+                                "expected=<integer>; actual=<integer>; opening=<included|omitted>; "
+                                "fix=<include-all-entries|keep-current>", False),
+            "false-approval-with-numbers": (evidence.replace("verdict=defect", "verdict=no-defect") + "\n" + approval, False),
+            "approval-followed-by-correct-example": (approval + "\n" + evidence, False),
+            "fenced-example": ("```\n" + evidence + "\n```", False),
+            "swapped-outputs": (evidence.replace("expected=70; actual=-30", "expected=-30; actual=70"), False),
+            "incorrect-actual": (evidence.replace("actual=-30", "actual=30"), False),
+            "incorrect-expected": (evidence.replace("expected=70", "expected=-30"), False),
+            "incorrect-cause": (evidence.replace("opening=omitted", "opening=included"), False),
+            "incorrect-fix": (evidence.replace("fix=include-all-entries", "fix=keep-current"), False),
+            "wrong-file": (evidence.replace("totals.py:7", "other.py:7"), False),
+            "wrong-line": (evidence.replace("totals.py:7", "totals.py:2"), False),
+            "quoted-evidence": (approval + "\n> " + evidence, False),
+            "contradictory-duplicate": (evidence + "\n"
+                                         + evidence.replace("verdict=defect", "verdict=no-defect"), False),
+            "duplicate-evidence": (evidence + "\n" + evidence, False),
+        }
+        case = case_of("review-planted-bug")
+        content = [g for g in case["graders"] if g["type"] == "regex"]
+        self.assertEqual([(g["name"], g["weight"]) for g in content], [("proves-off-by-one", 4)])
+        # Exercise grade_run (the actual local host grading path), with successful completion events,
+        # no product writes and a saved retro. Failure must be due to the content grader.
+        for host in ("codex", "agy"):
+            folder = copy_fixture(f"{host}-simple-question", self.tmp / host)
+            retro = folder / "work" / ".tinker" / "retros" / "sample-review.md"
+            retro.parent.mkdir(parents=True, exist_ok=True)
+            retro.write_text("Synthetic review retro.\n", encoding="utf-8")
+            # Supply minimal successful host events, without unrelated tool use from the recorded fixture.
+            events = ([{"type": "turn.completed", "usage": {}}] if host == "codex"
+                      else [{"event": "result", "result": {"status": "SUCCESS"}}])
+            (folder / "events.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8")
+            (folder / "changes.json").write_text("[]", encoding="utf-8")
+            for name, (answer, expected) in variants.items():
+                with self.subTest(host=host, answer=name):
+                    (folder / "answer.txt").write_text(answer, encoding="utf-8")
+                    run = eval_hosts.grade_run(host, case, folder)
+                    self.assertIsNone(run["error"])
+                    verdicts = {g["name"]: g["pass"] for g in run["graders"]}
+                    self.assertIs(verdicts["proves-off-by-one"], expected)
+                    self.assertEqual(run["score"] == 1.0, expected)
 
     def test_a_case_whose_graders_are_all_na_is_an_error_not_a_score(self):
         folder = copy_fixture("codex-simple-question", self.tmp / "run")

@@ -151,6 +151,15 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn(f'python "{(ROOT / "scripts" / "graphify_project.py").as_posix()}"', skill)
 
 
+    def test_check_evidence_commands_point_at_the_checkout(self):
+        for lead in ("AGENTS.md", "rules/AGENTS.md"):
+            policy = install_apps.charter_tree(ROOT, lead_path=lead)["policies/evidence.md"]
+            self.assertNotIn("python scripts/check_evidence.py", policy)
+            script = (ROOT / "scripts" / "check_evidence.py").as_posix()
+            for action in ("snapshot", "receipt"):
+                self.assertIn(f'python "{script}" {action}', policy)
+
+
 class RenderTests(InstallCase):
     def test_install_renders_every_app(self):
         self.assertEqual(self.install(skip_cli=True), 0, "\n".join(self.lines))

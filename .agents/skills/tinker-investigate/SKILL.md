@@ -38,7 +38,9 @@ Follow [engineering skills](../../../policies/engineering-skills.md) throughout.
 5. Re-run affected checks and the playbook's gates, then check the fix on the
    reporter's scenario, not only the path the report names. Inspect the final diff and
    report actual results using [evidence policy](../../../policies/evidence.md).
-   Distinguish pre-existing failures from new ones only when evidence supports it.
+   Put command, cwd, revision/fingerprint, observed exit status and result for
+   each check in the final answer, including the failing baseline or skipped
+   checks. Distinguish pre-existing failures only when evidence supports it.
 6. End with the [retro](../../../policies/retro.md) when this edited or
    investigated something: first save its lines, with the policy's front matter, to
    the Tinker root's `.tinker/retros/<yyyy-mm-dd>-<slug>-investigate.md`, then

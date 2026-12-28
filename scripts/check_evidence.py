@@ -1,0 +1,126 @@
+"""Capture scoped source identity and format observed check receipts, never run a check.
+
+Keep the check itself a direct native tool call: a command recorded here is data,
+not shell input. The caller must capture the native result and exit status.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def git(cwd, *args):
+    """Only invoked with fixed, read-only Git operations below."""
+    try:
+        proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                               "-C", str(cwd), *args], capture_output=True, check=False,
+                              timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def snapshot(cwd, files):
+    cwd = Path(cwd).resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError("the check directory is not a directory")
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    root = Path(top.decode("utf-8").rstrip("\r\n")).resolve(strict=True) if top else cwd
+    revision = git(root, "rev-parse", "--verify", "HEAD") if top else None
+    revision = revision.decode("ascii").strip() if revision else None
+    diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "HEAD", "--") if revision else None
+    others = git(root, "ls-files", "-z", "--others", "--exclude-standard") if top else None
+    fingerprints = {}
+    for value in files:
+        path = (cwd / value).resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("a fingerprint path must be a regular file inside the check repository")
+        fingerprints[path.relative_to(root).as_posix()] = file_hash(path)
+    return {
+        "cwd": str(cwd),
+        "root": str(root),
+        "revision": revision,
+        "tracked_diff_sha256": hashlib.sha256(diff).hexdigest() if diff is not None else None,
+        "untracked_present": bool(others) if others is not None else None,
+        "files_sha256": fingerprints,
+        "identity": ("tracked-diff-and-selected-files" if diff is not None
+                     else "selected-files-only" if fingerprints else "not-verified"),
+    }
+
+
+def digest_or_none(value, sizes):
+    return value is None or isinstance(value, str) and len(value) in sizes and bool(re.fullmatch(r"[0-9a-f]+", value))
+
+
+def read_snapshot(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    required = {"cwd", "root", "revision", "tracked_diff_sha256", "untracked_present", "files_sha256", "identity"}
+    if not isinstance(data, dict) or not required <= data.keys():
+        raise ValueError("snapshot is missing source identity fields")
+    if (not all(isinstance(data[k], str) and data[k] for k in ("cwd", "root"))
+            or not digest_or_none(data["revision"], (40, 64))
+            or not digest_or_none(data["tracked_diff_sha256"], (64,))
+            or data["untracked_present"] is not None and not isinstance(data["untracked_present"], bool)
+            or not isinstance(data["files_sha256"], dict)
+            or not all(isinstance(k, str) and isinstance(v, str) and digest_or_none(v, (64,))
+                       for k, v in data["files_sha256"].items())):
+        raise ValueError("snapshot contains malformed source identity fields")
+    if data["tracked_diff_sha256"] is not None and data["revision"] is None:
+        raise ValueError("a tracked diff fingerprint requires a base revision")
+    identity = ("tracked-diff-and-selected-files" if data["tracked_diff_sha256"] is not None
+                else "selected-files-only" if data["files_sha256"] else "not-verified")
+    if data["identity"] != identity:
+        raise ValueError("snapshot identity does not match its observed fingerprints")
+    return {key: data[key] for key in sorted(required)}
+
+
+def exit_status(value):
+    if value in ("not-run", "unknown"):
+        return value
+    try:
+        return int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use the observed integer status, not-run, or unknown") from None
+
+
+def receipt(source, command, status, result):
+    if not command.strip() or not result.strip():
+        raise ValueError("command and observed result must not be empty")
+    return {"source": source, "command": command, "exit_status": status, "result": result}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    capture = commands.add_parser("snapshot", help="read source identity before running a check")
+    capture.add_argument("--cwd", required=True)
+    capture.add_argument("--file", action="append", default=[], help="fingerprint an explicit relevant file (including untracked)")
+    report = commands.add_parser("receipt", help="format the directly observed check; never executes its command")
+    report.add_argument("--snapshot-file", required=True)
+    report.add_argument("--command", required=True, help="actual check command (redact secrets)")
+    report.add_argument("--exit-status", type=exit_status, required=True)
+    report.add_argument("--result", required=True, help="observed test counts/result or reason unavailable")
+    args = parser.parse_args(argv)
+    try:
+        value = (snapshot(args.cwd, args.file) if args.action == "snapshot"
+                 else receipt(read_snapshot(args.snapshot_file), args.command, args.exit_status, args.result))
+    except (OSError, UnicodeError, ValueError) as error:
+        parser.exit(2, f"check evidence unavailable: {error}\n")
+    print(json.dumps(value, ensure_ascii=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

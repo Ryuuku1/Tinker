@@ -40,9 +40,9 @@ then do the [task start](../../../policies/workspace.md#task-start): its
    independent review only when the risk justifies it. Fix material findings and
    reverify affected behavior.
 6. Leave the deliverable as the playbook says; commit only when authorized. Return
-   actual changes, verification, limitations and a proposed commit message in the
-   repository's style. Complete all authorized local work; prepare a concrete
-   result before asking about a consequential action.
+   changes, final check receipts per Evidence, limits and a proposed commit
+   message in the repository's style. Complete all authorized local work;
+   prepare a concrete result before asking about a consequential action.
 7. End with the [retro](../../../policies/retro.md): first save its lines, with
    the policy's front matter, to the Tinker root's
    `.tinker/retros/<yyyy-mm-dd>-<slug>-implement.md`, then close the final message
