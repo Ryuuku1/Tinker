@@ -929,6 +929,8 @@ class Installer:
                                    "--providers=" + ",".join(IMPECCABLE_PROVIDERS[a] for a in apps)],
                  env=NO_TELEMETRY, timeout=600)
         if not self.failed and not self.dry:
+            if self.apps and not self.unreadable:
+                tinker_update.enroll(self.state, self.root, apps)
             self.step("design", "Next", "Start a new chat. Re-run --skills to update them.")
         return self.finish(save=False)
 
@@ -1032,6 +1034,7 @@ def main(argv=None):
     parser.add_argument("--skills", "--design-skills", action="store_true", dest="skills",
                         help="install the pinned third-party design and engineering skills at user level with npx "
                              "(needs Node.js)")
+    parser.add_argument("--keep-schedule", action="store_true", help="leave the existing update task unchanged")
     parser.add_argument("--update-check-hours", type=int, choices=range(25), default=24, metavar="0-24",
                         help="check whether this checkout is behind origin daily (24, the default) or every N hours, "
                              "with no agent (Windows Task Scheduler); 0 removes the check")
@@ -1054,7 +1057,7 @@ def main(argv=None):
     code = installer.install(apps)
     # Whenever an installation from this checkout exists, also after a partial failure; a check that cannot be
     # scheduled never fails the install: the schedule says why.
-    if not args.skip_app_cli and (args.dry_run or tinker_update.installations(args.home, ROOT)):
+    if not args.keep_schedule and not args.skip_app_cli and (args.dry_run or tinker_update.installations(args.home, ROOT)):
         tinker_update.schedule(ROOT, args.update_check_hours or 24, remove=not args.update_check_hours,
                                dry_run=args.dry_run)
     return code

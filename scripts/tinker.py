@@ -1,0 +1,128 @@
+"""Local Tinker commands. No model or chat is started."""
+import argparse
+import datetime
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import reload
+import tinker_runtime as runtime
+import update
+import usage_report
+
+
+def instance_for(root):
+    found = update.installations(Path.home(), root)
+    if len(found) > 1:
+        raise ValueError("multiple installations: select --instance NAME (use an empty string for the default)")
+    return found[0]["instance"] if found else ""
+
+
+def teach(args, instance):
+    target = Path(args.path).resolve()
+    location = runtime.git_location(target)
+    if not location:
+        raise ValueError("teach needs a Git checkout")
+    path = location[0]
+    base = ["HEAD"] if reload.first(path, "rev-parse", "--verify", "HEAD") else ["--cached"]
+    ok, diff, _ = reload.git(path, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+                             "--no-color", "-U2", *base, "--", target.relative_to(path).as_posix())
+    if not ok:
+        raise ValueError("could not read the diff")
+    start = next((i for i, line in enumerate(diff) if line.startswith("@@ ")), None)
+    if start is None:
+        print("No text changes here. Select a folder with tracked edits or stage a new file.")
+        return 0
+    file = diff[start-1][4:]
+    if file == "/dev/null":
+        file = diff[start-2][4:]
+    file = file.removeprefix("a/").removeprefix("b/")
+    print(f"Reading a change in {runtime.one_line(file, 160)}")
+    print("The minus lines show the previous behavior. Plus lines show the replacement. "
+          "The two ranges after @@ locate the example before and after the edit.")
+    for line in diff[start:start+16]:
+        if line.startswith("diff --git "):
+            break
+        print(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", line[:180]))
+    print("1. Which input or action reaches this change?")
+    print("2. For that example, what result differs from the previous version?")
+    print("3. Which nearby case should stay unchanged, and how would you test it?")
+    if args.save:
+        record = {"reviewed": datetime.date.today().isoformat(), "file": file,
+                  "revision": reload.first(path, "rev-parse", "--short", "HEAD")}
+        runtime.write_json(ROOT / ".tinker" / "teach" / runtime.instance_names(instance)["home"]
+                           / (runtime.repo_key(path) + ".json"), record)
+        print("Saved the last lesson reference locally.")
+    return 0
+
+
+def main(argv=None):
+    if not (sys.argv[1:] if argv is None else argv):
+        argv = ["--help"]
+    parser = argparse.ArgumentParser(prog="tinker", description=__doc__)
+    parser.add_argument("command", choices=("update", "reload", "usage", "status", "project", "teach", "watch"))
+    parser.add_argument("args", nargs=argparse.REMAINDER)
+    options = parser.parse_args(argv)
+    cmd, words = options.command, options.args
+    if cmd == "update":
+        return update.main(["--check"] if words == ["check"] else words)
+    if cmd == "usage":
+        if words and words[0].isdigit():
+            words = ["--days", *words]
+        return usage_report.main(words)
+    try:
+        if cmd == "reload":
+            if any(w.startswith("@") for w in words) and not any(w.split("=")[0] == "--instance" for w in words):
+                words = ["--instance", instance_for(ROOT), *words]
+            return reload.main(words)
+        sub = argparse.ArgumentParser(prog=f"tinker {cmd}", allow_abbrev=False)
+        sub.add_argument("--instance")
+        if cmd == "teach":
+            sub.add_argument("path", nargs="?", default=".")
+            sub.add_argument("--save", action="store_true", help="remember the last lesson without its diff")
+        if cmd == "project":
+            sub.add_argument("values", nargs="*", help="list | add NAME PATH | group NAME PROJECT... | remove NAME")
+        if cmd == "watch":
+            sub.add_argument("name")
+            sub.add_argument("--app", choices=runtime.HOSTS)
+            sub.add_argument("--hours", type=int)
+            sub.add_argument("--path", default=".")
+            sub.add_argument("--remove", action="store_true")
+        args = sub.parse_args(words)
+        instance = args.instance if args.instance is not None else instance_for(ROOT)
+        if not runtime.valid_instance(instance):
+            raise ValueError("invalid instance")
+        if cmd == "project":
+            return reload.project(args.values or ["list"], instance)
+        if cmd == "teach":
+            return teach(args, instance)
+        runtime.set_instance(instance)
+        if runtime.foreign_home() or not update.same_path(runtime.package_root(), ROOT):
+            raise ValueError("this installation belongs to another checkout, select --instance NAME")
+        if cmd == "status":
+            print(runtime.status_text())
+            return 0
+        file = runtime.state_dir() / "routines.json"
+        status, watches = runtime.read_state(file)
+        if status == "unreadable":
+            raise ValueError("cannot read routines.json")
+        watches = watches or {}
+        if args.remove:
+            if args.name not in watches:
+                raise ValueError("unknown routine")
+            del watches[args.name]
+        else:
+            if not args.app or not args.hours or args.hours < 1 or not Path(args.path).is_dir():
+                raise ValueError("provide --app, positive --hours and an existing directory")
+            watches[args.name] = {"app": args.app, "hours": args.hours, "cwd": str(Path(args.path).resolve())}
+        runtime.write_json(file, watches)
+        return 0
+    except (ValueError, OSError) as exc:
+        print(f"tinker: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -380,6 +380,27 @@ class OwnershipTests(InstallCase):
         self.assertIn(f"claude plugin uninstall {install_apps.PLUGIN_ID} --scope user",
                       [c.strip() for c in log.read_text().splitlines()])
 
+    def test_reinstall_leaves_disabled_six_hour_and_daily_checks_untouched(self):
+        for existing in (0, 6, 24):
+            task = [existing]
+            def replace(root, hours, remove, dry_run):
+                task[0] = 0 if remove else hours
+            with mock.patch.object(install_apps.Installer, "install", return_value=0), \
+                    mock.patch.object(install_apps.tinker_update, "installations", return_value=[{}]), \
+                    mock.patch.object(install_apps.tinker_update, "schedule", side_effect=replace):
+                self.assertEqual(install_apps.main(["--keep-schedule", "--home", str(self.home)]), 0)
+                self.assertEqual(task, [existing])
+
+    def test_skill_install_records_only_successful_hosts_in_named_instance(self):
+        state = self.home / ".tinker-personal"
+        state.mkdir()
+        (state / "apps.json").write_text(json.dumps({"files": {}, "apps": {"codex": {}, "claude": {}}}))
+        installer = self.installer(instance="personal")
+        with mock.patch.object(installer, "cli"):
+            self.assertEqual(installer.skills(["codex"]), 0)
+        self.assertEqual(json.loads((state / "skills.json").read_text())["apps"], ["codex"])
+        self.assertFalse((self.home / ".tinker").exists())
+
     def test_skills_install_at_user_level_through_npx_without_telemetry(self):
         log = self.fake_cli()
         self.assertEqual(self.installer().skills(["claude", "codex"]), 0, "\n".join(self.lines))

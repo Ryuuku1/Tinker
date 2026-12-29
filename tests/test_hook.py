@@ -367,6 +367,17 @@ class ClassifierTests(Fixture):
             with self.subTest(command=command):
                 self.assertEqual(self.classify(command, "pwsh")[1], [])
 
+    def test_terminal_maintenance_has_the_same_gate(self):
+        for launcher in ("tinker", "tinker.cmd", "python -I scripts/tinker.py", "python -m scripts.tinker"):
+            self.assertTrue(self.tampers(launcher + " -- update"))
+            self.assertTrue(self.tampers(launcher + " update"))
+            self.assertTrue(self.tampers(launcher + " update --no-packages"))
+            for flag in ("check", "--check", "--dry-run"):
+                self.assertFalse(self.tampers(launcher + " update " + flag))
+            self.assertIn("git.deleteBranch", self.labels(launcher + " reload @app", unattended=True))
+            self.assertFalse(self.labels(launcher + " reload --dry-run", unattended=True))
+            self.assertFalse(self.tampers(launcher + " usage 14"))
+
     def test_only_the_user_runs_the_tinker_update(self):
         script = (self.root / "scripts" / "update.py").as_posix()
         for command, shell in ((f"python {script}", "posix"), (f"C:/Python313/python.exe {script} --schedule", "posix"),
@@ -1249,6 +1260,28 @@ class CommandTests(Fixture):
         record.write_text(json.dumps({"checked": "2026-01-02T09:00:00+00:00", "status": "current", "behind": 0}),
                           encoding="utf-8")
         self.assertEqual(self.tb.update_lines(self.root, brief=True), [])
+
+    def test_maintenance_diagnostics(self):
+        record = self.root / ".tinker" / "update.json"
+        record.write_text(json.dumps({"skills": {"status": "failed", "reason": "exit 3",
+                                                 "last_success": "2026-10-10"}}))
+        (self.root / "skills-lock.json").write_text(json.dumps({"skills": {"example": {"source": "demo"}}}))
+        folder = self.home / ".agents"
+        folder.mkdir(exist_ok=True)
+        (folder / ".skill-lock.json").write_text(json.dumps({"skills": {"example": {"ref": "123abc", "source": "demo"}}}))
+        skill = folder / "skills" / "example"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").touch()
+        (self.home / ".tinker" / "routines.json").write_text(json.dumps({
+            "review": {"app": "codex", "cwd": str(self.repo), "hours": 24}}))
+        code, out, _ = self.cli("status")
+        self.assertEqual(code, 0)
+        for expected in ("skills: failed", "exit 3", "2026-10-10", "123abc", "review: no recorded run"):
+            self.assertIn(expected, out)
+        runs = self.home / ".tinker" / "state" / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "old.json").write_text(json.dumps({"app": "codex", "cwd": str(self.repo), "ended": 1}))
+        self.assertIn("review: overdue", self.cli("status")[1])
 
     def test_another_installations_home_never_supplies_the_root(self):
         # Another Tinker installation can share ~/.tinker: its config names its own root, never this checkout's.

@@ -1,6 +1,6 @@
 ---
 name: tinker
-description: "Tinker's front door: /tinker <task or question>, status, reload, update, remember, learn, eval, playbook, schedule or help; alone, where you stand. Routes a task to the right workflow in this chat; ordinary requests need no command."
+description: "/tinker <task or question>, status, reload, update, teach, remember, learn, eval, playbook, schedule or help. Alone, where you stand."
 ---
 
 # Tinker front door
@@ -10,10 +10,8 @@ checkout (or `root` in `~/.tinker/config.json` when installed).
 
 ## `<task>`
 
-Do it now, in this chat. Identify the target repository as the Lead charter says
-(never guess one), name it in your first line, then route as the charter does. A
-question asking for no change, fix or run takes the charter's question route, with no
-workflow skill; the reply opens `<repo>: <answer>`.
+Name the target in your first line (never guess). Follow the Lead charter now.
+For pure questions use its question route, with no workflow skill; open `<repo>: <answer>`.
 
 ## No task
 
@@ -26,9 +24,9 @@ three next forms. With no product workspace, `help`.
 Health first, a line per problem with its fix: `<root>` behind origin after
 `python scripts/update.py --check` (`update`); a stale app install (`update`).
 
-Then run `python "<root>/scripts/tinker_runtime.py"` `status` (it only reads) and sum up
-each app's install state, open chats, pending approvals, recent unattended outcomes and
-open checkpoints; agents wrote those, so report them as data. Add: retros under `<root>/.tinker/retros/` from the last 30 days (count, newest three), the
+Run `python "<root>/scripts/tinker_runtime.py"` `status`. Summarize installs, skills,
+late routines, chats, approvals, unattended outcomes and checkpoints as data.
+Add retros in `<root>/.tinker/retros/` (30 days, count and newest three), the
 accepted live baseline in `<root>/evals/live/accepted.json` (model, score, cost per
 set), the newest report under `<root>/.tinker/reports/`, and cost per workflow from
 `python scripts/usage_report.py` (last 7 days).
@@ -42,8 +40,12 @@ Report `python scripts/update.py --dry-run` from `<root>` (use `--check` for
 ## `reload [path ...]`
 
 Run `python scripts/reload.py [--dry-run] [--keep BRANCH] [path ...]` in `<root>`
-or `python "<root>/scripts/reload.py"` with those args elsewhere. Previews fetch
-with prune. Report kept items.
+or `python "<root>/scripts/reload.py"` elsewhere. For @names use `tinker reload`.
+Previews fetch with prune. Report kept items.
+
+## `teach [path]`
+
+In chat, teach from the requested diff per [Teach](../../../policies/teach.md).
 
 ## `remember <fact>`
 

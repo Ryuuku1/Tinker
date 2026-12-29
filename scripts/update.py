@@ -118,7 +118,7 @@ def stale_apps(found, root):
 
 def installer_runs(found, apps, home, root):
     """Installer command lines that refresh these apps of one installation, as it was installed."""
-    base = [sys.executable, str(Path(root) / "scripts" / "install_apps.py"), "--home", str(home)]
+    base = [sys.executable, str(Path(root) / "scripts" / "install_apps.py"), "--home", str(home), "--keep-schedule"]
     python = found["config"].get("python")
     if python and Path(python).is_file():
         base += ["--python", python]
@@ -140,7 +140,7 @@ def save_record(root, state, scheduled=False):
     """Record this run's result; a scheduled run's time survives later manual runs, so a stopped check shows."""
     previous = read_record(root)
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    record = {"checked": now, "root": str(root), **state,
+    record = {"checked": now, "root": str(root), "skills": previous.get("skills"), **state,
               "scheduled_at": now if scheduled else previous.get("scheduled_at")}
     path = record_path(root)
     try:
@@ -184,25 +184,67 @@ class Lock:
 
 # ---------------------------------------------------------------- update and check
 
-def package_runs(root, home, installs, say):
-    """Refresh only the managed skills bundle, shared across instances of this checkout."""
-    apps = [app for app in tinker_runtime.HOSTS if any(app in item["apps"] for item in installs)]
-    if not apps or not same_path(home, Path.home()):
+def enrolled(folder, root):
+    status, record = tinker_runtime.read_state(folder / "skills.json")
+    if status == "missing":
+        return None
+    if status != "ok" or not same_path(record.get("root"), root) or not isinstance(record.get("apps"), list):
+        return []
+    return [app for app in tinker_runtime.HOSTS if app in record["apps"]]
+
+
+def enroll(folder, root, apps):
+    previous = enrolled(folder, root)
+    if previous == []:
+        raise ValueError(f"unrecognized skills record in {folder}")
+    tinker_runtime.write_json(folder / "skills.json", {"root": str(root), "apps": sorted(set(previous or []) | set(apps))})
+
+
+def package_runs(root, home, installs, say, facts):
+    """Prior installs without an enrollment record require the entire reviewed bundle."""
+    if not installs or not same_path(home, Path.home()):
         return []
     lock = tinker_runtime.read_json(root / "skills-lock.json")
     skills = lock.get("skills") if isinstance(lock, dict) else None
     folder = Path(home) / ".agents" / "skills"
     registry = tinker_runtime.read_json(folder.parent / ".skill-lock.json")
     installed = registry.get("skills") if isinstance(registry, dict) else None
-    if not (isinstance(skills, dict) and skills and isinstance(installed, dict)
-            and (folder / "impeccable" / "SKILL.md").is_file()
-            and all(isinstance(entry, dict) and entry.get("source")
-                    and isinstance(installed.get(name), dict)
-                    and installed[name].get("source") == entry["source"]
-                    and (folder / name / "SKILL.md").is_file() for name, entry in skills.items())):
-        say("  skipping skills: complete Tinker bundle with matching sources not detected")
-        return []
-    return [command + ["--skills"] for command in installer_runs(installs[0], apps, home, root)]
+    selected = []
+    commands = []
+    reason = "no registered apps"
+    choices = [(item, enrolled(item["folder"], root)) for item in installs]
+    legacy = all(apps is None for _, apps in choices)
+    if not isinstance(skills, dict) or not skills or not isinstance(installed, dict):
+        reason = "skill inventory unavailable"
+    elif not (folder / "impeccable" / "SKILL.md").is_file():
+        reason = "Impeccable missing"
+    else:
+        for name, entry in skills.items():
+            if not isinstance(entry, dict) or not entry.get("source") or Path(name).name != name or name in (".", ".."):
+                reason = "invalid skills lock"
+                break
+            present = (folder / name / "SKILL.md").is_file()
+            if not legacy and name not in installed and not present:
+                continue
+            if not isinstance(installed.get(name), dict) or installed[name].get("source") != entry["source"]:
+                reason = f"{name} missing or source mismatch"
+                break
+            if not present and legacy:
+                reason = f"{name} missing"
+                break
+        else:
+            for item, apps in choices:
+                wanted = [app for app in item["apps"] if app not in selected and (legacy or app in (apps or []))]
+                if wanted:
+                    commands.extend(cmd + ["--skills"] for cmd in installer_runs(item, wanted, home, root))
+                    selected.extend(wanted)
+    previous = read_record(root).get("skills")
+    last = previous.get("last_success") if isinstance(previous, dict) else None
+    facts["skills"] = {"status": "pending" if commands else "skipped", "apps": selected, "last_success": last}
+    if not commands:
+        facts["skills"]["reason"] = reason
+        say(f"  skipping skills: {reason}")
+    return commands
 
 
 def update(root, home, check=False, dry_run=False, scheduled=False, say=print, run=subprocess.run, packages=True):
@@ -282,7 +324,7 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
         apps = found["apps"] if moved else stale_apps(found, root)
         if apps:
             plans.append((found, apps))
-    refresh = package_runs(root, home, installs, say) if packages and not scheduled else []
+    refresh = package_runs(root, home, installs, say, facts) if packages and not scheduled else []
     if not plans and not refresh:
         say("  no installation from this checkout needs a reinstall" if moved
             else "  every installation from this checkout is current")
@@ -303,6 +345,8 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
             if done.returncode != 0:
                 failed.append(f"{label} (installer exit {done.returncode})")
     if failed:
+        if refresh:
+            facts["skills"].update(status="skipped", reason="app reinstall failed")
         return stop("error", f"reinstall failed: {'; '.join(failed)}", facts)
     for command in refresh:
         say(f"  {'would refresh' if dry_run else 'refreshing'} packages: {subprocess.list2cmdline(command)}")
@@ -311,11 +355,15 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
         try:
             done = run(command, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except OSError as exc:
+            facts["skills"].update(status="failed", reason=str(exc))
             return stop("error", f"package refresh failed for {command[-1]}: {exc}", facts)
         if done.returncode:
+            facts["skills"].update(status="failed", reason=f"exit {done.returncode}")
             return stop("error", f"package refresh failed for {command[-1]} (exit {done.returncode})", facts)
     if dry_run:
         return 0
+    if refresh:
+        facts["skills"].update(status="updated", last_success=datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
     say("  next: start a new chat (restart Codex and Antigravity, and trust the hooks in Codex)")
     detail = f"updated to {facts['head']}" + (" and reinstalled" if plans else "")
     save_record(root, {"status": "updated", "detail": detail + ("; refreshed packages" if refresh else ""), **facts}, scheduled)

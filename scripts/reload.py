@@ -19,6 +19,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import tinker_runtime as runtime
+
+ROOT = Path(__file__).resolve().parents[1]
 GITHUB = re.compile(r"github\.com[:/]")
 
 
@@ -99,6 +102,16 @@ def inside(path, folder):
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
+def busy(path):
+    tasks = ROOT / ".tinker" / "tasks"
+    for file in tasks.glob("*.md"):
+        job = runtime.front_matter(file)
+        work = job.get("worktree") or job.get("repository")
+        if work and job.get("status") in runtime.CHECKPOINT_STATES and runtime.same_path(path, work):
+            return True
+    return False
+
+
 def reload_repository(target, keep, dry_run, say):
     """Reload one repository; returns True when every git command it needed succeeded."""
     ok_all = True
@@ -136,6 +149,8 @@ def reload_repository(target, keep, dry_run, say):
             say(f"kept {label}: folder is missing")
         elif inside(cwd, wt["path"]):
             say(f"kept {label}: the current directory is inside it")
+        elif busy(wt["path"]):
+            say(f"kept {label}: open task")
         else:
             proof = proven_merged(root, wt["branch"], base)
             ok, status, text = git(wt["path"], "status", "--porcelain")
@@ -143,6 +158,8 @@ def reload_repository(target, keep, dry_run, say):
                 say(f"kept {label}: not proven merged")
             elif not ok or status:
                 say(f"kept {label}: merged, but it has uncommitted or untracked files")
+            elif busy(wt["path"]) or first(wt["path"], "branch", "--show-current") != wt["branch"]:
+                say(f"kept {label}: open task or checkout changed")
             elif dry_run:
                 say(f"would remove {label} ({proof})")
                 removed.add(wt["branch"])
@@ -156,7 +173,7 @@ def reload_repository(target, keep, dry_run, say):
                     ok_all = False
 
     # The main checkout leaves a merged branch for the default branch, so the branch can then be deleted.
-    if main_branch and main_branch != default and main_branch not in keep:
+    if main_branch and main_branch != default and main_branch not in keep and not busy(root):
         proof = proven_merged(root, main_branch, base)
         if proof and git(root, "status", "--porcelain")[1]:
             say(f"main checkout stays on {main_branch}: merged, but it has uncommitted or untracked files")
@@ -201,6 +218,10 @@ def reload_repository(target, keep, dry_run, say):
     if main_branch == default:
         if local == remote:
             say(f"{default} is up to date")
+        elif busy(root):
+            say(f"{default} not fast-forwarded: open task")
+        elif not git(root, "merge-base", "--is-ancestor", local, remote)[0]:
+            say(f"{default} not fast-forwarded: ahead or diverged")
         elif git(root, "status", "--porcelain")[1]:
             say(f"{default} not fast-forwarded: the main checkout has uncommitted or untracked files")
         elif dry_run:
@@ -231,19 +252,87 @@ def reload_repository(target, keep, dry_run, say):
     return ok_all
 
 
+def registry(instance):
+    if not runtime.valid_instance(instance):
+        raise ValueError("invalid instance")
+    file = ROOT / ".tinker" / "projects" / (runtime.instance_names(instance)["home"] + ".json")
+    status, data = runtime.read_state(file)
+    if status == "missing":
+        return file, {}
+    if status != "ok" or any(not (isinstance(value, str) and os.path.isabs(value)
+                                   or isinstance(value, list) and value and all(
+                                       isinstance(key, str) and isinstance(data.get(key), str) for key in value))
+                              for value in data.values()):
+        raise ValueError(f"invalid project registry: {file}")
+    return file, data
+
+
+def project(argv, instance):
+    parser = argparse.ArgumentParser(prog="tinker project")
+    parser.add_argument("action", choices=("list", "add", "remove", "group"))
+    parser.add_argument("values", nargs="*")
+    args = parser.parse_args(argv)
+    file, data = registry(instance)
+    if args.action == "list" and not args.values:
+        for key, value in sorted(data.items()):
+            print(f"@{key}: {value if isinstance(value, str) else ', '.join(value)}")
+        return 0
+    if not args.values or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.values[0]):
+        raise ValueError("provide a project or group name")
+    name, *values = args.values
+    if args.action == "remove" and not values and name in data:
+        if any(isinstance(v, list) and name in v for v in data.values()):
+            raise ValueError("remove the group first")
+        del data[name]
+    elif name in data:
+        raise ValueError(f"already registered: {name}")
+    elif args.action == "add" and len(values) == 1:
+        top = first(values[0], "rev-parse", "--show-toplevel")
+        if not top:
+            raise ValueError(f"not a Git repository: {values[0]}")
+        data[name] = str(Path(top).resolve())
+    elif args.action == "group" and values and all(isinstance(data.get(key), str) for key in values):
+        data[name] = list(dict.fromkeys(values))
+    else:
+        raise ValueError("expected add NAME PATH, group NAME PROJECT..., list or remove NAME")
+    runtime.write_json(file, data)
+    return 0
+
+
+def targets(paths, instance):
+    data = registry(instance)[1] if any(p.startswith("@") for p in paths) else {}
+    result = {}
+    for path in paths:
+        if path.startswith("@"):
+            key = path[1:]
+            if key not in data:
+                raise ValueError(f"unknown project or group: {path}")
+            entry = data[key]
+            items = [data[k] for k in entry] if isinstance(entry, list) else [entry]
+        else:
+            items = [path]
+        for item in items:
+            common = first(item, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if not common:
+                raise ValueError(f"{item}: not a git repository")
+            result.setdefault(os.path.normcase(os.path.realpath(common)), item)
+    return result.values()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="*", metavar="PATH", help="repositories (a worktree counts); default: the current one")
     parser.add_argument("--dry-run", action="store_true", help="print what would happen and change nothing")
     parser.add_argument("--keep", action="append", default=[], metavar="BRANCH", help="branch never removed; repeatable")
+    parser.add_argument("--instance", default="", help="local project registry")
     args = parser.parse_args(argv)
-    keep, failed, seen = set(args.keep), False, set()
-    for target in args.paths or ["."]:
-        ok, lines, _ = git(target, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        key = os.path.normcase(os.path.realpath(lines[0])) if ok and lines else None
-        if key in seen:
-            continue
-        seen.add(key)
+    keep, failed = set(args.keep), False
+    try:
+        selected = targets(args.paths or ["."], args.instance)
+    except ValueError as exc:
+        print(exc)
+        return 1
+    for target in selected:
         if not reload_repository(target, keep, args.dry_run, print):
             failed = True
     return 1 if failed else 0

@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -144,6 +145,35 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertTrue(folder.exists())
         self.assertIn("current directory", out)
+
+    def test_open_task_keeps_only_its_worktree(self):
+        busy = self.merged_branch_with_worktree()
+        free = self.merged_branch_with_worktree("feat-b", "feat-a")
+        tasks = self.base / ".tinker" / "tasks"
+        tasks.mkdir(parents=True)
+        task = "30113530-9635-4cee-bd90-a438799ea93a"
+        (tasks / f"{task}.md").write_text(
+            f"---\ntask_id: {task}\nstatus: active\nrepository: {self.work}\nworktree: {busy}\n---\n")
+        with mock.patch.object(reload, "ROOT", self.base, create=True):
+            code, out = self.reload()
+        self.assertEqual(code, 0, out)
+        self.assertTrue(busy.exists(), out)
+        self.assertIn("open task", out)
+        self.assertFalse(free.exists(), out)
+        self.assertTrue(self.branch_exists("feat-a"))
+
+    def test_group_preflight_and_instance_isolation(self):
+        with mock.patch.object(reload, "ROOT", self.base, create=True):
+            reload.project(["add", "app", str(self.work)], "personal")
+            reload.project(["group", "pair", "app"], "personal")
+            folder = self.merged_branch_with_worktree()
+            code, out = self.reload("--instance", "personal", "@pair", "@unknown")
+            self.assertNotEqual(code, 0)
+            self.assertIn("unknown", out)
+            self.assertTrue(folder.exists())
+            self.assertNotEqual(self.reload("@pair")[0], 0)
+            self.assertEqual(self.reload("--instance", "personal", "@pair", "@app")[0], 0)
+            self.assertFalse(folder.exists())
 
     def test_keep_protects_branch_and_worktree(self):
         folder = self.merged_branch_with_worktree()

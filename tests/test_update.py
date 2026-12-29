@@ -170,6 +170,27 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((code, self.runs), (0, []))
         self.assertIn("skipping skills", out)
 
+    def test_reinstall_preserves_schedule_without_setting_a_new_interval(self):
+        self.install()
+        self.assertEqual(self.update()[0], 0)
+        self.assertIn("--keep-schedule", self.runs[0])
+        self.assertNotIn("--update-check-hours", self.runs[0])
+
+    def test_enrollment_survives_new_skill_and_limits_hosts(self):
+        self.skill_bundle()
+        folder = self.install(apps=("claude", "codex"), digest=tinker_runtime.charter_digest(self.root))
+        (folder / "skills.json").write_text(json.dumps({"root": str(self.root), "apps": ["codex"]}))
+        lock = self.root / "skills-lock.json"
+        data = json.loads(lock.read_text())
+        data["skills"]["new"] = {"source": "reviewed/new"}
+        lock.write_text(json.dumps(data))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            self.assertEqual(self.update()[0], 0)
+            self.assertEqual([cmd[-3:] for cmd in self.runs], [["--app", "codex", "--skills"]])
+            self.update(check=True)
+        self.assertEqual(self.record()["skills"]["status"], "updated")
+        self.assertIn("codex", self.record()["skills"]["apps"])
+
     def test_package_failure_is_recorded(self):
         self.skill_bundle()
         self.install(digest=tinker_runtime.charter_digest(self.root))
@@ -178,6 +199,7 @@ class UpdateTests(unittest.TestCase):
                                  run=lambda cmd, **_: subprocess.CompletedProcess(cmd, 3))
         self.assertEqual(code, 1)
         self.assertIn("--skills", self.record()["detail"])
+        self.assertEqual(self.record()["skills"]["status"], "failed")
 
     def test_a_failed_reinstall_is_an_error(self):
         self.install()

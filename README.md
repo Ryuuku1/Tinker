@@ -238,11 +238,14 @@ the gate refuses it inside an agent, except `--check` and `--dry-run`. Each run 
 its result in `.tinker/update.json`, which `/tinker status` and the session-start note
 read. Restart refreshed apps afterward.
 
-Even when Git is current, a manual update for an installed checkout refreshes the
-complete design and engineering bundle through `install_apps.py --skills` for the
-registered apps. Detection requires every skill in `skills-lock.json` and Impeccable
-under `~/.agents/skills`, with matching sources for the locked skills in
-`~/.agents/.skill-lock.json`. Partial or mismatched bundles are skipped. The reviewed
+Reinstalls by the updater leave the scheduled check alone, including a disabled task
+or a custom interval. Manual updates can refresh skills even when Git is current.
+After installing Tinker, run `python scripts/install_apps.py --skills --app codex`
+(add `--instance NAME` for a named installation) to enroll an app. Successful installs
+record the apps in that instance's `skills.json`. An enrolled app can receive new
+entries in `skills-lock.json`. For older installations without records, detection
+requires the complete bundle including Impeccable under `~/.agents/skills` and
+matching sources in `~/.agents/.skill-lock.json`. A source mismatch skips the bundle. The reviewed
 pins still apply, and Impeccable fetches its current bundle. Graphify, other global
 packages and host applications stay untouched.
 Use `--dry-run` to preview. A package failure returns a nonzero exit and is recorded.
@@ -282,6 +285,47 @@ model); `--cache-detail` adds the rest.
 
 ## Use it
 
+### Terminal commands
+
+On Windows run `.\tinker.cmd` from the checkout or put the checkout on your user
+PATH for `tinker`. On other systems use `python3 /path/to/Tinker/scripts/tinker.py`
+or alias that command to `tinker`. Commands run locally without a chat.
+
+```text
+tinker update check
+tinker update --dry-run
+tinker update
+tinker usage 14
+tinker status
+tinker project add api ../my-api
+tinker project add web ../my-web
+tinker project group product api web
+tinker project list
+tinker reload @product --dry-run
+tinker reload @api --keep feature/in-progress
+tinker watch review --app codex --hours 48 --path ../my-api
+tinker teach ../my-api
+```
+
+In PowerShell quote names such as `'@product'` to avoid splatting. Paths work
+directly. With no targets, reload uses the current repository. It validates all
+names and repositories before fetching, then handles each checkout separately.
+It preserves linked worktrees with active, paused or blocked Tinker checkpoints.
+Use `--keep` for work outside Tinker. Preview still fetches with prune.
+`tinker project remove NAME` forgets a name without deleting files. Remove groups
+before their members. The registry lives in the checkout's ignored `.tinker/projects/`.
+Use `--instance NAME` after the command for a named registry or status if several
+installations share a checkout. Update refreshes all installations of this checkout.
+
+`watch` adds a local expectation to `status`. It never schedules a job. The most
+recent recorded unattended run for that app and working directory counts, regardless
+of its task or result. Remove it with `tinker watch review --remove`. Status also
+reports observed skill revisions, missing files and the last recorded skill refresh.
+
+`teach` prints a short example from the first text change and three questions.
+Use `--save` to remember the last file, date and revision locally. For an explanation
+of the code and feedback on your answers, use `/tinker teach` in chat.
+
 Send ordinary requests, naming the product repository:
 
 ```text
@@ -312,6 +356,7 @@ hosts, invoke the `tinker` skill or just say the form ("tinker status").
 | `/tinker status` | Health (checkout behind its remote at the last update check, stale installs), install state, open checkpoints, recent retros, the eval baseline, the newest report, cost per workflow |
 | `/tinker update [check]` | Previews Git, app and package updates and gives the terminal command to apply them. Use `check` for Git only |
 | `/tinker reload [path ...]` | Pulls the default branch and removes worktrees and branches proven merged; reports what it kept |
+| `/tinker teach [path]` | Explains a change with a worked example and three questions |
 | `/tinker remember <fact>` | Saves the fact as a knowledge candidate that every host reads |
 | `/tinker playbook <repo>` | Drafts that repository's `## Agent playbook` section for your approval |
 | `/tinker learn [focus]` | Turns recent retros into at most three gated edits on a `tinker/learn-<date>` branch |
