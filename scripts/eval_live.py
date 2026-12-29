@@ -225,6 +225,9 @@ def run_error(run, native=False):
         return "missing or nonzero process exit status"
     if (native or "timedOut" in run) and run.get("timedOut") is not False:
         return "missing, malformed or timed-out process status"
+    if native and (run.get("workspaceVerified") is not True or type(run.get("workspaceEvidenceVersion")) is not int
+                   or run["workspaceEvidenceVersion"] != 1):
+        return "missing or unverified native workspace evidence"
     if not valid_number(run.get("score"), high=1):
         return "score must be a finite number from 0 to 1"
     if not valid_number(run.get("costUsd")):

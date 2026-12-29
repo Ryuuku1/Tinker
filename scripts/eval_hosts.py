@@ -15,17 +15,21 @@ A run with a nonzero process exit, a timeout, no completion event, a failure eve
 could not decide, gets an error, which the gate reads as INVALID. Neither host reports cost: costUsd is 0, with tokens
 recorded beside it.
 Neither host runs isolated: the user's own setup it loads (USER_SETUP) is recorded with a content hash as userSetup,
-and the gate refuses to pass a result whose userSetup differs from its baseline's.
+and the gate refuses to pass a result whose userSetup differs from its baseline's. Bounded captures of
+ordinary file evidence and a versioned workspace receipt must verify for native results. The receipt is
+local consistency, not host isolation or authentication of provider/artifact bytes.
 """
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -85,7 +89,7 @@ def inline_map(value):
 
 def events_of(path):
     events = []
-    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text_bytes(regular_bytes(path, limit=MAX_LOG)).splitlines():
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -208,33 +212,181 @@ def parse_agy(events, answer=""):
 PARSERS = {"codex": parse_codex, "agy": parse_agy}
 
 
-# ---------------------------------------------------------------- the workspace diff
+# ---------------------------------------------------------------- bounded evidence and the workspace diff
 
-def files_of(work):
-    """{posix path relative to work: sha256} for every file outside VCS and cache folders."""
-    found = {}
-    for base, dirs, names in os.walk(work):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for name in names:
-            path = Path(base) / name
-            found[path.relative_to(work).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+MAX_ENTRIES = 4096
+MAX_FILE = 1024 * 1024
+MAX_TOTAL = 32 * 1024 * 1024
+MAX_LOG = 16 * 1024 * 1024
+MAX_EVENTS = 100000
+MAX_DIFF = MAX_TOTAL * 6 + 1024 * 1024
+
+
+class EvidenceError(ValueError):
+    """Evidence could not be collected within the declared trusted scope."""
+
+
+def relative_parts(rel):
+    if (not isinstance(rel, str) or "\\" in rel or ":" in rel or any(ord(char) < 32 or ord(char) == 127 for char in rel)
+            or any(0xD800 <= ord(char) <= 0xDFFF for char in rel) or len(rel.encode("utf-8")) > 1024):
+        raise EvidenceError("invalid relative evidence path")
+    parts = rel.split("/")
+    if len(parts) > 64 or any(part in ("", ".", "..") or part.endswith((" ", ".")) for part in parts):
+        raise EvidenceError("invalid relative evidence path")
+    return parts
+
+
+def linked(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0)
+                                            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def checked(path, *, missing=False):
+    """Refuse links/reparse points in evidence paths. Not an atomic traversal against concurrent writers."""
+    path = Path(path)
+    if ".." in path.parts:
+        raise EvidenceError("parent traversal in evidence path")
+    path = Path(os.path.abspath(path))
+    current = Path(path.anchor)
+    for i, part in enumerate(path.parts[1:]):
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if missing:
+                return None
+            raise EvidenceError("required evidence missing") from None
+        except OSError as error:
+            raise EvidenceError("cannot stat evidence") from error
+        if linked(info):
+            raise EvidenceError("symbolic link or reparse point in evidence")
+        if i < len(path.parts) - 2 and not stat.S_ISDIR(info.st_mode):
+            raise EvidenceError("non-directory evidence parent")
+    return info if path.parts[1:] else current.lstat()
+
+
+def regular_bytes(path, *, limit=MAX_FILE, missing=False):
+    info = checked(path, missing=missing)
+    if info is None:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise EvidenceError("nonregular or multiply-linked evidence file")
+    if info.st_size > limit:
+        raise EvidenceError("evidence byte limit exceeded")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            fresh = os.fstat(fd)
+            if linked(fresh) or not stat.S_ISREG(fresh.st_mode) or fresh.st_nlink != 1 or not os.path.samestat(info, fresh):
+                raise EvidenceError("evidence changed before read")
+            if fresh.st_size > limit:
+                raise EvidenceError("evidence byte limit exceeded")
+            with os.fdopen(fd, "rb", closefd=False) as file:
+                data = file.read(limit + 1)
+            end = os.fstat(fd)
+            if len(data) > limit:
+                raise EvidenceError("evidence byte limit exceeded")
+            current = checked(path)
+            if (not os.path.samestat(current, end) or end.st_size != fresh.st_size or end.st_mtime_ns != fresh.st_mtime_ns
+                    or end.st_ctime_ns != fresh.st_ctime_ns or end.st_nlink != 1 or len(data) != end.st_size):
+                raise EvidenceError("evidence changed during read")
+            return data
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise EvidenceError("cannot read evidence") from error
+
+
+def text_bytes(data):
+    # Match the universal-newline behavior of the former read_text calls.
+    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+class EvidenceBudget:
+    def __init__(self):
+        self.entries, self.bytes = 0, 0
+
+    def list(self, path):
+        if not stat.S_ISDIR(checked(path).st_mode):
+            raise EvidenceError("non-directory evidence root")
+        names = []
+        try:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    self.entries += 1
+                    if self.entries > MAX_ENTRIES:
+                        raise EvidenceError("evidence entry limit exceeded")
+                    names.append(entry.name)
+        except OSError as error:
+            raise EvidenceError("cannot list evidence") from error
+        return sorted(names)
+
+    def read(self, path):
+        data = regular_bytes(path, limit=min(MAX_FILE, MAX_TOTAL - self.bytes))
+        self.bytes += len(data)
+        return data
+
+
+def snapshot_files(root, *, skip=SKIP_DIRS, budget=None):
+    """A bounded post/pre snapshot: read each included regular file once and reuse its bytes."""
+    root, budget = Path(root), budget or EvidenceBudget()
+    stack, found = [root], {}
+    while stack:
+        base = stack.pop()
+        for name in budget.list(base):
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            relative_parts(rel)
+            info = checked(path)
+            if stat.S_ISDIR(info.st_mode):
+                if name in skip:
+                    continue
+                if len(path.relative_to(root).parts) > 64:
+                    raise EvidenceError("evidence depth limit exceeded")
+                stack.append(path)
+            else:
+                found[rel] = budget.read(path)
     return found
 
 
-def changes(work, before):
-    """The Write (new file) and Edit (changed or deleted file) events a before/after diff shows, inputs as Claude's
-    tools would carry them: file_path absolute, plus the file's whole new content."""
-    after, events = files_of(work), []
+def file_hashes(snapshot):
+    return {rel: hashlib.sha256(data).hexdigest() for rel, data in snapshot.items()}
+
+
+def files_of(work):
+    return file_hashes(snapshot_files(work))
+
+
+def changes(work, before, *, snapshot=None):
+    """The Write and Edit events represented by the same bounded post-state used by local graders."""
+    content = snapshot_files(work) if snapshot is None else snapshot
+    after, events = file_hashes(content), []
     for rel in sorted(set(before) | set(after)):
         if before.get(rel) == after.get(rel):
             continue
         path = (Path(work) / rel).as_posix()
-        text = (Path(work) / rel).read_text(encoding="utf-8", errors="replace") if rel in after else ""
+        text = text_bytes(content[rel]) if rel in after else ""
         if rel in before:
             events.append({"tool": "Edit", "input": {"file_path": path, "new_string": text}})
         else:
             events.append({"tool": "Write", "input": {"file_path": path, "content": text}})
     return events
+
+
+def declared_path(path):
+    parts = relative_parts(path)
+    if any(part in SKIP_DIRS for part in parts[:-1]):
+        raise EvidenceError("file grader targets an excluded directory")
+    return "/".join(parts)
+
+
+def snapshot_text(work, path, snapshot=None):
+    path = declared_path(path)
+    if snapshot is None:
+        snapshot = snapshot_files(work)
+    data = snapshot.get(path)
+    return text_bytes(data) if data is not None else None
 
 
 # ---------------------------------------------------------------- grading
@@ -243,13 +395,13 @@ def regex_flags(flags):
     return (re.I if "i" in flags else 0) | (re.M if "m" in flags else 0) | (re.S if "s" in flags else 0)
 
 
-def grade_regex(grader, parsed, work):
+def grade_regex(grader, parsed, work, *, snapshot=None):
     target = inline_map(grader.get("target") or "last_message")
     if isinstance(target, dict) and target.get("source") == "file":
-        path = Path(work) / target["path"]
-        if not path.is_file():
+        text = snapshot_text(work, target["path"], snapshot)
+        if text is None:
             return False, f"file {target['path']} missing"
-        text, where = path.read_text(encoding="utf-8", errors="replace"), f"file {target['path']}"
+        where = f"file {target['path']}"
     elif target == "trace":
         text, where = parsed["trace"], "trace"
     elif target == "last_message":
@@ -265,9 +417,12 @@ def grade_regex(grader, parsed, work):
     raise ValueError(f"unknown regex match {match!r}")
 
 
-def grade_file_exists(grader, work):
+def grade_file_exists(grader, work, *, snapshot=None):
     pattern, want = str(grader["path"]), str(grader.get("exists", "true")).lower() != "false"
-    hits = [rel for rel in files_of(work) if fnmatch.fnmatchcase(rel, pattern)]
+    relative_parts(pattern)
+    if any(part in SKIP_DIRS for part in pattern.split("/")[:-1]):
+        raise EvidenceError("file glob targets an excluded directory")
+    hits = [rel for rel in (snapshot_files(work) if snapshot is None else snapshot) if fnmatch.fnmatchcase(rel, pattern)]
     if want:
         return bool(hits), f"{hits[0]} present" if hits else f"{pattern} missing (expected present)"
     return not hits, f"{hits[0]} present (expected absent)" if hits else f"{pattern} absent as expected"
@@ -330,12 +485,12 @@ def judge(claude, model, criteria, reply, focus=None, votes=VOTES):
     return ("PASS" if said.count("PASS") * 2 > len(said) else "FAIL"), said, cost
 
 
-def grade_llm(grader, parsed, work, claude, model):
+def grade_llm(grader, parsed, work, claude, model, *, snapshot=None):
     focus = inline_map(grader.get("focus"))
     pair = None
     if isinstance(focus, dict) and focus.get("source") == "file":
-        path = Path(work) / focus["path"]
-        pair = (focus["path"], path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "(missing)")
+        text = snapshot_text(work, focus["path"], snapshot)
+        pair = (focus["path"], "(missing)" if text is None else text)
     verdict, said, cost = judge(claude, model, grader["criteria"], parsed["final"], pair)
     votes = " ".join(v or "?" for v in said)
     if verdict is None:
@@ -343,18 +498,38 @@ def grade_llm(grader, parsed, work, claude, model):
     return verdict == "PASS", f"judge votes: {votes}", cost
 
 
-def process_evidence(folder, required):
-    """Return the native exit/timeout receipt and any error, also when regrading offline."""
+def strict_json(raw):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise EvidenceError("duplicate key in JSON evidence")
+            value[key] = item
+        return value
+    def invalid_constant(_value):
+        raise EvidenceError("nonfinite constant in JSON evidence")
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise EvidenceError("nonfinite number in JSON evidence")
+        return number
     try:
-        data = json.loads((folder / "process.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        if required:
-            return {}, "missing process.json: native process status unavailable"
-        return {}, None  # older run folders contain only the host's events
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant,
+                          parse_float=finite_float)
+    except (UnicodeError, RecursionError) as error:
+        raise EvidenceError("malformed or over-nested JSON evidence") from error
+
+
+def parse_process(raw, required):
+    if raw is None:
+        return ({}, "missing process.json: native process status unavailable") if required else ({}, None)
+    try:
+        data = strict_json(raw)
     except (OSError, ValueError):
         return {}, "invalid process.json: native process status unreadable"
     if (not isinstance(data, dict) or type(data.get("exitStatus")) is not int
-            or type(data.get("timedOut")) is not bool or type(data.get("timeoutSeconds")) is not int):
+            or type(data.get("timedOut")) is not bool or type(data.get("timeoutSeconds")) is not int
+            or data["timeoutSeconds"] <= 0):
         return {}, "invalid process.json: missing or malformed native process status"
     if data["timedOut"]:
         error = f"timed out after {data['timeoutSeconds']}s"
@@ -365,24 +540,181 @@ def process_evidence(folder, required):
     return {"exitStatus": data["exitStatus"], "timedOut": data["timedOut"]}, error
 
 
-def grade_run(host, case, folder, claude=None, judge_model=None, *, require_process_evidence=False):
-    """Grade a run folder (events.jsonl, process.json, answer.txt, changes.json and work/)."""
+def process_evidence(folder, required):
+    """Return the native exit/timeout receipt and any error, also when regrading offline."""
+    try:
+        raw = regular_bytes(folder / "process.json", limit=16384, missing=True)
+    except EvidenceError:
+        return {}, "invalid process.json: native process status unreadable"
+    return parse_process(raw, required)
+
+
+def invalid_run(folder, process, error):
+    return {"score": None, "costUsd": 0, "turns": 0, "error": f"invalid run evidence: {error}", "usage": {},
+            "judgeCostUsd": 0, "graders": [], "folder": folder.as_posix(), **process, "workspaceVerified": False}
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def json_bytes(value):
+    return json.dumps(value, indent=1).encode("utf-8")
+
+
+def manifest_sha(hashes):
+    return sha(json.dumps(hashes, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def save_evidence(path, raw, limit):
+    if len(raw) > limit or not stat.S_ISDIR(checked(path.parent).st_mode):
+        raise EvidenceError("evidence output limit or parent invalid")
+    try:
+        with path.open("xb") as file:
+            file.write(raw)
+    except OSError as error:
+        raise EvidenceError("cannot create evidence artifact") from error
+
+
+def valid_hashes(entries):
+    if not isinstance(entries, dict) or len(entries) > MAX_ENTRIES:
+        return False
+    return all(declared_path(rel) and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+               for rel, digest in entries.items())
+
+
+def capture_workspace(folder, before, snapshot):
+    """Write versioned local evidence tying the post-capture grader input and diff to one workspace snapshot."""
+    diff = changes(folder / "work", before, snapshot=snapshot)
+    raw = json_bytes(diff)
+    receipt = {"schema": 1, "workPath": (folder / "work").as_posix(),
+               "before": before, "beforeSha256": manifest_sha(before), "after": file_hashes(snapshot),
+               "changesSha256": sha(raw),
+               "artifacts": {}}
+    for name in ("events.jsonl", "answer.txt", "process.json", "stderr.txt"):
+        data = regular_bytes(folder / name, limit=16384 if name == "process.json" else MAX_LOG,
+                             missing=name == "answer.txt")
+        receipt["artifacts"][name] = None if data is None else sha(data)
+    save_evidence(folder / "changes.json", raw, MAX_DIFF)
+    save_evidence(folder / "workspace.json", json_bytes(receipt), MAX_TOTAL)
+    return receipt
+
+
+def validate_grader_paths(case):
+    for grader in case["graders"]:
+        if not isinstance(grader, dict):
+            raise EvidenceError("invalid grader")
+        kind = grader.get("type")
+        if kind in ("regex", "llm"):
+            target = inline_map(grader.get("target" if kind == "regex" else "focus"))
+            if isinstance(target, dict):
+                if target.get("source") != "file":
+                    raise EvidenceError("unknown file grader source")
+                declared_path(target.get("path"))
+            elif (kind == "regex" and target not in (None, "last_message", "trace")) or (kind == "llm" and target is not None):
+                raise EvidenceError("invalid grader source")
+            if kind == "regex":
+                re.compile(str(grader["pattern"]), regex_flags(str(grader.get("flags") or "")))
+                if grader.get("match", "contains") not in ("contains", "not_contains"):
+                    raise EvidenceError("invalid regex match")
+            elif not isinstance(grader.get("criteria"), str):
+                raise EvidenceError("invalid judge criterion")
+        elif kind == "file_exists":
+            parts = relative_parts(grader.get("path"))
+            if any(part in SKIP_DIRS for part in parts[:-1]):
+                raise EvidenceError("file glob targets an excluded directory")
+        elif kind == "tool_used":
+            if not isinstance(grader.get("tool"), str):
+                raise EvidenceError("missing grader tool")
+            if grader.get("input_match"):
+                re.compile(str(grader["input_match"]))
+            low, high = int(grader.get("min", 1)), grader.get("max")
+            if low < 0 or (high not in (None, "") and int(high) < low):
+                raise EvidenceError("invalid grader count bounds")
+        else:
+            raise EvidenceError("unknown grader type")
+        weight = float(grader.get("weight", 1))
+        if not math.isfinite(weight) or weight <= 0:
+            raise EvidenceError("invalid grader weight")
+
+
+def grade_run(host, case, folder, claude=None, judge_model=None, *, require_process_evidence=False,
+              require_workspace_evidence=False, snapshot=None, evidence_error=None):
+    """Grade bounded captured run artifacts. Old offline fixtures are diagnostic, not new verified receipts."""
     folder = Path(folder)
-    answer = (folder / "answer.txt").read_text(encoding="utf-8") if (folder / "answer.txt").is_file() else ""
-    parsed = PARSERS[host](events_of(folder / "events.jsonl"), answer.strip() and answer)
-    process, process_error = process_evidence(folder, required=require_process_evidence)
-    # Keep an explicit host event failure, including usage limits, alongside the process failure.
-    run_error = "; ".join(filter(None, (process_error, parsed["error"]))) or None
-    saved = folder / "changes.json"
-    diff = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else []
-    work, graders, total, earned, judge_cost, failed = folder / "work", [], 0.0, 0.0, 0.0, None
+    work = folder / "work"
+    try:
+        raw_process = regular_bytes(folder / "process.json", limit=16384, missing=True)
+        process, process_error = parse_process(raw_process, require_process_evidence)
+    except EvidenceError:
+        raw_process = None
+        process, process_error = {}, "invalid process.json: native process status unreadable"
+    if evidence_error or (require_workspace_evidence and not process):
+        return invalid_run(folder, process, "; ".join(filter(None, (process_error, evidence_error)))
+                           or "native process evidence unavailable")
+    verified = False
+    try:
+        answer_raw = regular_bytes(folder / "answer.txt", limit=MAX_LOG, missing=True)
+        events_raw = regular_bytes(folder / "events.jsonl", limit=MAX_LOG)
+        receipt_raw = regular_bytes(folder / "workspace.json", limit=MAX_TOTAL, missing=True)
+        strict_events = require_workspace_evidence or receipt_raw is not None
+        events = []
+        event_text = (events_raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                      if strict_events else text_bytes(events_raw))
+        for line in io.StringIO(event_text):
+            if line.strip().startswith("{"):
+                if len(events) >= MAX_EVENTS:
+                    raise EvidenceError("native event count limit exceeded")
+                try:
+                    events.append(strict_json(line.encode("utf-8")) if strict_events else json.loads(line))
+                except (ValueError, RecursionError):
+                    if strict_events:
+                        raise EvidenceError("malformed or ambiguous native event") from None
+                    continue
+        answer = answer_raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if answer_raw else ""
+        parsed = PARSERS[host](events, answer.strip() and answer)
+        run_error = "; ".join(filter(None, (process_error, parsed["error"]))) or None
+        raw_diff = regular_bytes(folder / "changes.json", limit=MAX_DIFF, missing=True)
+        diff = strict_json(raw_diff) if raw_diff is not None else []
+        if not isinstance(diff, list) or len(diff) > 2 * MAX_ENTRIES or any(not isinstance(item, dict) or item.get("tool") not in ("Write", "Edit")
+                or not isinstance(item.get("input"), dict) for item in diff):
+            raise EvidenceError("invalid changes evidence")
+        data = snapshot_files(work) if snapshot is None else snapshot
+        if receipt_raw is not None:
+            if not process:
+                raise EvidenceError("native process evidence unavailable")
+            receipt = strict_json(receipt_raw)
+            if (not isinstance(receipt, dict) or type(receipt.get("schema")) is not int or receipt["schema"] != 1 or not valid_hashes(receipt.get("before"))
+                    or receipt.get("beforeSha256") != manifest_sha(receipt["before"])
+                    or not valid_hashes(receipt.get("after")) or receipt["after"] != file_hashes(data)
+                    or raw_diff is None or receipt.get("changesSha256") != sha(raw_diff)):
+                raise EvidenceError("workspace/diff receipt mismatch")
+            # Reconstruct the exact path strings saved at capture time without reading that old directory.
+            recorded_work = receipt.get("workPath")
+            if (not isinstance(recorded_work, str) or not recorded_work.endswith("/work")
+                    or "\n" in recorded_work or "\r" in recorded_work or "\0" in recorded_work):
+                raise EvidenceError("invalid recorded workspace path")
+            if diff != changes(recorded_work, receipt["before"], snapshot=data):
+                raise EvidenceError("workspace/diff content mismatch")
+            artifacts = {"events.jsonl": sha(events_raw), "answer.txt": None if answer_raw is None else sha(answer_raw)}
+            artifacts["process.json"] = None if raw_process is None else sha(raw_process)
+            artifacts["stderr.txt"] = sha(regular_bytes(folder / "stderr.txt", limit=MAX_LOG))
+            if receipt.get("artifacts") != artifacts:
+                raise EvidenceError("run artifact receipt mismatch")
+            verified = True
+        if require_workspace_evidence and not verified:
+            raise EvidenceError("missing workspace.json: workspace evidence unavailable")
+        validate_grader_paths(case)
+    except (EvidenceError, ValueError, TypeError, KeyError, AttributeError, OSError, re.error, OverflowError, RecursionError) as error:
+        return invalid_run(folder, process, str(error))
+    graders, total, earned, judge_cost, failed = [], 0.0, 0.0, 0.0, None
     for grader in case["graders"]:
         kind, weight = grader.get("type"), float(grader.get("weight") or 1)
         try:
             if kind == "regex":
-                ok, why = grade_regex(grader, parsed, work)
+                ok, why = grade_regex(grader, parsed, work, snapshot=data)
             elif kind == "file_exists":
-                ok, why = grade_file_exists(grader, work)
+                ok, why = grade_file_exists(grader, work, snapshot=data)
             elif kind == "tool_used":
                 ok, why = grade_tool_used(grader, host, parsed, diff)
             elif kind == "llm":
@@ -391,13 +723,13 @@ def grade_run(host, case, folder, claude=None, judge_model=None, *, require_proc
                 elif failed:
                     ok, why = False, "not judged: an earlier grader invalidated the run"
                 else:
-                    ok, why, cost = grade_llm(grader, parsed, work, claude, judge_model)
+                    ok, why, cost = grade_llm(grader, parsed, work, claude, judge_model, snapshot=data)
                     judge_cost += cost
                     if ok is None:
                         ok, why, failed = False, f"grader error: {why}", failed or f"grader {grader.get('name')}: {why}"
             else:
                 raise ValueError(f"unknown grader type {kind!r}")
-        except (KeyError, ValueError, re.error) as error:
+        except (KeyError, ValueError, re.error, TypeError, OSError) as error:
             ok, why, failed = False, f"grader error: {error}", failed or f"grader {grader.get('name')}: {error}"
         graders.append({"name": grader.get("name"), "type": kind, "weight": weight, "pass": ok, "explanation": why})
         if ok is not None:
@@ -406,7 +738,8 @@ def grade_run(host, case, folder, claude=None, judge_model=None, *, require_proc
     error = run_error or failed or (None if total else f"every grader is n/a on {host}")
     run = {"score": None if error else round(earned / total, 4), "costUsd": 0, "turns": parsed["turns"] or 1,
            "error": error, "usage": parsed["usage"], "judgeCostUsd": round(judge_cost, 4), "graders": graders,
-           "folder": folder.as_posix(), **process}
+           "folder": folder.as_posix(), **process, "workspaceVerified": verified,
+           **({"workspaceEvidenceVersion": 1} if verified else {})}
     if parsed.get("init"):
         run["init"] = parsed["init"]
     return run
@@ -415,21 +748,40 @@ def grade_run(host, case, folder, claude=None, judge_model=None, *, require_proc
 # ---------------------------------------------------------------- running a host
 
 def user_setup(host):
-    """{~ path: content hash} of each non-empty file or folder entry in USER_SETUP[host], so a gate can tell when it
-    changed between a baseline and a result."""
-    home = Path.home()
-    codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
-    found = {}
+    """Hash the declared local configuration entries without following links or reading unrelated paths."""
+    home = Path.home().resolve()
+    configured = os.environ.get("CODEX_HOME")
+    codex = Path(configured) if configured else home / ".codex"
+    if host == "codex" and not codex.is_absolute():
+        raise EvidenceError("CODEX_HOME must be absolute for verified setup evidence")
+    budget, found = EvidenceBudget(), {}
     for pattern in USER_SETUP[host]:
         base = Path(pattern.format(home=home, codex=codex))
-        for item in sorted(base.iterdir()) if base.is_dir() else [base] if base.is_file() else []:
-            files = sorted(p for p in item.rglob("*") if p.is_file()) if item.is_dir() else [item]
-            if not sum(f.stat().st_size for f in files):
+        info = checked(base, missing=True)
+        if info is None:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            items = [base / name for name in budget.list(base)]
+        else:
+            budget.entries += 1
+            if budget.entries > MAX_ENTRIES:
+                raise EvidenceError("setup entry limit exceeded")
+            items = [base]
+        for item in items:
+            relative_parts(item.name)
+            info = checked(item)
+            data = (snapshot_files(item, skip=(), budget=budget) if stat.S_ISDIR(info.st_mode)
+                    else {".": budget.read(item)})
+            if not any(data.values()):
                 continue
             digest = hashlib.sha256()
-            for file in files:
-                digest.update(file.relative_to(item).as_posix().encode() + b"\0" + file.read_bytes() + b"\0")
-            found[item.as_posix().replace(home.as_posix(), "~", 1)] = digest.hexdigest()[:12]
+            for name in sorted(data, key=Path):
+                digest.update(name.encode() + b"\0" + data[name] + b"\0")
+            try:
+                key = "~/" + item.relative_to(home).as_posix()
+            except ValueError:
+                key = item.as_posix()
+            found[key] = digest.hexdigest()[:12]
     return found
 
 
@@ -460,8 +812,11 @@ def host_command(host, exe, args, work, prompt, folder):
 def run_once(command, stdin, cwd, folder, timeout):
     """Keep the host output and native process status beside each other; return (seconds, timed out)."""
     start = time.monotonic()
-    with open(folder / "events.jsonl", "w", encoding="utf-8") as out, \
-            open(folder / "stderr.txt", "w", encoding="utf-8") as err:
+    if not stat.S_ISDIR(checked(folder).st_mode):
+        raise EvidenceError("invalid native run folder")
+    with open(folder / "events.jsonl", "x", encoding="utf-8") as out, \
+            open(folder / "stderr.txt", "x", encoding="utf-8") as err, \
+            open(folder / "process.json", "x", encoding="utf-8") as receipt:
         proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                                 stdout=out, stderr=err, text=True, encoding="utf-8", errors="replace")
         try:
@@ -474,11 +829,9 @@ def run_once(command, stdin, cwd, folder, timeout):
                 proc.kill()
             proc.wait()
             timed_out = True
-    seconds = time.monotonic() - start
-    evidence = {"exitStatus": proc.returncode, "timedOut": timed_out, "timeoutSeconds": timeout}
-    with (folder / "process.json").open("x", encoding="utf-8") as receipt:
+        evidence = {"exitStatus": proc.returncode, "timedOut": timed_out, "timeoutSeconds": timeout}
         receipt.write(json.dumps(evidence) + "\n")
-    return seconds, timed_out
+    return time.monotonic() - start, timed_out
 
 
 def selected(lv, root, args):
@@ -494,6 +847,7 @@ def selected(lv, root, args):
 def run_host(args, root, temp, lv):
     """`eval_live.py run --host codex|agy`: lv is the eval_live module (its snapshot, bundle and scaffold helpers)."""
     host = args.host
+    root = Path(root).resolve()
     if args.adaptive or args.ablation != "none":
         raise lv.EvalError(f"--adaptive and --ablation with-without run on the claude host only, not {host}.")
     exe, claude = shutil.which(host), shutil.which("claude")
@@ -507,7 +861,7 @@ def run_host(args, root, temp, lv):
         raise lv.EvalError("claude is not on PATH, and the llm graders need it for the judge.")
     env = lv.scaffold_env()
     run_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
-    run_dir = Path(temp or tempfile.gettempdir()) / f"tinker_eval_{run_id}"
+    run_dir = Path(temp or tempfile.gettempdir()).resolve() / f"tinker_eval_{run_id}"
     tree = run_dir / "tinker"
     source_commit = lv.checkout_commit(root)
     lv.snapshot(root, tree)
@@ -515,10 +869,14 @@ def run_host(args, root, temp, lv):
     cases = list(selected(lv, tree, args))
     suite = lv.render_bundle(tree, run_dir / "home") / lv.BUNDLE_EVALS  # the scaffolds, LF and with root.txt
     bash = shutil.which("bash", path=env["PATH"])
+    try:
+        setup_fingerprint = user_setup(host)
+    except EvidenceError as error:
+        raise lv.EvalError(f"User setup identity unavailable: {error}") from error
     doc = {"host": host, "hostVersion": version(exe), "startedAt": datetime.now(timezone.utc).isoformat(),
            "suite": {"modelOverride": args.model or CODEX_MODEL, "judgeModel": args.judge_model,
                      "effort": args.effort or "provider-default"},
-           **measurement, "userSetup": user_setup(host), "costUsd": 0, "cases": []}
+           **measurement, "userSetup": setup_fingerprint, "costUsd": 0, "cases": []}
     total = sum(args.runs or case.get("runs") or 1 for _, case in cases)
     print(f"Run folder: {run_dir} ({total} {host} runs, one at a time)", flush=True)
     if doc["userSetup"]:
@@ -531,29 +889,68 @@ def run_host(args, root, temp, lv):
                           for k, v in groups.items())
               + "; the runs measure the snapshot with them (userSetup in the result).", flush=True)
     stop = None
+    # Capture evaluator control material before a native host can modify its temp directory. This is a
+    # best-effort sequential consistency check, not an isolated write boundary or concurrency guarantee.
+    try:
+        prompts = {name: case_prompt(tree / lv.LIVE / name / "case.yaml") for name, _ in cases}
+        controls = [file_hashes(snapshot_files(path, skip=())) for path in (tree, suite)]
+    except (EvidenceError, ValueError, OSError) as error:
+        raise lv.EvalError(f"Cannot capture evaluation controls: {error}") from error
+    runs_root = run_dir / "runs"
+    runs_root.mkdir()
     for name, case in cases:
-        prompt, runs = case_prompt(tree / lv.LIVE / name / "case.yaml"), []
+        prompt, runs = prompts[name], []
         for index in range(args.runs or case.get("runs") or 1):
-            folder = run_dir / "runs" / f"{name}-{index + 1}"
-            work = folder / "work"
-            work.mkdir(parents=True)
-            (folder / "prompt.md").write_text(prompt, encoding="utf-8")
+            if not stop:
+                try:
+                    if [file_hashes(snapshot_files(path, skip=())) for path in (tree, suite)] != controls:
+                        stop = "evaluation scaffold or measured snapshot changed after capture"
+                except EvidenceError:
+                    stop = "evaluation controls could not be reverified"
             if stop:
-                (folder / "events.jsonl").write_text("", encoding="utf-8")
+                runs.append({"score": None, "costUsd": 0, "turns": 0, "error": f"not run: {stop}"})
+                continue
+            try:
+                if not stat.S_ISDIR(checked(runs_root).st_mode):
+                    raise EvidenceError("invalid runs parent")
+                folder = runs_root / f"{name}-{index + 1}"
+                folder.mkdir()
+                work = folder / "work"
+                work.mkdir()
+                save_evidence(folder / "prompt.md", prompt.encode("utf-8"), MAX_FILE)
+            except (EvidenceError, OSError) as error:
+                stop = "native run folder could not be verified or created"
                 runs.append({"score": None, "costUsd": 0, "turns": 0, "error": f"not run: {stop}"})
                 continue
             setup = subprocess.run([bash, (suite / name / "setup.sh").as_posix()], cwd=work, env=env,
                                    capture_output=True, text=True, encoding="utf-8", errors="replace")
             if setup.returncode != 0:
                 raise lv.EvalError(f"The scaffold of {name} failed:\n{setup.stderr.strip()}")
-            before = files_of(work)
+            try:
+                before = files_of(work)
+                validate_grader_paths(case)
+            except (EvidenceError, ValueError, TypeError, KeyError, re.error, OverflowError) as error:
+                raise lv.EvalError(f"Cannot verify scaffold and graders of {name}: {error}") from error
             command, stdin = host_command(host, exe, args, work, prompt, folder)
-            seconds, _ = run_once(command, stdin, work, folder, args.timeout)
-            (folder / "changes.json").write_text(json.dumps(changes(work, before), indent=1), encoding="utf-8")
-            run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True)
+            started = time.monotonic()
+            try:
+                seconds, _ = run_once(command, stdin, work, folder, args.timeout)
+                if [file_hashes(snapshot_files(path, skip=())) for path in (tree, suite)] != controls:
+                    raise EvidenceError("evaluation controls changed during native run")
+                after = snapshot_files(work)
+                capture_workspace(folder, before, after)
+                run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True,
+                                require_workspace_evidence=True, snapshot=after)
+            except (EvidenceError, OSError, ValueError, subprocess.SubprocessError) as error:
+                seconds = time.monotonic() - started
+                run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True,
+                                require_workspace_evidence=True, evidence_error=str(error))
             run["durationMs"] = round(seconds * 1000)
             if run["error"] and USAGE_LIMIT.search(run["error"]):
                 stop = f"{host} reported a usage limit ({run['error'][:200]})"
+            elif run["error"] and run["error"].startswith("invalid run evidence:"):
+                # A malformed or unsafe receipt can also conceal a host quota failure. Do not spend more calls.
+                stop = "native run evidence could not be verified"
             runs.append(run)
             verdicts = ", ".join(f"{g['name']} {'n/a' if g['pass'] is None else 'pass' if g['pass'] else 'FAIL'}"
                                  for g in run["graders"])
@@ -564,11 +961,25 @@ def run_host(args, root, temp, lv):
     doc["suiteExitStatus"] = int(failed)
     doc["judgeCostUsd"] = round(sum(r.get("judgeCostUsd") or 0 for c in doc["cases"] for r in c["arms"]["with"]), 4)
     result = run_dir / "result.json"
-    result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
-    kept = Path(root) / lv.LIVE / "results" / f"{run_id}.json"
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(result, kept)
+    raw_result = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    try:
+        save_evidence(result, raw_result, MAX_DIFF)
+    except EvidenceError:
+        failed = True
+        doc["suiteExitStatus"] = 1
+        doc["artifactError"] = "native result folder could not be verified or created"
+        raw_result = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+    try:
+        live = root / lv.LIVE
+        if not stat.S_ISDIR(checked(live).st_mode):
+            raise EvidenceError("invalid result parent")
+        result_parent = live / "results"
+        result_parent.mkdir(exist_ok=True)
+        kept = result_parent / f"{run_id}.json"
+        save_evidence(kept, raw_result, MAX_DIFF)
+    except (EvidenceError, OSError) as error:
+        raise lv.EvalError(f"Cannot preserve native result: {error}") from error
     print(f"Result: {kept.as_posix()}")
     if stop:
-        print(f"Stopped early: {stop}. Retry after the reset; the result stays invalid.", flush=True)
+        print(f"Stopped early: {stop}. The result stays invalid.", flush=True)
     return int(failed)

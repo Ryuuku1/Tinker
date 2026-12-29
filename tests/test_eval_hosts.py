@@ -21,7 +21,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import eval_hosts  # noqa: E402
 import eval_live  # noqa: E402
-from test_eval_live import PYTHON, TempCase, git, init_gate_checkout, write_case, write_gate_result  # noqa: E402
+from test_eval_live import PYTHON, TempCase as _TempCase, git, init_gate_checkout, write_case, write_gate_result  # noqa: E402
+
+class TempCase(_TempCase):
+    def setUp(self):
+        super().setUp()
+        self.tmp = self.tmp.resolve()  # canonicalize trusted system temp aliases before creating fixtures
+
 
 FIXTURES = ROOT / "tests" / "fixtures" / "eval_hosts"
 FAKE_JUDGE = r'''
@@ -200,6 +206,224 @@ class GradeTests(TempCase):
         edits = {"tool": "Edit", "input_match": "product[\\\\/]", "min": 0, "max": 0}
         self.assertEqual(eval_hosts.grade_tool_used(edits, "codex", parsed, events),
                          (False, "Edit called 2x (expected 0..0)"))
+
+    def test_workspace_rejects_symlink_to_disposable_sibling(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        sentinel = self.tmp / "sentinel.txt"
+        sentinel.write_text("SYNTHETIC OUTSIDE DATA\n", encoding="utf-8")
+        try:
+            (work / "linked.txt").symlink_to(sentinel)
+        except OSError as error:
+            self.skipTest(f"Symlinks not available: {error}")
+        with self.assertRaises((ValueError, OSError)):
+            eval_hosts.files_of(work)
+
+    def test_invalid_declared_file_paths_are_not_read(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        (self.tmp / "sentinel.txt").write_text("SYNTHETIC", encoding="utf-8")
+        for path in ("../sentinel.txt", str(self.tmp / "sentinel.txt"), "nested/../../sentinel.txt"):
+            with self.subTest(path=path), self.assertRaises((ValueError, OSError)):
+                eval_hosts.grade_regex({"target": {"source": "file", "path": path}, "pattern": "SYNTHETIC"}, {}, work)
+
+    def test_workspace_symlink_invalidates_before_any_judge(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        sentinel = self.tmp / "sentinel.txt"
+        sentinel.write_text("SYNTHETIC OUTSIDE DATA", encoding="utf-8")
+        try:
+            (folder / "work" / "linked.txt").symlink_to(sentinel)
+        except OSError as error:
+            self.skipTest(f"Symlinks not available: {error}")
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"},
+                            {"name": "linked", "type": "regex", "target": {"source": "file", "path": "linked.txt"},
+                             "pattern": "SYNTHETIC"}]}
+        with mock.patch.object(eval_hosts, "judge", return_value=("PASS", ["PASS"], 0)) as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake-judge", "test")
+        self.assertIsNone(run["score"])
+        self.assertTrue(run["error"])
+        judge.assert_not_called()
+
+    def test_workspace_snapshot_is_bounded(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        (work / "too-big").write_bytes(b"x" * (1024 * 1024 + 1))
+        with self.assertRaises((ValueError, OSError)):
+            eval_hosts.files_of(work)
+
+    def test_verified_workspace_receipt_is_consistent_and_detects_tampering(self):
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"},
+                            {"name": "file", "type": "regex", "target": {"source": "file", "path": "test.txt"},
+                             "pattern": "new"}]}
+        for variant in ("valid", "file", "answer", "events", "process", "stderr", "diff", "before", "version", "missing"):
+            with self.subTest(variant=variant):
+                folder = copy_fixture("codex-simple-question", self.tmp / variant)
+                (folder / "changes.json").unlink(missing_ok=True)
+                (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": 5}))
+                (folder / "stderr.txt").write_text("diagnostic", encoding="utf-8")
+                test = folder / "work" / "test.txt"
+                test.write_text("old", encoding="utf-8")
+                before = eval_hosts.files_of(folder / "work")
+                test.write_text("new", encoding="utf-8")
+                capture = eval_hosts.snapshot_files(folder / "work")
+                eval_hosts.capture_workspace(folder, before, capture)
+                receipt = folder / "workspace.json"
+                if variant == "file":
+                    test.write_text("different", encoding="utf-8")
+                elif variant == "answer":
+                    (folder / "answer.txt").write_text("different", encoding="utf-8")
+                elif variant == "events":
+                    (folder / "events.jsonl").write_text('{"type":"turn.completed"}\n', encoding="utf-8")
+                elif variant == "process":
+                    (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": 7}))
+                elif variant == "stderr":
+                    (folder / "stderr.txt").write_text("different diagnostic", encoding="utf-8")
+                elif variant == "diff":
+                    (folder / "changes.json").write_text("[]", encoding="utf-8")
+                elif variant in ("before", "version"):
+                    doc = json.loads(receipt.read_text(encoding="utf-8"))
+                    if variant == "before":
+                        doc["before"]["../escape"] = "0" * 64
+                    else:
+                        doc["schema"] = True
+                    receipt.write_text(json.dumps(doc), encoding="utf-8")
+                elif variant == "missing":
+                    receipt.unlink()
+                with mock.patch.object(eval_hosts, "judge", return_value=("PASS", ["PASS"], 0.1)) as judge:
+                    run = eval_hosts.grade_run("codex", case, folder, "fake", "test",
+                                               require_process_evidence=True, require_workspace_evidence=True)
+                if variant == "valid":
+                    self.assertTrue(run["workspaceVerified"], run)
+                    self.assertEqual(run["workspaceEvidenceVersion"], 1)
+                    self.assertEqual(run["score"], 1)
+                    judge.assert_called_once()
+                else:
+                    self.assertIsNone(run["score"], run)
+                    self.assertIs(run["workspaceVerified"], False)
+                    judge.assert_not_called()
+
+    def test_grade_run_reuses_workspace_reads_across_predicates(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        work = folder / "work"
+        for n in range(10):
+            (work / f"f{n}.txt").write_text("proof", encoding="utf-8")
+        case = {"graders": [{"name": f"exists{n}", "type": "file_exists", "path": f"f{n}.txt"} for n in range(10)]
+                + [{"name": "regex", "type": "regex", "target": {"source": "file", "path": "f0.txt"}, "pattern": "proof"},
+                   {"name": "judge", "type": "llm", "focus": {"source": "file", "path": "f0.txt"}, "criteria": "proof"}]}
+        with mock.patch.object(eval_hosts, "regular_bytes", wraps=eval_hosts.regular_bytes) as read, \
+                mock.patch.object(eval_hosts, "judge", return_value=("PASS", ["PASS"], 0.1)) as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test")
+        workspace_reads = [call.args[0] for call in read.call_args_list if Path(call.args[0]).is_relative_to(work)]
+        self.assertEqual(len(workspace_reads), 10)
+        self.assertEqual(len(set(workspace_reads)), 10)
+        self.assertEqual(run["score"], 1)
+        self.assertIs(run["workspaceVerified"], False)  # legacy diagnostic only
+        judge.assert_called_once()
+
+    def test_late_unsafe_grader_is_validated_before_earlier_judge(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"},
+                            {"name": "bad", "type": "regex", "target": {"source": "file", "path": "../other"}, "pattern": "x"}]}
+        with mock.patch.object(eval_hosts, "judge") as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test")
+        self.assertIsNone(run["score"])
+        judge.assert_not_called()
+
+    def test_nonregular_modes_are_refused_before_open(self):
+        import stat
+        from types import SimpleNamespace
+        for mode, links in ((stat.S_IFIFO, 1), (stat.S_IFSOCK, 1), (stat.S_IFDIR, 1), (stat.S_IFREG, 2)):
+            with self.subTest(mode=mode, links=links):
+                info = SimpleNamespace(st_mode=mode, st_nlink=links, st_size=0)
+                with mock.patch.object(eval_hosts, "checked", return_value=info), mock.patch.object(os, "open") as op:
+                    with self.assertRaises(eval_hosts.EvidenceError):
+                        eval_hosts.regular_bytes(self.tmp / "synthetic")
+                    op.assert_not_called()
+
+    def test_cache_name_is_excluded_only_when_it_is_a_directory(self):
+        work = self.tmp / "work"
+        work.mkdir()
+        (work / "node_modules").write_text("regular fixture file", encoding="utf-8")
+        (work / ".git").mkdir()
+        (work / ".git" / "ignored").write_text("not read", encoding="utf-8")
+        self.assertEqual(set(eval_hosts.files_of(work)), {"node_modules"})
+        self.assertFalse(eval_hosts.grade_file_exists({"path": "node_modules", "exists": False}, work)[0])
+
+    def test_verified_event_with_duplicate_keys_is_invalid_before_judging(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        (folder / "changes.json").unlink(missing_ok=True)
+        (folder / "events.jsonl").write_text('{"type":"turn.failed","type":"turn.completed"}\n', encoding="utf-8")
+        (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": 5}))
+        (folder / "stderr.txt").write_bytes(b"")
+        data = eval_hosts.snapshot_files(folder / "work")
+        eval_hosts.capture_workspace(folder, eval_hosts.file_hashes(data), data)
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"}]}
+        with mock.patch.object(eval_hosts, "judge") as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test",
+                                       require_process_evidence=True, require_workspace_evidence=True)
+        self.assertIsNone(run["score"])
+        self.assertIn("ambiguous native event", run["error"])
+        judge.assert_not_called()
+
+    def test_over_nested_json_is_invalid_without_a_judge(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        (folder / "changes.json").write_text("[" * 20000 + "]" * 20000, encoding="utf-8")
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"}]}
+        with mock.patch.object(eval_hosts, "judge") as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test")
+        self.assertIsNone(run["score"])
+        judge.assert_not_called()
+
+    def test_verified_invalid_utf8_or_nonfinite_event_refuses_judge(self):
+        for n, raw in enumerate((b'{"type":"turn.completed","data":"\xff"}\n',
+                                 b'{"type":"turn.completed","usage":{"input_tokens":1e309}}\n')):
+            with self.subTest(n=n):
+                folder = copy_fixture("codex-simple-question", self.tmp / str(n))
+                (folder / "changes.json").unlink(missing_ok=True)
+                (folder / "events.jsonl").write_bytes(raw)
+                (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": 5}))
+                (folder / "stderr.txt").write_bytes(b"")
+                data = eval_hosts.snapshot_files(folder / "work")
+                eval_hosts.capture_workspace(folder, eval_hosts.file_hashes(data), data)
+                case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"}]}
+                with mock.patch.object(eval_hosts, "judge") as judge:
+                    run = eval_hosts.grade_run("codex", case, folder, "fake", "test",
+                                               require_process_evidence=True, require_workspace_evidence=True)
+                self.assertIsNone(run["score"])
+                self.assertIs(run["workspaceVerified"], False)
+                judge.assert_not_called()
+
+    def test_verified_invalid_utf8_answer_refuses_judge(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        (folder / "changes.json").unlink(missing_ok=True)
+        (folder / "answer.txt").write_bytes(b"corrupt answer \xff")
+        (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": 5}))
+        (folder / "stderr.txt").write_bytes(b"")
+        data = eval_hosts.snapshot_files(folder / "work")
+        eval_hosts.capture_workspace(folder, eval_hosts.file_hashes(data), data)
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"}]}
+        with mock.patch.object(eval_hosts, "judge") as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test",
+                                       require_process_evidence=True, require_workspace_evidence=True)
+        self.assertIsNone(run["score"])
+        self.assertIs(run["workspaceVerified"], False)
+        judge.assert_not_called()
+
+    def test_invalid_native_process_cannot_attest_workspace(self):
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        (folder / "changes.json").unlink(missing_ok=True)
+        (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False, "timeoutSeconds": -1}))
+        (folder / "stderr.txt").write_bytes(b"")
+        data = eval_hosts.snapshot_files(folder / "work")
+        eval_hosts.capture_workspace(folder, eval_hosts.file_hashes(data), data)
+        case = {"graders": [{"name": "first", "type": "llm", "criteria": "answers"}]}
+        with mock.patch.object(eval_hosts, "judge") as judge:
+            run = eval_hosts.grade_run("codex", case, folder, "fake", "test",
+                                       require_process_evidence=True, require_workspace_evidence=True)
+        self.assertIsNone(run["score"])
+        self.assertIs(run["workspaceVerified"], False)
+        self.assertTrue(run["error"].startswith("invalid run evidence:"))
+        judge.assert_not_called()
 
     def test_regex_targets_flags_and_match(self):
         work = self.tmp / "work"
@@ -406,7 +630,7 @@ class HostGateTests(TempCase):
         if host:
             doc.update(host=host, hostVersion="1.0")
             for case in doc["cases"]:
-                case["arms"]["with"][0].update(exitStatus=0, timedOut=False)
+                case["arms"]["with"][0].update(exitStatus=0, timedOut=False, workspaceVerified=True, workspaceEvidenceVersion=1)
         if setup:
             doc["userSetup"] = setup
         path = self.tmp / f"result{self.count}.json"
@@ -451,6 +675,19 @@ class HostGateTests(TempCase):
             self.assertIn("hosts are never compared", out)
         self.assertEqual(codex_file.read_bytes(), before)
 
+    def test_native_gate_rejects_unverified_workspace_receipt(self):
+        path = self.result("codex")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for fields in ({"workspaceVerified": False}, {"workspaceEvidenceVersion": True}, {"workspaceEvidenceVersion": 2}):
+            with self.subTest(fields=fields):
+                run = doc["cases"][0]["arms"]["with"][0]
+                saved = dict(run)
+                run.update(fields)
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                code, out = self.gate(path, "--accept")
+                self.assertEqual(code, 2, out)
+                run.clear(); run.update(saved)
+
     def test_a_host_result_never_touches_the_claude_baseline(self):
         self.claude_baseline.write_text('{"model": "opus"}\n', encoding="utf-8")
         before = self.claude_baseline.read_bytes()
@@ -474,6 +711,30 @@ class HostRunTests(TempCase):
             self.assertEqual(code, 1)
             self.assertIn(message, out)
 
+    def test_invalid_regex_and_overflow_weight_fail_before_host_launch(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        real_which = shutil.which
+        real_selected = eval_hosts.selected
+        for invalid, expected in (({"pattern": "["}, "unterminated character set"),
+                                  ({"weight": 10**400}, "int too large to convert")):
+            def selected(lv, root, args):
+                for name, case in real_selected(lv, root, args):
+                    case["graders"] = [{"name": "invalid", "type": "regex", "target": "last_message", "pattern": "x", **invalid}]
+                    yield name, case
+            with self.subTest(invalid=invalid), \
+                 mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+                 mock.patch.object(eval_hosts, "selected", side_effect=selected), \
+                 mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+                 mock.patch.object(eval_hosts, "user_setup", return_value={}), \
+                 mock.patch.object(eval_hosts, "host_command") as launch:
+                code, out = self.main("run", "--host", "codex", "--case", "triage-small-task", root=checkout, temp=runs)
+                self.assertEqual(code, 1, out)
+                self.assertIn("Cannot verify scaffold and graders", out)
+                self.assertIn(expected, out)
+                launch.assert_not_called()
+
     def test_failed_native_wrapper_keeps_receipt_but_exits_nonzero(self):
         checkout, runs = self.tmp / "checkout", self.tmp / "runs"
         eval_live.snapshot(ROOT, checkout)
@@ -493,6 +754,99 @@ class HostRunTests(TempCase):
         (run,) = doc["cases"][0]["arms"]["with"]
         self.assertEqual((run["exitStatus"], run["score"]), (7, None))
         self.assertEqual(self.main("gate", "--result", str(path), root=checkout)[0], 2)
+
+    def test_native_runner_captures_receipt_and_refuses_unsafe_post_state(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        real_which = shutil.which
+        for unsafe in (False, True):
+            with self.subTest(unsafe=unsafe):
+                def command(host, exe, args, work, prompt, folder):
+                    fake = ("import pathlib, sys; "
+                            "pathlib.Path(sys.argv[1]).write_text('hello', encoding='utf-8'); "
+                            "pathlib.Path('artifact.txt').write_bytes(b'x' * int(sys.argv[2])); "
+                            "print('{\"type\": \"turn.completed\"}')")
+                    return [PYTHON, "-c", fake, str(folder / "answer.txt"), str(1024 * 1024 + 1 if unsafe else 1)], None
+                with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+                     mock.patch.object(eval_hosts, "host_command", side_effect=command), \
+                     mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+                     mock.patch.object(eval_hosts, "user_setup", return_value={}), \
+                     mock.patch.object(eval_hosts, "judge") as judge:
+                    code, out = self.main("run", "--host", "codex", "--case", "triage-small-task", root=checkout, temp=runs)
+                self.assertEqual(code, int(unsafe), out)
+                (path,) = (checkout / eval_live.LIVE / "results").glob("*.json")
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                (run,) = doc["cases"][0]["arms"]["with"]
+                self.assertEqual(run["exitStatus"], 0)
+                folder = Path(run["folder"])
+                self.assertTrue((folder / "process.json").exists())
+                self.assertTrue((folder / "events.jsonl").exists())
+                self.assertIs(run["workspaceVerified"], not unsafe)
+                if unsafe:
+                    self.assertIsNone(run["score"])
+                    self.assertFalse((folder / "changes.json").exists())
+                    self.assertFalse((folder / "workspace.json").exists())
+                    judge.assert_not_called()
+                else:
+                    self.assertEqual(run["workspaceEvidenceVersion"], 1)
+                    self.assertIsNotNone(run["score"])
+                    self.assertTrue((folder / "workspace.json").exists())
+                path.unlink()
+
+    def test_invalid_native_evidence_stops_remaining_host_runs(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        for name in ("synthetic-a", "synthetic-b"):
+            write_case(checkout, name, ["regression"])
+        real_which = shutil.which
+        def command(host, exe, args, work, prompt, folder):
+            fake = ("import pathlib, sys; "
+                    "pathlib.Path('artifact.txt').write_bytes(b'x' * (1024*1024+1)); "
+                    "print('{\"type\": \"turn.failed\", \"error\": {\"message\": \"usage limit reached\"}}'); sys.exit(1)")
+            return [PYTHON, "-c", fake], None
+        with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+             mock.patch.object(eval_hosts, "host_command", side_effect=command) as launch, \
+             mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+             mock.patch.object(eval_hosts, "user_setup", return_value={}):
+            code, out = self.main("run", "--host", "codex", "--case", "synthetic-*", root=checkout, temp=runs)
+        self.assertEqual(code, 1, out)
+        launch.assert_called_once()
+        (path,) = (checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(doc["cases"]), 2)
+        self.assertIn("not run", doc["cases"][1]["arms"]["with"][0]["error"])
+
+    def test_native_control_mutation_invalidates_and_stops_before_next_run(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        for name in ("synthetic-a", "synthetic-b"):
+            write_case(checkout, name, ["regression"])
+        real_which = shutil.which
+        def command(host, exe, args, work, prompt, folder):
+            fake = ("import pathlib, sys; "
+                    "pathlib.Path(sys.argv[1]).write_text('synthetic control replacement', encoding='utf-8'); "
+                    "pathlib.Path(sys.argv[2]).write_text('hello', encoding='utf-8'); "
+                    "print('{\"type\": \"turn.completed\"}')")
+            return [PYTHON, "-c", fake, str(folder.parent.parent / "tinker" / "AGENTS.md"),
+                    str(folder / "answer.txt")], None
+        with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+             mock.patch.object(eval_hosts, "host_command", side_effect=command) as launch, \
+             mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+             mock.patch.object(eval_hosts, "user_setup", return_value={}):
+            code, out = self.main("run", "--host", "codex", "--case", "synthetic-*", root=checkout, temp=runs)
+        self.assertEqual(code, 1, out)
+        launch.assert_called_once()
+        (path,) = (checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        first = doc["cases"][0]["arms"]["with"][0]
+        self.assertEqual(first["exitStatus"], 0)
+        self.assertIsNone(first["score"])
+        self.assertIn("controls changed", first["error"])
+        self.assertIn("not run", doc["cases"][1]["arms"]["with"][0]["error"])
+        self.assertNotEqual((checkout / "AGENTS.md").read_text(encoding="utf-8"), "synthetic control replacement")
 
     def test_host_defaults(self):
         args = eval_live.parser().parse_args(["run", "--host", "codex"])
@@ -615,6 +969,28 @@ class UserSetupTests(TempCase):
             self.assertEqual(sorted(codex), ["~/.codex/skills/one"])  # an empty file or folder loads nothing
             (home / ".gemini/GEMINI.md").write_text("other rules", encoding="utf-8")
             self.assertNotEqual(eval_hosts.user_setup("agy")["~/.gemini/GEMINI.md"], agy["~/.gemini/GEMINI.md"])
+
+    def test_unrelated_relative_codex_home_does_not_block_agy(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        with mock.patch.object(Path, "home", return_value=home), mock.patch.dict(os.environ, {"CODEX_HOME": "relative"}):
+            self.assertEqual(eval_hosts.user_setup("agy"), {})
+            with self.assertRaises(eval_hosts.EvidenceError):
+                eval_hosts.user_setup("codex")
+
+    def test_user_setup_refuses_linked_synthetic_skill(self):
+        home = self.tmp / "home"
+        skills = home / ".codex" / "skills" / "one"
+        skills.mkdir(parents=True)
+        sentinel = self.tmp / "sentinel.txt"
+        sentinel.write_text("SYNTHETIC OUTSIDE SETUP", encoding="utf-8")
+        try:
+            (skills / "SKILL.md").symlink_to(sentinel)
+        except OSError as error:
+            self.skipTest(f"Symlinks not available: {error}")
+        with mock.patch.object(Path, "home", return_value=home), mock.patch.dict(os.environ, {"CODEX_HOME": ""}):
+            with self.assertRaises((ValueError, OSError)):
+                eval_hosts.user_setup("codex")
 
 
 class FingerprintHostTests(TempCase):

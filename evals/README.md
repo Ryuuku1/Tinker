@@ -235,6 +235,21 @@ host, its CLI version, the model, the effort and the observed process status for
 each run. It also keeps each run's tokens, because neither
 host reports cost. `--adaptive` and `--ablation with-without` stay claude-only.
 
+Native local graders use one bounded capture of regular workspace files per pre/post
+state, not repeated live reads. Links, reparse points, multiply-linked files, special
+files, unsafe targets and exceeded evidence budgets invalidate the run before judging.
+The local `workspace.json` v1 receipt binds the before and after file hashes, diff, and
+native output artifacts; regrading verifies the receipt against the workspace and saved
+files, using the original diff path strings. The runner also compares the measured tree and
+rendered scaffolds before and after each native invocation and stops further calls on an
+invalid control or invalid evidence. Old runs without that receipt are diagnostic
+only, not eligible for native baseline acceptance. The receipt is a local consistency
+check, not authenticated evidence or a guarantee of adversarial isolation: the host may
+be able to modify other files in its temporary sandbox and observations are not atomic
+against independent writers. A user setup containing unverifiable links is explicitly
+refused rather than silently fingerprinted as a verified setup.
+
+
 A run counts only when its native process exits zero without timing out and its
 host-specific completion evidence is present:
 
