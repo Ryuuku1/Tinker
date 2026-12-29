@@ -561,6 +561,26 @@ class Installer:
         self.step(app, "Noted" if may_fail else "Failed", f"{shown} -> exit {result.returncode}: {detail}")
         return False
 
+    CONFIG_ROOTS = {"claude": ("CLAUDE_CONFIG_DIR", ".claude"), "codex": ("CODEX_HOME", ".codex")}
+
+    def config_root_matches(self, app):
+        """Never invoke a host CLI against a config directory other than the one we inspect."""
+        if self.skip_cli or app not in self.CONFIG_ROOTS or (not self.dry and not shutil.which(app)):
+            return True
+        variable, folder = self.CONFIG_ROOTS[app]
+        specified = os.environ.get(variable)
+        if not specified:
+            return True
+        try:
+            return os.path.normcase(os.path.realpath(specified)) == os.path.normcase(os.path.realpath(self.home / folder))
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def refuse_config_override(self, app):
+        variable, folder = self.CONFIG_ROOTS[app]
+        self.step(app, "Refused", f"{variable} selects a different configuration directory than --home/{folder}; "
+                                  "align the host configuration with the chosen home before running its CLI")
+
     SETTINGS = {"claude": ".claude/settings.json", "codex": ".codex/config.toml", "antigravity": ".gemini/config/config.json"}
 
     def plugins(self, app, other=False):
@@ -723,6 +743,12 @@ class Installer:
         if self.unreadable:
             self.step("all", "Refused", self.UNKNOWN_RECORDS[self.records].format(self.apps_file))
             return self.finish()
+        for app in list(apps):
+            if not self.config_root_matches(app):
+                self.refuse_config_override(app)
+                apps.remove(app)
+        if not apps:
+            return self.finish(save=False)
         self.migrate()
         for app in list(apps):
             state = self.registration(app, other=True)
@@ -914,6 +940,16 @@ class Installer:
             self.cli("codex", "codex", ["plugin", "marketplace", "add", bundle], may_fail=True)
             self.cli("codex", "codex", ["plugin", "remove", self.plugin_id], may_fail=True)
             registered = self.cli("codex", "codex", ["plugin", "add", self.plugin_id], may_fail=True)
+        if registered:
+            plugins = self.plugins(app)
+            if app in self.beside:
+                registered = (isinstance(plugins, dict) and plugins.get(self.plugin_id) is False
+                              and all(other in self.others_enabled(app) for other in self.beside[app]))
+            else:
+                registered = isinstance(plugins, dict) and plugins.get(self.plugin_id) is True
+            if not registered:
+                self.step(app, "Failed", f"{app} CLI reported success but the expected registration is not confirmed "
+                                         "in the selected home's settings; retaining rendered files for recovery")
         if not registered and not self.dry and not self.skip_cli and shutil.which(app):
             self.step(app, "Failed", f"{self.plugin_id} is not registered: the {app} CLI did not confirm it (see above); "
                                      f"files stay in place for recovery: {self.recovery(app)}")
@@ -939,22 +975,31 @@ class Installer:
         if self.unreadable:
             self.step("all", "Refused", self.UNKNOWN_RECORDS[self.records].format(self.apps_file))
             return self.finish()
+        selected = [a for a in apps if a in self.apps]
+        for app in list(selected):
+            if not self.config_root_matches(app):
+                self.refuse_config_override(app)
+                selected.remove(app)
+        if not selected and self.failed:
+            return self.finish(save=False)
         self.migrate()
-        for app in [a for a in apps if a in self.apps]:
+        for app in selected:
             if app == "antigravity":
                 folder = Path(self.apps[app].get("dir") or (self.apps[app].get("rendered") or {}).get("dir")
                               or self.home / ".gemini" / "config" / "plugins" / self.names["folder"])
-                cleared = self.remove_folder(folder, app)
+                self.remove_folder(folder, app)
             elif app == "claude":
-                cleared = self.cli("claude", "claude", ["plugin", "uninstall", self.plugin_id, "--scope", "user"], may_fail=True)
+                self.cli("claude", "claude", ["plugin", "uninstall", self.plugin_id, "--scope", "user"], may_fail=True)
             else:
-                cleared = self.cli("codex", "codex", ["plugin", "remove", self.plugin_id], may_fail=True)
+                self.cli("codex", "codex", ["plugin", "remove", self.plugin_id], may_fail=True)
             state = self.registration(app)
             self.apps[app]["registration"] = state
             if self.dry:
                 self.step(app, "Would remove", "registration and rendered files, once the app confirms it")
                 continue
-            if not ((cleared and app != "antigravity") or state == "disabled"):
+            plugins = self.plugins(app) if app != "antigravity" else None
+            removed = state == "disabled" if app == "antigravity" else isinstance(plugins, dict) and not plugins
+            if not removed:
                 self.step(app, "Kept", f"registration {state}, not confirmed removed; " + (
                     "files it could not remove stay in its plugin folder, so Antigravity may still load them; remove "
                     "them yourself, then re-run --uninstall" if app == "antigravity" else

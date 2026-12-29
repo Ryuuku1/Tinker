@@ -11,8 +11,10 @@ prompt cache, the cost split, rebuilds after the cache expired, compactions, the
 folder, the helpers' share and the advisor's calls (main and helper, each response once, priced at the advisor's own
 model; the workflow table's cost includes them, its token columns do not). Costs are estimates at API list prices (PRICES_AS_OF) and are comparable between weeks
 and workflows, not with an invoice.
-Codex: rollout files, last cumulative token total per session, tokens only. Antigravity is not supported. Message
-content is never printed. Standard library only.
+Codex: last observed valid cumulative token trajectory per distinct thread, grouped by root session, tokens only.
+Compatible copied snapshots count once; ambiguous or invalid observed counters are omitted and flagged. This is not a
+complete transcript inventory or verified provider billing. Antigravity is not supported. Message content is never
+printed. Standard library only.
 """
 import argparse
 import json
@@ -327,47 +329,104 @@ def codex_text(payload):
     return content if isinstance(content, str) else ""
 
 
+CODEX_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "total_tokens")
+
+
+def codex_counters(usage):
+    row = tuple(usage.get(key, 0) if i in (1, 2) else usage.get(key) for i, key in enumerate(CODEX_KEYS))
+    if any(type(n) is not int or not 0 <= n <= (1 << 63) - 1 for n in row):
+        return None
+    gross, read, write, output, total = row
+    if read + write > gross or total != gross + output:
+        return None
+    return row
+
+
+def codex_id(value):
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def read_codex_file(path):
-    """(session id, workflow, models, last cumulative total, request count) of one rollout file."""
-    session_id, workflow, models, total, requests, last_sum = None, None, set(), None, 0, -1
+    """Canonical first thread metadata and distinct valid cumulative counter trajectory, not billing receipts."""
+    meta, workflow, history, invalid = None, None, [], False
     for entry in read_jsonl(path):
         payload = entry.get("payload")
         if not isinstance(payload, dict):
             continue
         kind = entry.get("type")
-        if kind == "session_meta" and not session_id:
-            session_id = payload.get("session_id") or payload.get("id")
-        elif kind == "turn_context" and isinstance(payload.get("model"), str):
-            models.add(payload["model"])
+        if kind == "session_meta" and meta is None:
+            meta = payload
         elif kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user" and not workflow:
-            found = CODEX_SKILL.search(codex_text(payload))
-            workflow = workflow_from_name(found.group(1) or found.group(2)) if found else None
+            match = CODEX_SKILL.search(codex_text(payload))
+            workflow = workflow_from_name(match.group(1) or match.group(2)) if match else None
         elif kind == "event_msg" and payload.get("type") == "token_count":
             info = payload.get("info")
+            if info is None:
+                continue
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
-            if isinstance(usage, dict):
-                total = usage
-                if number(usage.get("total_tokens")) != last_sum:
-                    requests += 1
-                    last_sum = number(usage.get("total_tokens"))
-    return session_id or path.stem, workflow, models, total, requests
+            counters = codex_counters(usage) if isinstance(usage, dict) else None
+            if counters is None:
+                invalid = True
+                continue
+            if not any(counters):
+                invalid |= bool(history)
+                continue
+            if history:
+                previous = history[-1]
+                ordinary_before = previous[0] - previous[1] - previous[2]
+                ordinary_now = counters[0] - counters[1] - counters[2]
+                if any(a > b for a, b in zip(previous, counters)) or ordinary_before > ordinary_now:
+                    invalid = True
+            if not history or counters != history[-1]:
+                history.append(counters)
+    meta = meta or {}
+    thread_id = codex_id(meta.get("id"))
+    return thread_id, codex_id(meta.get("session_id")) or thread_id, workflow, tuple(history), invalid, bool(meta.get("forked_from_id"))
 
 
-def codex_sessions(directory, days):
-    groups = {}
+def codex_sessions(directory, days, quality=None):
+    """Sum distinct thread counters once per root session; exclude unverifiable fork/overlap trajectories."""
+    observed = dict.fromkeys(("invalid_snapshots", "unidentified_snapshots", "unverified_fork_threads",
+                             "conflicting_threads", "deduplicated_snapshots"), 0)
+    by_thread, forked, observed_threads = {}, set(), set()
     for path in recent(directory, "rollout-*.jsonl", days):
-        session_id, workflow, models, total, requests = read_codex_file(path)
-        if not total:
+        thread, root, workflow, history, invalid, fork = read_codex_file(path)
+        if thread and fork:
+            forked.add(thread)
+        if not history and not invalid:
             continue
-        session = groups.setdefault(session_id, new_session())
-        session["workflow"] = session["workflow"] or workflow
-        session["requests"] += requests
-        cached = number(total.get("cached_input_tokens"))
-        session["input"] += max(0, number(total.get("input_tokens")) - cached)  # input_tokens includes the cached part
-        session["cache_read"] += cached
-        session["cache_write"] += number(total.get("cache_write_input_tokens"))
-        session["output"] += number(total.get("output_tokens"))
-    return [session for session in groups.values() if any(session[field] for field in FIELDS)]
+        if not thread:
+            observed["unidentified_snapshots"] += 1
+            continue
+        observed_threads.add(thread)
+        if invalid:
+            observed["invalid_snapshots"] += 1
+            continue
+        by_thread.setdefault(thread, []).append((root, workflow, history))
+    groups = {}
+    observed["unverified_fork_threads"] = len(forked & observed_threads)
+    for thread, snapshots in sorted(by_thread.items()):
+        if thread in forked:
+            continue
+        root, workflow, latest = max(snapshots, key=lambda row: len(row[2]))
+        labels = {label for _, label, _ in snapshots if label}
+        if len(labels) > 1 or any(group != root or history != latest[:len(history)] for group, _, history in snapshots):
+            observed["conflicting_threads"] += 1
+            continue
+        observed["deduplicated_snapshots"] += len(snapshots) - 1
+        session = groups.setdefault(root, new_session())
+        label = next(iter(labels), workflow)
+        if label and (thread == root or not session["workflow"]):
+            session["workflow"] = label
+        session["requests"] += len(latest)
+        gross, read, write, output, _ = latest[-1]
+        session["input"] += gross - read - write  # gross includes both cache reads and writes
+        session["cache_read"] += read
+        session["cache_write"] += write
+        session["output"] += output
+    if quality is not None:
+        quality.update(observed, partial=any(value for key, value in observed.items() if key != "deduplicated_snapshots"))
+    return list(groups.values())
 
 
 def aggregate(sessions, priced):
@@ -396,11 +455,12 @@ def aggregate(sessions, priced):
 
 def build_report(days, claude_dir, codex_dir):
     claude_rows, unpriced = aggregate(claude_sessions(claude_dir, days), True)
-    codex_rows, _ = aggregate(codex_sessions(codex_dir, days), False)
+    codex_quality = {}
+    codex_rows, _ = aggregate(codex_sessions(codex_dir, days, codex_quality), False)
     return {"days": days, "prices_as_of": PRICES_AS_OF,
             "hosts": [{"host": "claude", "workflows": claude_rows, "unpriced_models": unpriced,
                        "cache": cache_lines(Path(claude_dir), days) if Path(claude_dir).is_dir() else None},
-                      {"host": "codex", "workflows": codex_rows, "unpriced_models": []},
+                      {"host": "codex", "workflows": codex_rows, "unpriced_models": [], "usage_quality": codex_quality},
                       {"host": "antigravity", "supported": False, "workflows": [], "unpriced_models": []}]}
 
 
@@ -448,6 +508,14 @@ def render(report, cache_detail=False):
         out.append(f"{host['host']}" + (" (tokens only, no prices)" if host["host"] == "codex" else ""))
         if host["host"] == "claude":
             out.append(f"Workflows: every request in transcripts changed in the last {report['days']} days.")
+        elif host["host"] == "codex":
+            out.append(f"Workflows: observed cumulative counters from transcripts changed in the last {report['days']} days; "
+                       "requests are distinct counter changes, not verified provider requests.")
+            quality = host.get("usage_quality", {})
+            if quality.get("partial"):
+                out.append("Partial observed coverage: unverifiable snapshots or threads omitted; not complete spend.")
+            if quality.get("deduplicated_snapshots"):
+                out.append(f"Deduplicated {quality['deduplicated_snapshots']} compatible thread snapshot(s).")
         out.append("| Workflow | Sessions | Requests | Avg context | Output | Est. USD | USD/session |")
         out.append("| --- | --- | --- | --- | --- | --- | --- |")
         for row in host["workflows"]:

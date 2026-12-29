@@ -61,6 +61,12 @@ if name == "codex" and args[:2] in (["plugin", "add"], ["plugin", "remove"]):
 
 class InstallCase(unittest.TestCase):
     def setUp(self):
+        # Host config overrides on the developer's machine are not part of these disposable fixtures.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CODEX_HOME", None)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
@@ -358,6 +364,56 @@ class OwnershipTests(InstallCase):
         self.assertEqual(self.install(apps=("claude",)), 1)
         self.assertTrue(any("not registered" in line for line in self.steps("Failed")), "\n".join(self.lines))
         self.assertFalse(self.steps("Next"))
+
+    def test_cli_success_without_registration_is_not_activation(self):
+        log = self.fake_cli()
+        (log.parent / "fake_cli.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        self.assertEqual(self.install(apps=("codex",)), 1, "\n".join(self.lines))
+        record = self.record()["apps"]["codex"]
+        self.assertEqual(record["registration"], "disabled")
+        self.assertIsNone(record.get("activated"))
+        self.assertTrue(record["recovery"])
+        self.assertFalse(self.steps("Next"))
+        self.assertTrue((self.home / ".tinker" / "plugin").is_dir())
+
+    def test_uninstall_cli_success_without_removal_preserves_files(self):
+        log = self.fake_cli()
+        self.assertEqual(self.install(apps=("codex",)), 0, "\n".join(self.lines))
+        (log.parent / "fake_cli.py").write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        self.lines.clear()
+        self.assertEqual(self.installer().uninstall(["codex"]), 1, "\n".join(self.lines))
+        self.assertIn("codex", self.record()["apps"])
+        self.assertTrue((self.home / ".tinker" / "plugin").is_dir())
+        self.assertTrue((self.home / ".codex" / "agents" / "tinker-engineer.toml").is_file())
+
+    def test_config_root_override_does_not_run_host_or_write_files(self):
+        log = self.fake_cli()
+        other = self.tmp / "other-config"
+        other.mkdir()
+        for app, variable in (("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")):
+            with self.subTest(app=app), mock.patch.dict(os.environ, {variable: str(other)}):
+                self.assertEqual(self.install(apps=(app,)), 1, "\n".join(self.lines))
+                self.assertFalse(log.exists())
+                self.assertFalse((self.home / ".tinker").exists())
+                self.assertEqual(list(other.iterdir()), [])
+
+    def test_config_root_override_refuses_uninstall_without_changing_records(self):
+        log = self.fake_cli()
+        self.assertEqual(self.install(apps=("codex",)), 0, "\n".join(self.lines))
+        records = self.home / ".tinker" / "apps.json"
+        before = records.read_bytes()
+        log.write_text("")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp / "other-config")}):
+            self.assertEqual(self.installer().uninstall(["codex"]), 1)
+        self.assertEqual(records.read_bytes(), before)
+        self.assertEqual(log.read_text(), "")
+        self.assertTrue((self.home / ".tinker" / "plugin").is_dir())
+
+    def test_matching_config_root_is_allowed(self):
+        self.fake_cli()
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home / ".codex")}):
+            self.assertEqual(self.install(apps=("codex",)), 0, "\n".join(self.lines))
+            self.assertEqual(self.record()["apps"]["codex"]["registration"], "enabled")
 
     def test_install_and_uninstall_through_the_app_clis(self):
         log = self.fake_cli()

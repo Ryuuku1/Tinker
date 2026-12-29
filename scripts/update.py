@@ -6,7 +6,8 @@
 
 Fetches origin with every prompt off, so an unattended run fails instead of waiting for a password. Then fast-forwards
 the default branch (origin/HEAD, else main or master) only when the checkout is on it, its tracked files are clean and
-it has no commits of its own; otherwise it says why and changes nothing: it never stashes, switches, resets or merges.
+it has no commits of its own. It refuses hidden index flags or unverified populated submodules; the native fast-forward
+refuses ignored/untracked collisions. It never stashes, switches, resets or makes a merge commit.
 Then it re-runs the freshly pulled installer for each installation made from this checkout (a home ~/.tinker or
 ~/.tinker-NAME whose config.json names it as root) when the pull moved HEAD or an app there is stale, with the apps,
 interpreter and --instance it recorded. It runs the installer, so run it yourself, not through an agent.
@@ -35,6 +36,7 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import tinker_runtime  # noqa: E402
+import reload as tinker_reload  # noqa: E402
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # a windowless scheduled run must not open consoles for git
 LOCK_STALE = 15 * 60
@@ -46,7 +48,7 @@ def record_path(root):
 
 def git_env(root):
     """Nobody may be watching (the scheduled check): never wait on a credential or host-key prompt."""
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    env = dict(tinker_reload.git_environment(), GCM_INTERACTIVE="never")
     if not env.get("GIT_SSH_COMMAND") and not env.get("GIT_SSH") and not git(root, "config", "--get", "core.sshCommand",
                                                                              env=env)[0]:
         env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes -o ConnectTimeout=20"
@@ -258,10 +260,16 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
         return 1
 
     say(f"Tinker {'update check' if check else 'update'}{' (dry run)' if dry_run else ''}: {root}")
-    if not git(root, "rev-parse", "--git-dir")[0]:
-        return stop("error", f"{root} is not a git checkout")
     env = git_env(root)
-    before = first(root, "rev-parse", "--short", "HEAD", env=env)
+    if not tinker_reload.same_file(tinker_reload.native_path(root, "rev-parse", "--show-toplevel"), root):
+        return stop("error", f"{root} is not the verified root of a git checkout")
+    common = tinker_reload.common_dir(root)
+    if not common:
+        return stop("error", "could not identify the checkout's Git metadata")
+    before_oid = first(root, "rev-parse", "--verify", "HEAD", env=env)
+    before = first(root, "rev-parse", "--short", before_oid, env=env) if before_oid else None
+    if not before_oid or not tinker_reload.GIT_OID.fullmatch(before_oid) or not before:
+        return stop("error", "could not identify the current commit")
     default = default_branch(root, env)
     ok, _, text = git(root, "fetch", "--prune", "--quiet", "origin", env=env)
     if not ok and default:  # colliding remote refs: the default branch alone
@@ -273,12 +281,17 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
             known["behind"] = read_record(root)["behind"]
         return stop("error", f"fetch failed: {tinker_runtime.one_line(text, 300)}", known)
     default = default_branch(root, env)
-    if not default or not git(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{default}", env=env)[0]:
+    base = f"refs/remotes/origin/{default}" if default else None
+    remote = first(root, "rev-parse", "--verify", "--quiet", base, env=env) if base else None
+    if not remote or not tinker_reload.GIT_OID.fullmatch(remote):
         return stop("error", "no default branch on origin (origin/HEAD, main or master)", {"head": before})
 
     branch = first(root, "branch", "--show-current", env=env) or ""
-    behind = int(first(root, "rev-list", "--count", f"HEAD..origin/{default}", env=env) or 0)
-    ahead = int(first(root, "rev-list", "--count", f"origin/{default}..HEAD", env=env) or 0)
+    behind_text = first(root, "rev-list", "--count", f"{before_oid}..{remote}", env=env)
+    ahead_text = first(root, "rev-list", "--count", f"{remote}..{before_oid}", env=env)
+    if not (behind_text and ahead_text and behind_text.isdecimal() and ahead_text.isdecimal()):
+        return stop("error", "could not compare the local and fetched commits", {"head": before})
+    behind, ahead = int(behind_text), int(ahead_text)
     facts = {"branch": branch, "default": default, "behind": behind, "head": before}
 
     if check:
@@ -297,14 +310,26 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
         if ahead:
             return stop("blocked", f"not updated: {default} has {plural(ahead, 'local commit')} that origin/{default} "
                                    "lacks; push or rebase them first", facts)
-        dirty = git(root, "status", "--porcelain", "--untracked-files=no", env=env)[1]
+        if not tinker_reload.visible_index(root):
+            return stop("blocked", "not updated: hidden index flags or unavailable index evidence", facts)
+        status_ok, dirty, _ = git(root, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                                  "--porcelain", "--untracked-files=no", "--ignore-submodules=none", env=env)
+        if not status_ok:
+            return stop("blocked", "not updated: could not verify tracked files", facts)
         if dirty:
             return stop("blocked", f"not updated: {plural(len(dirty), 'tracked file')} with uncommitted changes; "
                                    "commit or stash them first", facts)
+        if not tinker_reload.visible_gitlinks(root):
+            return stop("blocked", "not updated: populated submodule contains local or unverified files", facts)
+        if (not tinker_reload.still_checkout(root, common, default, before_oid)
+                or first(root, "rev-parse", "--verify", "--quiet", base, env=env) != remote):
+            return stop("blocked", "not updated: checkout or fetched commit changed during review", facts)
         if dry_run:
-            say(f"  would fast-forward {default} from {before} to origin/{default} ({plural(behind, 'commit')})")
+            say(f"  would fast-forward {default} from {before} to origin/{default} ({plural(behind, 'commit')}) "
+                "if Git confirms no file collisions")
         else:
-            ok, _, text = git(root, "merge", "--ff-only", "--quiet", f"origin/{default}", env=env)
+            ok, _, text = git(root, "-c", "submodule.recurse=false", "merge", "--ff-only", "--quiet",
+                              "--no-overwrite-ignore", remote, env=env)
             if not ok:
                 return stop("blocked", f"not updated: fast-forward failed: {tinker_runtime.one_line(text, 300)}", facts)
             after = first(root, "rev-parse", "--short", "HEAD", env=env)

@@ -37,7 +37,8 @@ it keeps no list of them, and each project carries its own facts.
 - **It learns, under test.** Every task ends with a retro. `/tinker learn` turns
   recent retros into at most three edits on a branch and commits them only when the
   live eval gate (real Claude Code sessions, a regression and a held-out set, graded
-  by a pinned judge) shows no lower score and no higher cost. You review and merge.
+  by a pinned judge) passes the configured score and cost tolerances. You review and merge.
+  A rolling comparison is not proof against cumulative drift or an absolute improvement.
 - **It keeps itself current.** A daily check with no agent and no tokens tells a new
   chat when Tinker is behind, and `update.py` pulls and reinstalls.
 
@@ -78,6 +79,7 @@ local notes point at this path, so pick one you will keep.
 ```bash
 git clone https://github.com/Ryuuku1/Tinker.git ~/dev/Tinker
 cd ~/dev/Tinker
+python scripts/tinker.py status  # quick local preflight; does not invoke a model
 python -m unittest discover -s tests
 ```
 
@@ -109,7 +111,13 @@ python scripts/install_apps.py --dry-run     # shows what it will write and regi
 python scripts/install_apps.py               # or: --app claude|codex|antigravity
 ```
 
-Then restart the apps. In Codex, trust the hooks in `/hooks` after every install. In
+A completed dry run is a file/command plan, not confirmation that a host exists or
+loaded the plugin. Installer activation for Claude/Codex requires the expected entry
+in the selected home's settings in addition to the CLI response. If `CODEX_HOME`
+or `CLAUDE_CONFIG_DIR` redirects a host elsewhere, native registration/removal is
+refused until the directory matches the selected home; missing or skipped native
+commands leave pending render-only work. Then restart the apps. In Codex, trust the
+hooks in `/hooks` after every install. In
 Claude Code the front door is `/tinker:tinker` and the teammates are `tinker:<role>`.
 Uninstall with `python scripts/install_apps.py --uninstall`.
 
@@ -286,7 +294,12 @@ is four days idle by Monday) and graph backups after 1. It never follows a link,
 locked folders, and only reports evidence build output and Docker space; attended and
 unattended runs treat it the same way. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
-show tokens only, and Antigravity is not measured. Below the table, a few cache lines count
+show tokens only, and Antigravity is not measured. Codex counts each compatible
+cumulative thread trajectory once, sums distinct workers under their root session,
+and separates gross input into ordinary, cache-read and cache-write tokens. Ambiguous
+copies, invalid records or declared inherited forks are omitted and flagged as partial;
+observed counter changes are not verified billable requests or complete provider spend.
+Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,
 rebuilds after it expired, compactions, a new chat's first request per folder, the
 helpers' share and the advisor's calls (main and helper, priced at the advisor's own

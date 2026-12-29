@@ -50,7 +50,14 @@ if args[:2] == ["plugin", "eval"]:
         runs = int(args[args.index("--runs") + 1])
         run = {"score": config["rerun_score"], "costUsd": 0.1, "turns": 3}
         doc = {"costUsd": 0.1 * runs, "cases": [{"name": args[args.index("--case") + 1], "arms": {"with": [run] * runs}}]}
+    if config.get("partial"):
+        doc["partial"] = True
     result.write_text(json.dumps(doc), encoding="utf-8")
+    if config.get("simulate_threshold") and not config.get("exit"):
+        threshold = float(args[args.index("--threshold") + 1]) if "--threshold" in args else 1.0
+        scores = [run["score"] for case in doc["cases"] for run in case["arms"]["with"]]
+        if scores and min(scores) < threshold:
+            sys.exit(1)
     if config.get("rerun_exit") and "--case" in args and "--runs" in args:
         sys.exit(config["rerun_exit"])
 sys.exit(config.get("exit", 0))
@@ -109,12 +116,14 @@ class TempCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tinker_evaltest_"))
         self.addCleanup(remove_tree, self.tmp)
 
-    def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None, rerun_exit=None):
+    def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None, rerun_exit=None,
+                    simulate_threshold=False, partial=False):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "fake_claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
         (bin_dir / "fake.json").write_text(json.dumps({"usage": usage, "exit": exit_code, "cases": cases,
-                                                       "rerun_score": rerun_score, "rerun_exit": rerun_exit}),
+                                                       "rerun_score": rerun_score, "rerun_exit": rerun_exit,
+                                                       "simulate_threshold": simulate_threshold, "partial": partial}),
                                             encoding="utf-8")
         if os.name == "nt":
             (bin_dir / "claude.cmd").write_text(f'@"{PYTHON}" "%~dp0fake_claude.py" %*\r\n'
@@ -346,6 +355,46 @@ class RunTests(TempCase):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
         self.assertNotIn("--case", args)
         self.assertEqual(len(list((self.checkout / "evals" / "live" / "results").glob("*.json"))), 1)
+
+    def test_threshold_does_not_turn_valid_scores_into_process_errors(self):
+        log = self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
+            {"score": 0.9, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, simulate_threshold=True)
+        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        self.assertEqual(code, 0, out)
+        calls = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
+        self.assertGreaterEqual(len(calls), 2)
+        for command in calls:
+            self.assertEqual(command[command.index("--threshold") + 1], "0")
+        (path,) = (self.checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["suiteExitStatus"], 0)
+        self.assertEqual(len(doc["cases"][0]["arms"]["with"]), 3)
+
+    def test_partial_initial_run_does_not_launch_auxiliary_attempts(self):
+        log = self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
+            {"score": 0.5, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, partial=True)
+        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        self.assertNotEqual(code, 0, out)
+        calls = [c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
+        self.assertEqual(len(calls), 1)
+        (path,) = (self.checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(doc["partial"], True)
+        self.assertEqual(doc["auxiliaryAttempts"], [])
+
+    def test_auxiliary_rejects_partial_extra_case_and_skipped_paid_graders(self):
+        run = {"score": 0.9, "costUsd": 0.2, "turns": 3}
+        case = {"name": "x", "arms": {"with": [run]}}
+        for fields in ({"partial": True}, {"cases": [case, {"name": "other"}]},
+                       {"cases": [{"name": "x", "arms": {"with": [{**run, "skippedPaidGraders": True}]}}]}):
+            with self.subTest(fields=fields):
+                path = self.tmp / "auxiliary.json"
+                path.write_text(json.dumps({"costUsd": 0.3, "cases": [case], **fields}), encoding="utf-8")
+                doc = {"costUsd": 0.5}
+                with mock.patch.object(eval_live.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+                    self.assertEqual(eval_live.auxiliary_runs(doc, [], self.tmp, {}, path, "x", 1), [])
+                self.assertEqual(doc["costUsd"], 0.8)
+                self.assertIs(doc["auxiliaryAttempts"][0]["usable"], False)
 
     def test_failed_claude_rerun_cannot_append_successful_looking_scores(self):
         self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
@@ -661,6 +710,21 @@ class GateTests(TempCase):
         doc = json.loads(path.read_text(encoding="utf-8"))
         path.write_text(json.dumps({**doc, "suiteExitStatus": 7}), encoding="utf-8")
         self.assertEqual(self.gate(path)[0], 2)
+
+    def test_partial_or_skipped_paid_graders_cannot_replace_baseline(self):
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        before = self.accepted.read_bytes()
+        for marker in ("partial", "skippedPaidGraders"):
+            with self.subTest(marker=marker):
+                path = self.result()
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                target = doc if marker == "partial" else doc["cases"][0]["arms"]["with"][0]
+                target[marker] = True
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                for options in ((), ("--accept",)):
+                    code, out = self.gate(path, *options)
+                    self.assertEqual(code, 2, out)
+                    self.assertEqual(self.accepted.read_bytes(), before)
 
     def test_duplicate_cases_cannot_supply_extra_evidence(self):
         code, out = self.gate(self.result(cases=("reg-case", "held-case", "reg-case")), "--accept")

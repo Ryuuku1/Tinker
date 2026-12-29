@@ -229,6 +229,8 @@ def run_error(run, native=False):
         return "score must be a finite number from 0 to 1"
     if not valid_number(run.get("costUsd")):
         return "costUsd must be a finite nonnegative number"
+    if run.get("skippedPaidGraders", False) is not False:
+        return "paid judge graders were skipped or their status is invalid"
     if "judgeCostUsd" in run and not valid_number(run["judgeCostUsd"]):
         return "judgeCostUsd must be a finite nonnegative number"
     return None
@@ -270,8 +272,9 @@ def auxiliary_runs(doc, command, cwd, env, path, case, expected):
         if not isinstance(report, dict) or not valid_number(report.get("costUsd", 0)):
             raise ValueError("bad rerun report")
         doc["costUsd"] = round(float(doc.get("costUsd") or 0) + report.get("costUsd", 0), 4)
-        matching = [entry for entry in report.get("cases", []) if entry.get("name") == case]
-        runs = with_runs(matching[0]) if len(matching) == 1 else []
+        cases = report.get("cases")
+        runs = (with_runs(cases[0]) if report.get("partial", False) is False and isinstance(cases, list)
+                and len(cases) == 1 and cases[0].get("name") == case else [])
     except (OSError, ValueError, TypeError, AttributeError):
         runs = []
     if status or not isinstance(runs, list) or len(runs) != expected or not complete(runs):
@@ -590,7 +593,9 @@ def short_in_baseline(accepted, args):
 
 def eval_command(claude, args):
     return [claude, "plugin", "eval", ".", "--eval-dir", BUNDLE_EVALS, "--scaffold", "--allow-tools", "Write", "Edit",
-            "--trust-plugin", "--no-publish", "--model", args.model, "--judge-model", args.judge_model,
+            # Claude's default threshold 1 makes valid imperfect scores exit nonzero. The Tinker gate owns
+            # comparison; threshold 0 preserves measurements while infrastructure errors still fail closed.
+            "--trust-plugin", "--no-publish", "--threshold", "0", "--model", args.model, "--judge-model", args.judge_model,
             "--concurrency", str(args.jobs)] + (["--keep-temp"] if args.keep_temp else [])
 
 
@@ -638,11 +643,12 @@ def run(args, root, temp=None):
         return code or 1
     doc = json.loads(result.read_text(encoding="utf-8-sig"))
     doc.update(measurement, suiteExitStatus=code, auxiliaryAttempts=[])
+    partial = doc.get("partial", False) is not False
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
     if args.effort:
         doc["suite"]["effort"] = args.effort
     accepted = verified_baseline(read_accepted(args, root), root, run_dir / "legacy-baseline")
-    if code == 0 and args.adaptive:
+    if code == 0 and not partial and args.adaptive:
         rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
         if not auxiliary_failed(doc):
             costly = costly_cases(doc, accepted, args)
@@ -650,7 +656,7 @@ def run(args, root, temp=None):
                         why="cost more than the baseline in a set too small to pair")
             if not auxiliary_failed(doc):
                 baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
-    if code == 0 and not auxiliary_failed(doc):
+    if code == 0 and not partial and not auxiliary_failed(doc):
         recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
     code = code or int(auxiliary_failed(doc))
     doc["suiteExitStatus"] = code
@@ -659,7 +665,7 @@ def run(args, root, temp=None):
     kept.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(result, kept)
     print(f"Result: {kept.as_posix()}")  # forward slashes: an unquoted backslash path breaks in bash
-    return code
+    return code or int(partial)
 
 
 # ---------------------------------------------------------------- gate
@@ -863,6 +869,8 @@ def gate(args, root):
         result = json.loads(result_path.read_text(encoding="utf-8-sig"))
         if not isinstance(result, dict):
             raise EvalError("The result must be a JSON object.")
+        if result.get("partial", False) is not False:
+            raise EvalError("The evaluation suite result is partial or its partial status is invalid.")
         if "suiteExitStatus" in result and (type(result["suiteExitStatus"]) is not int or result["suiteExitStatus"]):
             raise EvalError("The evaluation suite process did not exit successfully.")
         attempts = result.get("auxiliaryAttempts", [])

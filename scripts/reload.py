@@ -51,8 +51,13 @@ def git_environment(*, local_only=False):
 
 
 def git_process(cwd, *args, local_only=False):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, stdin=subprocess.DEVNULL,
-                          env=git_environment(local_only=local_only))
+    command = ["git", "-C", str(cwd), *args]
+    try:
+        return subprocess.run(command, capture_output=True, stdin=subprocess.DEVNULL,
+                              env=git_environment(local_only=local_only), timeout=300,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as error:
+        return subprocess.CompletedProcess(command, 1, b"", str(error).encode("utf-8", errors="replace"))
 
 
 def git(cwd, *args, local_only=False):
@@ -257,10 +262,7 @@ def visible_clean_tree(path, visited=None):
     if root in visited:
         return False
     visited.add(root)
-    flags = git_process(root, "ls-files", "-v", "-z", "--")
-    if (flags.returncode or (flags.stdout and not flags.stdout.endswith(b"\0"))
-            or any(len(entry) < 3 or entry[1:2] != b" " or entry[:1] == b"S" or entry[:1].islower()
-                   for entry in flags.stdout.split(b"\0")[:-1])):
+    if not visible_index(root):
         return False
     # Include ignored artifacts and explicitly override status/submodule config.
     # A default branch mutation is deliberately conservative too, so --dry-run
@@ -269,6 +271,21 @@ def visible_clean_tree(path, visited=None):
                          "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
     if status.returncode or status.stdout:
         return False
+    return visible_gitlinks(root, visited)
+
+
+def visible_index(root):
+    """Git must report every tracked entry; hidden assume/skip flags block mutation."""
+    flags = git_process(root, "ls-files", "-v", "-z", "--")
+    return (not flags.returncode and (not flags.stdout or flags.stdout.endswith(b"\0"))
+            and all(len(entry) >= 3 and entry[1:2] == b" " and entry[:1] != b"S" and not entry[:1].islower()
+                    for entry in flags.stdout.split(b"\0")[:-1]))
+
+
+def visible_gitlinks(root, visited=None):
+    """Require clean populated submodules; their ignored/hidden files evade parent status."""
+    root = Path(root)
+    visited = {root} if visited is None else visited
     # Superproject status still hides ignored files and hidden index flags inside
     # submodules. For populated gitlinks, require their own clean-tree evidence.
     staged = git_process(root, "ls-files", "--stage", "-z", "--")

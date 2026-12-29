@@ -271,6 +271,98 @@ class UsageReportTests(unittest.TestCase):
         row = usage_report.build_report(7, self.claude, self.codex)["hosts"][1]["workflows"][0]
         self.assertEqual((row["workflow"], row["sessions"], row["input"]), ("front-door", 1, 150))
 
+    def codex_host(self):
+        return usage_report.build_report(7, self.claude, self.codex)["hosts"][1]
+
+    def codex_snapshot(self, file, thread, rows, session="root", **meta):
+        entries = [{"type": "session_meta", "payload": {"id": thread, "session_id": session, **meta}}]
+        entries += [{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": row}}}
+                    for row in rows]
+        return self.write(self.codex / f"rollout-{file}.jsonl", entries)
+
+    @staticmethod
+    def counters(gross, cached=0, written=0, output=0):
+        return {"input_tokens": gross, "cached_input_tokens": cached, "cache_write_input_tokens": written,
+                "output_tokens": output, "total_tokens": gross + output}
+
+    def test_codex_deduplicates_same_thread_prefixes_and_sums_distinct_child(self):
+        a, b = self.counters(100, 10, output=20), self.counters(200, 20, output=40)
+        self.codex_snapshot("z-prefix", "root", [a])
+        self.codex_snapshot("a-full", "root", [a, b])
+        self.codex_snapshot("duplicate", "root", [a, b])
+        self.codex_snapshot("child", "child", [self.counters(50, 5, output=10)])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["sessions"], row["requests"], row["input"], row["cache_read"], row["output"]),
+                         (1, 3, 225, 25, 50))
+        self.assertEqual(host["usage_quality"]["deduplicated_snapshots"], 2)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_codex_cache_write_is_part_of_gross_input(self):
+        self.codex_snapshot("one", "root", [self.counters(12000, 4000, 7000, 100)])
+        (row,) = self.codex_host()["workflows"]
+        self.assertEqual((row["input"], row["cache_read"], row["cache_write"], row["avg_context"]),
+                         (1000, 4000, 7000, 12000))
+
+    def test_codex_distinct_threads_with_equal_counters_remain_distinct(self):
+        row = self.counters(100, output=20)
+        self.codex_snapshot("one", "root", [row])
+        self.codex_snapshot("two", "child", [row])
+        (total,) = self.codex_host()["workflows"]
+        self.assertEqual((total["requests"], total["input"]), (2, 200))
+
+    def test_codex_conflicts_invalid_and_forks_are_flagged_without_false_totals(self):
+        self.codex_snapshot("one", "root", [self.counters(100, 5, output=20)])
+        self.codex_snapshot("conflict", "root", [self.counters(100, 10, output=20)])
+        self.codex_snapshot("bad", "bad", [self.counters(100, 60, 60)])
+        self.codex_snapshot("fork", "fork", [self.counters(200)], forked_from_id="root")
+        self.codex_snapshot("unknown", None, [self.counters(100)])
+        self.codex_snapshot("child", "child", [self.counters(50, output=10)])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["output"]), (1, 50, 10))
+        quality = host["usage_quality"]
+        self.assertTrue(quality["partial"])
+        for field in ("invalid_snapshots", "unidentified_snapshots", "unverified_fork_threads", "conflicting_threads"):
+            self.assertEqual(quality[field], 1, field)
+
+    def test_codex_cross_session_thread_identity_is_ambiguous(self):
+        row = self.counters(100, output=20)
+        self.codex_snapshot("first", "same", [row], session="a")
+        self.codex_snapshot("second", "same", [row], session="b")
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["conflicting_threads"], 1)
+
+    def test_codex_counter_reset_is_not_a_valid_complete_trajectory(self):
+        self.codex_snapshot("reset", "root", [self.counters(200, output=40), self.counters(100, output=20)])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+
+    def test_codex_invalid_sum_or_overflow_is_omitted(self):
+        contradictory = self.counters(100, output=20)
+        contradictory["total_tokens"] = 100
+        self.codex_snapshot("sum", "root", [contradictory])
+        self.codex_snapshot("overflow", "other", [self.counters(10 ** 400)])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 2)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_disjoint_uncached_total_cannot_decrease(self):
+        self.codex_snapshot("decrease", "root", [self.counters(100, output=10), self.counters(120, 50, output=20)])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+
+    def test_codex_metadata_only_copy_can_establish_ambiguous_fork(self):
+        self.codex_snapshot("metadata", "fork", [], forked_from_id="root")
+        self.codex_snapshot("counter", "fork", [self.counters(100)])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["unverified_fork_threads"], 1)
+
     def test_json_output_shape(self):
         self.write(self.project / "s1.jsonl", [assistant("m1", "r1")])
         out = io.StringIO()

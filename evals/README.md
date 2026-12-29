@@ -69,6 +69,12 @@ call (`claude plugin eval` has no effort flag) and is recorded as `suite.effort`
 takes model and effort together as the model it compares (`claude-haiku-5-5@low`), so a
 result at another effort can only become a new baseline.
 
+The Claude CLI is run with `--threshold 0`: its own default perfect-score threshold
+would exit nonzero for a valid imperfect measurement before Tinker's statistical gate
+could assess it. Infrastructure errors still fail closed. Explicit partial reports or
+runs with skipped paid graders cannot be merged or accepted, even when the process
+exited successfully. The candidate must still pass the ordinary Tinker gate.
+
 `--adaptive` then runs each case that fell short of 1.0 twice more, whether it fell
 short in this run or in the accepted baseline, and merges those runs into the result,
 which records `adaptive` and `mergedFrom`.

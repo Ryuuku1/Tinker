@@ -242,6 +242,96 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.record()["status"], "blocked")
         self.assertEqual(self.runs, [])
 
+    def test_missing_git_reports_failure_without_raising(self):
+        empty = self.root.parent / "empty-path"
+        empty.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": str(empty)}):
+            code, out = self.update(dry_run=True, packages=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("not the verified root", out)
+
+    def test_inherited_git_location_does_not_update_another_checkout(self):
+        decoy = self.root.parent / "decoy"
+        run(self.root.parent, "clone", "-q", "--no-hardlinks", str(self.root.parent / "origin.git"), str(decoy))
+        before = self.head()
+        self.upstream()
+        expected = run(self.other, "rev-parse", "HEAD")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(decoy),
+                                         "GIT_INDEX_FILE": str(decoy / ".git" / "index")}):
+            code, out = self.update(packages=False)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(), expected)
+        self.assertEqual(run(decoy, "rev-parse", "HEAD"), before)
+
+    def test_update_never_overwrites_ignored_local_artifact(self):
+        commit_file(self.other, ".gitignore", "*.local\n", "ignore drafts")
+        run(self.other, "push", "-q", "origin", "main")
+        self.assertEqual(self.update(packages=False)[0], 0)
+        draft = self.root / "draft.local"
+        draft.write_text("local draft\n", encoding="utf-8")
+        (self.other / "draft.local").write_text("upstream data\n", encoding="utf-8")
+        run(self.other, "add", "-f", "draft.local")
+        run(self.other, "commit", "-qm", "introduce tracked draft")
+        run(self.other, "push", "-q", "origin", "main")
+        before = self.head()
+        code, out = self.update(packages=False)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(draft.read_text(encoding="utf-8"), "local draft\n")
+        self.assertEqual(self.record()["status"], "blocked")
+
+    def test_update_allows_noncolliding_ignored_artifacts(self):
+        commit_file(self.other, ".gitignore", "*.local\n", "ignore drafts")
+        run(self.other, "push", "-q", "origin", "main")
+        self.assertEqual(self.update(packages=False)[0], 0)
+        draft = self.root / "draft.local"
+        draft.write_text("local draft\n", encoding="utf-8")
+        self.upstream()
+        code, out = self.update(packages=False)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(), run(self.other, "rev-parse", "HEAD"))
+        self.assertEqual(draft.read_text(encoding="utf-8"), "local draft\n")
+
+    def assert_hidden_index_blocks_update(self, flag):
+        self.upstream()
+        before = self.head()
+        run(self.root, "update-index", flag, "a.txt")
+        (self.root / "a.txt").write_text("hidden local edit\n", encoding="utf-8")
+        code, out = self.update(packages=False)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.head(), before)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "hidden local edit\n")
+
+    def test_assume_unchanged_blocks_update(self):
+        self.assert_hidden_index_blocks_update("--assume-unchanged")
+
+    def test_skip_worktree_blocks_update(self):
+        self.assert_hidden_index_blocks_update("--skip-worktree")
+
+    def test_update_does_not_replace_submodule_with_ignored_artifacts(self):
+        module = self.root.parent / "submodule source"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(module)], check=True)
+        identify(module)
+        commit_file(module, ".gitignore", "*.local\n", "ignore drafts")
+        commit_file(module, "module.txt", "example\n", "module content")
+        run(self.root, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "module")
+        run(self.root, "commit", "-qm", "add module")
+        run(self.root, "push", "-q", "origin", "main")
+        run(self.other, "pull", "-q", "--ff-only")
+        run(self.other, "rm", "-q", "-f", "module")
+        if (self.other / "module").is_dir():
+            (self.other / "module").rmdir()
+        commit_file(self.other, "module", "replacement\n", "replace module")
+        run(self.other, "push", "-q", "origin", "main")
+        artifact = self.root / "module" / "draft.local"
+        artifact.write_text("submodule notes\n", encoding="utf-8")
+        before = self.head()
+        code, out = self.update(packages=False)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(artifact.read_text(encoding="utf-8"), "submodule notes\n")
+        self.assertEqual(self.runs, [])
+
     def test_a_failed_fetch_keeps_the_last_known_count(self):
         self.upstream(3)
         self.update(check=True)
