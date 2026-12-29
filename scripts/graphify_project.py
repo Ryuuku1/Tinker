@@ -1,6 +1,7 @@
-"""Build or inspect a clean Git baseline and independent linked-worktree graphs."""
+"""Recommend, build or inspect clean Git baseline and linked-worktree graphs."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import hashlib
 import json
@@ -11,9 +12,31 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+PROBE_MAX_BYTES = 512 * 1024
+PROBE_TIMEOUT = 4
+LARGE_SOURCE_COUNT = 200
+DISTRIBUTED_SOURCE_COUNT = 60
+MODULE_FILE_COUNT = 5
+DISTRIBUTED_MODULE_COUNT = 3
+MAX_GRAPH_METADATA_BYTES = 16 * 1024
+REPOSITORY_ENV = frozenset("""
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT
+    GIT_CONFIG_PARAMETERS GIT_DIR GIT_GRAFT_FILE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE
+    GIT_INTERNAL_SUPER_PREFIX GIT_NAMESPACE GIT_OBJECT_DIRECTORY GIT_PREFIX
+    GIT_QUARANTINE_PATH GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE GIT_WORK_TREE
+""".split())
+SOURCE_EXTENSIONS = frozenset("""
+    .c .cc .cpp .cs .cxx .dart .ex .exs .go .h .hpp .java .js .jsx .kt .kts .lua
+    .m .mm .php .py .rb .rs .scala .sh .sql .svelte .swift .ts .tsx .vue .zig
+""".split())
+SOURCE_WRAPPERS = frozenset("app apps lib libs modules packages services src".split())
+IGNORED_SOURCE_DIRS = frozenset("""
+    build coverage dist docs fixtures generated node_modules out target test tests third_party third-party vendor
+""".split())
 TOO_LARGE_HTML = ('<!doctype html><meta charset="utf-8"><title>Graph too large</title>\n'
                   "<p>This graph is too large for Graphify's interactive view. "
                   "Query it with <code>graphify_project.py --action query</code>.</p>\n")
@@ -31,25 +54,80 @@ def _git(path, *args):
     return _run(["git", "-C", str(path), *args], path)
 
 
+def _probe_git(path, *args, allow_prefix=False):
+    """Bound a fixed metadata-only Git call, with neither locks nor Git transport."""
+    # Do not let an inherited GIT_DIR, config override or object directory select
+    # a different repository from the explicit checkout.
+    env = {key: value for key, value in os.environ.items() if key.upper() not in REPOSITORY_ENV
+           and not key.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+    env.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
+               GIT_TERMINAL_PROMPT="0")
+    command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(path), *args]
+    with subprocess.Popen(command, cwd=path, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        # Pipes are not selectable on Windows. The reader stops at a hard byte cap;
+        # the caller kills and reaps this Git process on timeout.
+        output = []
+
+        def read():
+            try:
+                output.append(proc.stdout.read(PROBE_MAX_BYTES + 1))
+            except OSError:
+                return
+
+        reader = Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(PROBE_TIMEOUT)
+        if reader.is_alive():
+            proc.kill()
+            reader.join()
+            raise RuntimeError("Graph recommendation Git probe timed out")
+        if not output:
+            proc.kill()
+            raise RuntimeError("Graph recommendation Git metadata unavailable")
+        data = output[0]
+        if len(data) > PROBE_MAX_BYTES:
+            proc.kill()
+            if allow_prefix:
+                return data[:data.rfind(b"\0", 0, PROBE_MAX_BYTES) + 1], False
+            raise RuntimeError("Graph recommendation Git probe exceeded its metadata budget")
+        try:
+            if proc.wait(timeout=PROBE_TIMEOUT):
+                raise RuntimeError("Graph recommendation Git metadata unavailable")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise RuntimeError("Graph recommendation Git probe timed out") from None
+    return data, True
+
+
+def _probe_text(path, *args):
+    return _probe_git(path, *args)[0].decode("utf-8", errors="replace").strip()
+
+
 def _same_path(left, right):
     if not isinstance(left, (str, os.PathLike)) or not isinstance(right, (str, os.PathLike)):
         return False
     return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
 
 
-def _repository_root(path):
+def _repository_root(path, *, git=_git, verify_identity=False):
     path = Path(path)
     if not path.is_absolute():
         raise ValueError("Pass an absolute repository path")
     path = path.resolve(strict=True)
     if not path.is_dir():
         raise ValueError(f"Repository is not a directory: {path}")
-    return Path(_git(path, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    root = Path(git(path, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    if verify_identity and (not path.is_relative_to(root)
+                            or not _same_path(git(path, "rev-parse", "--absolute-git-dir"),
+                                              git(root, "rev-parse", "--absolute-git-dir"))):
+        raise ValueError("Git root does not match the requested checkout identity")
+    return root
 
 
-def _worktrees(source):
+def _worktrees(source, *, git=_git):
     entries = []
-    for block in _git(source, "worktree", "list", "--porcelain").split("\n\n"):
+    for block in git(source, "worktree", "list", "--porcelain").split("\n\n"):
         fields = {}
         for line in block.splitlines():
             key, _, value = line.partition(" ")
@@ -61,15 +139,15 @@ def _worktrees(source):
     return entries
 
 
-def resolve_worktree(project, *, worktree_path=None, ticket=None):
+def resolve_worktree(project, *, worktree_path=None, ticket=None, git=_git, verify_identity=False):
     """Return (primary, selected linked worktree or None) from Git's registration."""
-    source = _repository_root(project)
-    entries = _worktrees(source)
+    source = _repository_root(project, git=git, verify_identity=verify_identity)
+    entries = _worktrees(source, git=git)
     primary = Path(entries[0]["worktree"]).resolve(strict=True)
     registered = [(Path(entry["worktree"]).resolve(strict=True), entry.get("branch", ""))
                   for entry in entries[1:] if "prunable" not in entry and Path(entry["worktree"]).is_dir()]
     if worktree_path is not None:
-        wanted = _repository_root(worktree_path)
+        wanted = _repository_root(worktree_path, git=git, verify_identity=verify_identity)
         matches = [path for path, _ in registered if _same_path(path, wanted)]
         if len(matches) != 1:
             raise ValueError(f"{worktree_path} is not a registered linked worktree of {primary}")
@@ -89,7 +167,7 @@ def resolve_worktree(project, *, worktree_path=None, ticket=None):
     return primary, None
 
 
-def _baseline_branch(primary, explicit):
+def _baseline_branch(primary, explicit, *, git=_git):
     """The branch the caller chose, validated against this repository. No repository name selects
     one: invocations that relied on an earlier built-in default now pass --baseline-branch."""
     if not explicit:
@@ -97,7 +175,7 @@ def _baseline_branch(primary, explicit):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", explicit):
         raise ValueError(f"Invalid baseline branch: {explicit}")
     try:
-        _git(primary, "rev-parse", "--verify", "--quiet", f"refs/heads/{explicit}")
+        git(primary, "rev-parse", "--verify", "--quiet", f"refs/heads/{explicit}")
     except RuntimeError:
         raise ValueError(f"Baseline branch '{explicit}' does not exist in {primary}") from None
     return explicit
@@ -155,6 +233,14 @@ def _graph_dir(source, package_root, scope):
     return graph_parent(source, package_root, scope) / "graphify-out"
 
 
+def _read_graph_metadata(path):
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_GRAPH_METADATA_BYTES + 1)
+    if len(raw) > MAX_GRAPH_METADATA_BYTES:
+        raise ValueError(f"Oversized graph metadata: {path}")
+    return json.loads(raw.decode("utf-8"))
+
+
 def _identity(graph_dir, source, scope, *, create=False):
     graph_dir = Path(graph_dir)
     package_root = graph_dir.parents[4].resolve(strict=True)
@@ -165,8 +251,8 @@ def _identity(graph_dir, source, scope, *, create=False):
         if not identity.is_file():
             raise ValueError(f"Existing graph has no source identity: {graph_dir}")
         try:
-            recorded = json.loads(identity.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            recorded = _read_graph_metadata(identity)
+        except (OSError, ValueError, RecursionError) as exc:
             raise ValueError(f"Invalid graph source identity: {identity}") from exc
         if not isinstance(recorded, dict):
             raise ValueError(f"Invalid graph source identity: {identity}")
@@ -183,8 +269,8 @@ def _metadata(graph_dir):
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        data = _read_graph_metadata(path)
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"Invalid graph revision metadata: {path}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Invalid graph revision metadata: {path}")
@@ -235,10 +321,16 @@ def graph_status(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tick
                  graphify_bin="graphify"):
     """Read-only freshness check. Only verified results expose graph paths for handoff."""
     primary, selected = resolve_worktree(project, worktree_path=worktree_path, ticket=ticket)
+    return _graph_status(primary, selected, package_root, baseline_branch=baseline_branch, graphify_bin=graphify_bin)
+
+
+def _graph_status(primary, selected, package_root, *, baseline_branch=None, graphify_bin=None,
+                  state=None, git=_git):
     source = selected or primary
     scope = "worktrees" if selected else "baselines"
     graph_dir = _graph_dir(source, package_root, scope)
     result = {"verified": False, "source": str(source), "scope": scope, "reason": "No graph index found"}
+    _assert_private_files(graph_dir)
     if not graph_dir.exists():
         return result
     _identity(graph_dir, source, scope)
@@ -246,12 +338,12 @@ def graph_status(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tick
     if not data or not _valid_files(graph_dir):
         result["reason"] = "Graph files or revision metadata are missing"
         return result
-    state = _state(source)
+    state = _state(source) if state is None else state
     if state["dirty"]:
         result["reason"] = "Checkout has uncommitted changes"
         return result
     if not selected:  # without an explicit branch, check against the branch this baseline recorded
-        branch = _baseline_branch(primary, baseline_branch) if baseline_branch else data.get("branch")
+        branch = _baseline_branch(primary, baseline_branch, git=git) if baseline_branch else data.get("branch")
         if not isinstance(branch, str) or state["branch"] != branch or data.get("branch") != branch:
             result["reason"] = (f"Baseline branch differs from '{branch}'" if isinstance(branch, str)
                                 else "Baseline graph records no branch; pass --baseline-branch")
@@ -262,12 +354,12 @@ def graph_status(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tick
             or not re.fullmatch(r"[0-9a-f]{40,64}", seed)):
         result["reason"] = "Graph source, HEAD or seed baseline revision differs"
         return result
-    version = graphify_version(graphify_bin)
+    version = graphify_version(graphify_bin) if graphify_bin else None
     if version and data.get("graphify") != version:
         result["reason"] = f"Graph was built by another Graphify release than {version}"
         return result
     try:
-        _git(primary, "cat-file", "-e", data["baseline_head"] + "^{commit}")
+        git(primary, "cat-file", "-e", data["baseline_head"] + "^{commit}")
     except RuntimeError:
         result["reason"] = "Seed baseline commit cannot be verified"
         return result
@@ -283,9 +375,75 @@ def graph_status(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tick
     return result
 
 
+def _source_inventory(tree):
+    """Count ordinary committed code files, not paths printed to the caller."""
+    count, areas = 0, Counter()
+    for entry in tree.split(b"\0"):
+        meta, sep, name = entry.partition(b"\t")
+        if not sep or not meta.startswith((b"100644 blob ", b"100755 blob ")):
+            continue  # no symlinks, submodules, directories or malformed records
+        parts = name.decode("utf-8", errors="replace").lower().split("/")
+        parents, filename = parts[:-1], parts[-1]
+        if (any(part.startswith(".") or part in IGNORED_SOURCE_DIRS for part in parents)
+                or filename.startswith(".") or filename.endswith((".min.js", ".pb.go", "_pb2.py"))
+                or any(tag in filename for tag in (".generated.", ".gen.", ".g."))):
+            continue
+        if "." not in filename or "." + filename.rsplit(".", 1)[-1] not in SOURCE_EXTENSIONS:
+            continue
+        count += 1
+        if parents:
+            area = tuple(parents[:2] if parents[0] in SOURCE_WRAPPERS else parents[:1])
+            areas[area] += 1
+    return count, sum(size >= MODULE_FILE_COUNT for size in areas.values())
+
+
+def recommend_graph(project, package_root=PACKAGE_ROOT, *, worktree_path=None, ticket=None,
+                    baseline_branch=None, mode="on-demand", task_size="standard", clean_checkouts=False):
+    """Advisory only. The caller has already checked clean worktrees at task start."""
+    def result(decision, reason, **details):
+        return {"recommend": decision == "suggest", "decision": decision, "reason": reason, **details}
+
+    if mode != "on-demand":
+        return result("skip", "Proactive suggestions are off" if mode == "off" else "Graph is already opted in")
+    if task_size == "small":
+        return result("skip", "Small task; use targeted source search")
+    if not clean_checkouts or not baseline_branch:
+        return result("defer", "Confirm the clean checkout(s) and baseline branch through normal task start")
+    primary, selected = resolve_worktree(project, worktree_path=worktree_path, ticket=ticket,
+                                         git=_probe_text, verify_identity=True)
+    if not _same_path(project, primary):
+        raise ValueError("Recommendation needs the explicitly scoped primary checkout")
+    if selected and not _same_path(_probe_text(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                                   _probe_text(selected, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+        raise ValueError("Worktree Git directory does not belong to the selected primary checkout")
+    source = selected or primary
+    branch = _baseline_branch(primary, baseline_branch, git=_probe_text)
+    if _probe_text(primary, "rev-parse", "--abbrev-ref", "HEAD") != branch:
+        return result("defer", "Primary checkout is not on the baseline branch")
+    head = _probe_text(source, "rev-parse", "--verify", "HEAD^{commit}")
+    # Reuse the cache's source/revision checks, without calling any Graphify executable
+    # or letting this advisory check authorize queries. Ensure/query reverify normally.
+    cache = _graph_status(primary, selected, package_root, baseline_branch=branch,
+                          state={"head": head, "branch": branch, "dirty": False}, git=_probe_text)
+    if cache["verified"]:
+        return result("skip", "A graph already matches this committed checkout")
+    tree, complete = _probe_git(source, "ls-tree", "-r", "-z", head, allow_prefix=True)
+    files, modules = _source_inventory(tree)
+    details = {"source_files": files, "source_areas": modules, "inventory_complete": complete,
+               "scope": "worktrees" if selected else "baselines"}
+    if files >= LARGE_SOURCE_COUNT or (files >= DISTRIBUTED_SOURCE_COUNT and modules >= DISTRIBUTED_MODULE_COUNT):
+        return result("suggest", "A reusable local, code-only graph may help with cross-area navigation",
+                      **details)
+    if not complete:
+        return result("defer", "Metadata budget reached without enough evidence for a suggestion", **details)
+    return result("skip", "Tracked source inventory does not meet the recommendation threshold", **details)
+
+
 def _graphify(args, source, graph_dir, graphify_bin):
     env = os.environ.copy()
-    env["GRAPHIFY_OUT"] = str(graph_dir)
+    # This helper's approved workflow is local code-only. Do not let a caller's
+    # configured backend opt it into semantic extraction, label fallback or query logs.
+    env.update(GRAPHIFY_OUT=str(graph_dir), GRAPHIFY_BACKEND="none", GRAPHIFY_QUERY_LOG_DISABLE="1")
     return _run([graphify_bin, *args], source, env=env)
 
 
@@ -472,12 +630,18 @@ def cleanup_graph(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tic
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, help="Absolute path to the repository checkout")
-    parser.add_argument("--action", choices=("ensure", "status", "query", "cleanup"), default="ensure")
+    parser.add_argument("--action", choices=("ensure", "status", "query", "cleanup", "recommend"), default="ensure")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--worktree-path", type=Path)
     selection.add_argument("--ticket")
     parser.add_argument("--baseline-branch", help="branch the primary checkout's baseline follows; required to "
                                                   "ensure a graph, optional for status (default: the recorded branch)")
+    parser.add_argument("--mode", choices=("on-demand", "auto", "off"), default="on-demand",
+                        help="trusted playbook graph mode for the recommend action")
+    parser.add_argument("--task-size", choices=("small", "standard", "broad"), default="standard",
+                        help="triage size for the recommend action")
+    parser.add_argument("--clean-checkouts", action="store_true",
+                        help="for recommend: task start already confirmed primary and selected checkout are clean")
     parser.add_argument("--query")
     parser.add_argument("--budget", type=int, default=1200)
     args = parser.parse_args(argv)
@@ -485,6 +649,9 @@ def main(argv=None):
     try:
         if args.action == "ensure":
             result = build_graph(args.project, baseline_branch=args.baseline_branch, **options)
+        elif args.action == "recommend":
+            result = recommend_graph(args.project, baseline_branch=args.baseline_branch, mode=args.mode,
+                                     task_size=args.task_size, clean_checkouts=args.clean_checkouts, **options)
         elif args.action == "status":
             result = graph_status(args.project, baseline_branch=args.baseline_branch, **options)
         elif args.action == "query":

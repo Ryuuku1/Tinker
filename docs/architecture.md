@@ -35,7 +35,7 @@ launcher.
 | `scripts/tinker_runtime.py` | In-app runtime: lifecycle hooks (in Claude also the trim of long test, build and lint output), the test-log filter, `status`, `schedule-plan` | By host hooks, once installed |
 | `scripts/install_apps.py` | Opt-in user-level installer and descriptor generator; `--instance <name>` installs beside another Tinker | By the user, in a terminal |
 | `scripts/update.py` | Self-update: fast-forwards the default branch when the checkout is on it, clean and without commits of its own, then re-runs the installer for each stale installation made from this checkout; `--check` only fetches and records how far behind it is | By the user in a terminal (the gate allows an agent only `--check` and `--dry-run`); `--check` daily by the installer's scheduled check |
-| `scripts/graphify_project.py` | Clean-commit Graphify graphs | On a graph request, or at task start when a playbook says `Graph: auto` |
+| `scripts/graphify_project.py` | Graph recommendations and clean-commit graphs | Advisory on eligible cross-area tasks; refresh on graph request or `Graph: auto` |
 | `scripts/filter_test_log.py` | Command line for the runtime's test-log filter: keeps failures and totals of a noisy log, states what it trimmed | By the Lead, on noisy output |
 | `scripts/reload.py` | Fetches, removes worktrees and branches proven merged, fast-forwards the default branch | By the user, or `/tinker reload` (ungated in attended chats; denied without `--dry-run` in unattended runs) |
 | `scripts/cleanup.py` | Deletes idle leftovers only: Tinker temp folders (3 days), Claude session scratchpads (7 days), graphify backups (1 day); reports evidence build output and Docker space | By a Lead that started side sessions, when they are done, or by the user (ungated in attended chats; denied without `--dry-run` in unattended runs) |
@@ -197,7 +197,11 @@ first, isolation established rather than assumed from localhost, owned resources
 only, evidence stored with the task record, and results reported as `passed`,
 `failed`, `skipped` or `not-verified`. Review stays read-only.
 
-Graphs are optional. `scripts/graphify_project.py` indexes only clean commits, keeps a
+Graphs are optional. The shared [task-start route](../policies/workspace.md#graphify-at-task-start)
+offers a graph for ongoing cross-area work with enough committed source and no
+matching cache. The advice uses bounded Git metadata, not a hook, Graphify
+invocation, build or source upload. No graph checking is added to narrow tasks.
+`scripts/graphify_project.py` indexes only clean commits, keeps a
 baseline and one graph per registered linked worktree under ignored
 `.tinker/graphs/`, and never falls back to a baseline for a worktree query.
 Establishing a baseline requires an explicit `--baseline-branch`, validated against

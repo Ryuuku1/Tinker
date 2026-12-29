@@ -51,7 +51,7 @@ two lists must change together. Live behavior stays `not-verified` until observe
 Project facts never go into this package. Put them in that project's own `AGENTS.md`
 (or `CLAUDE.md`) under `## Agent playbook`, following the
 [template](../templates/agent-playbook.md): base branch, gate commands, commit style,
-worktrees, a live-pass recipe, `Graph: auto|on-demand` and pitfalls. Ask
+worktrees, a live-pass recipe, `Graph: auto|on-demand|off` and pitfalls. Ask
 `tinker playbook <path>` to draft it from evidence. Keep bullets verified and short,
 and change one bullet at a time; the learn pass proposes such bullets but writes them
 only on your approval in that project.

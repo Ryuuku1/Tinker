@@ -145,7 +145,7 @@ tinker playbook <absolute-product-path>
 
 Tinker drafts a `## Agent playbook` section for that project's own `AGENTS.md` from its
 README, scripts, CI files and Git history: base branch, gate commands, commit style,
-worktrees, a live-pass recipe, `Graph: auto|on-demand` and pitfalls
+worktrees, a live-pass recipe, `Graph: auto|on-demand|off` and pitfalls
 ([template](templates/agent-playbook.md)). It shows the change and writes it only when
 you approve. Projects without one still work; Tinker infers the facts each time and
 says so. Do this once per project, and let `/tinker learn` refine it over time.
@@ -388,6 +388,15 @@ repository's instructions link it.
 
 ### On-demand Graphify graphs
 
+For ongoing work across a larger or modular repository, Tinker can suggest a
+local, code-only Graphify index when the current commit does not have a
+matching graph. It checks a bounded inventory of committed paths, not source
+contents, and does not run or install Graphify to make the suggestion. The
+recommendation is optional and does not pause work; the benefit depends on
+reuse and the time it takes to build the graph. Small tasks use targeted
+search. Set `Graph: off` in the project playbook to mute proactive graph work,
+or keep the default `Graph: on-demand`. See [the task-start rules](policies/workspace.md#graphify-at-task-start).
+
 Graphify runs for an explicit graph request, a broad topology question that source
 inspection cannot settle, or task start in a project whose playbook says
 `Graph: auto`. Graphs live under this checkout's ignored `.tinker/graphs/`, a baseline
@@ -402,6 +411,7 @@ temporary detached checkout of each commit, so ignored or hidden local files nev
 enter a graph.
 
 ```text
+python scripts/graphify_project.py <absolute-primary-path> --action recommend --baseline-branch <branch> --clean-checkouts --task-size broad
 python scripts/graphify_project.py <absolute-primary-path> --baseline-branch <branch>
 python scripts/graphify_project.py <absolute-primary-path> --worktree-path <absolute-worktree-path> --baseline-branch <branch>
 python scripts/graphify_project.py <absolute-primary-path> --action status --worktree-path <absolute-worktree-path>
@@ -417,6 +427,7 @@ and worktree graphs reseed from it, because node ids change between releases. A 
 too large for Graphify's interactive view gets a placeholder `graph.html` and still
 answers queries. If Graphify is missing or extraction fails, the Lead continues from
 source files and reports the graph status.
+The helper disables LLM backends and local query logging in its Graphify calls.
 Including documents or media may need a model backend; discuss its data path first.
 
 ### Install reference

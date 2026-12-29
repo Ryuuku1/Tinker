@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -302,6 +303,19 @@ class GraphifyProjectTests(unittest.TestCase):
         self.assertIn("DraftOnly", labels(refreshed))
         self.assertTrue(graph.graph_status(self.primary, self.package, worktree_path=self.alpha)["verified"])
 
+    def test_tinker_graphify_commands_keep_backend_and_query_logging_off(self):
+        graph = helper()
+        with mock.patch.dict(os.environ, {"GRAPHIFY_BACKEND": "claude-cli", "GRAPHIFY_QUERY_LOG_DISABLE": "0"}), \
+                mock.patch.object(graph, "_run") as run:
+            graph._graphify(["query", "where is Foo?"], self.primary, self.package, "graphify")
+            self.assertEqual(os.environ["GRAPHIFY_BACKEND"], "claude-cli")
+            run.assert_called_once()
+            args, kwargs = run.call_args
+            self.assertEqual(args, (["graphify", "query", "where is Foo?"], self.primary))
+            self.assertEqual(kwargs["env"]["GRAPHIFY_BACKEND"], "none")
+            self.assertEqual(kwargs["env"]["GRAPHIFY_QUERY_LOG_DISABLE"], "1")
+            self.assertEqual(kwargs["env"]["GRAPHIFY_OUT"], str(self.package))
+
     def test_graphify_version_reads_the_release_or_nothing(self):
         graph = helper()
 
@@ -378,6 +392,179 @@ class GraphifyProjectTests(unittest.TestCase):
             status = graph.graph_status(self.primary, self.package, worktree_path=self.alpha)
             self.assertFalse(status["verified"])
             self.assertIn("Graphify release", status["reason"])
+
+
+    def add_sources(self, checkout, *areas):
+        for area, count in areas:
+            folder = checkout / area
+            folder.mkdir(parents=True, exist_ok=True)
+            for i in range(count):
+                (folder / f"part {i:03}.py").write_text(f"value = {i}\n", encoding="utf-8")
+        git(checkout, "add", ".")
+        git(checkout, "commit", "-qm", "source inventory fixture")
+
+    def recommend(self, graph, **options):
+        request = {"baseline_branch": "main", "clean_checkouts": True, **options}
+        return graph.recommend_graph(self.primary, self.package, **request)
+
+    def placeholder_graph(self, graph, source, scope):
+        head = git(source, "rev-parse", "HEAD")
+        seed = git(self.primary, "rev-parse", "HEAD")
+        graph_dir = graph.graph_parent(source, self.package, scope) / "graphify-out"
+        graph._identity(graph_dir, source.resolve(), scope, create=True)
+        for name in ("graph.json", "manifest.json", "graph.html"):
+            (graph_dir / name).write_text("present", encoding="utf-8")
+        graph._write_revision(graph_dir, source.resolve(), scope, head, seed,
+                              "main" if scope == "baselines" else None, "1.0.0")
+        return graph_dir
+
+    def test_recommendation_suppresses_small_off_auto_and_unknown_cleanliness_without_io(self):
+        graph = helper()
+        with mock.patch.object(graph, "resolve_worktree", side_effect=AssertionError("unexpected Git probe")):
+            for opts, decision in (
+                ({"task_size": "small"}, "skip"), ({"mode": "off"}, "skip"),
+                ({"mode": "auto"}, "skip"), ({"clean_checkouts": False}, "defer"),
+                ({"baseline_branch": None}, "defer"),
+            ):
+                with self.subTest(opts=opts):
+                    result = self.recommend(graph, **opts)
+                    self.assertEqual((result["recommend"], result["decision"]), (False, decision))
+        self.assertFalse((self.package / ".tinker").exists())
+
+    def test_recommendation_large_threshold_without_graphify_or_repo_writes(self):
+        graph = helper()
+        self.add_sources(self.primary, ("src", 198))
+        self.assertEqual(self.recommend(graph)["source_files"], 199)
+        self.assertFalse(self.recommend(graph)["recommend"])
+        head = self.commit_file(self.primary, "final.py", "value = 1\n")
+        status = git(self.primary, "status", "--porcelain")
+        registration = git(self.primary, "worktree", "list", "--porcelain")
+        with mock.patch.object(graph, "graphify_version", side_effect=AssertionError("Graphify ran")), \
+                mock.patch.object(graph, "_graphify", side_effect=AssertionError("Graphify ran")), \
+                mock.patch.object(graph, "_state", side_effect=AssertionError("Git status reran")):
+            result = self.recommend(graph)
+        self.assertEqual((result["recommend"], result["source_files"], result["inventory_complete"]), (True, 200, True))
+        self.assertNotIn("graph_json", result)
+        self.assertNotIn("verified", result)
+        self.assertEqual(git(self.primary, "rev-parse", "HEAD"), head)
+        self.assertEqual(git(self.primary, "status", "--porcelain"), status)
+        self.assertEqual(git(self.primary, "worktree", "list", "--porcelain"), registration)
+        self.assertFalse((self.package / ".tinker").exists())
+        self.assertFalse((self.primary / "graphify-out").exists())
+
+    def test_recommendation_distributed_threshold_ignores_vendor_tests_and_untracked(self):
+        graph = helper()
+        self.add_sources(self.primary, ("packages/ui", 19), ("packages/api", 20), ("packages/data", 19),
+                         ("vendor/dep", 45), ("packages/api/tests", 20), ("packages/api/dist", 15))
+        (self.primary / "untracked.py").write_text("ignore me\n", encoding="utf-8")
+        (self.primary / "ignored.py").write_text("ignore me too\n", encoding="utf-8")
+        # Caller must defer on a dirty checkout. It never silently claims clean.
+        self.assertEqual(self.recommend(graph, clean_checkouts=False)["decision"], "defer")
+        (self.primary / "untracked.py").unlink()
+        result = self.recommend(graph)
+        self.assertEqual((result["recommend"], result["source_files"], result["source_areas"]), (False, 59, 3))
+        self.commit_file(self.primary, "packages/ui/last.py", "")
+        result = self.recommend(graph)
+        self.assertEqual((result["recommend"], result["source_files"], result["source_areas"]), (True, 60, 3))
+
+    def test_inventory_excludes_link_modes_generated_and_non_code_without_splitting_names(self):
+        graph = helper()
+        tree = b"".join(mode + b" blob " + b"0" * 40 + b"\t" + path + b"\0" for mode, path in (
+            (b"100644", b"src/api/odd\nname.py"), (b"100755", b"src/api/space name.PY"),
+            (b"100644", b"src/api/odd\tname.py"), (b"120000", b"src/api/outside.py"),
+            (b"100644", b"src/api/ui.generated.ts"), (b"100644", b"src/api/asset.min.js"),
+            (b"100644", b"src/api/README.md"), (b"100644", b"src/api/.secrets/fixture.py"),
+        ))
+        self.assertEqual(graph._source_inventory(tree), (3, 0))
+
+    def test_prefix_budget_uses_proven_lower_bound_and_defers_if_inconclusive(self):
+        graph = helper()
+        self.add_sources(self.primary, ("src", 450))
+        with mock.patch.object(graph, "PROBE_MAX_BYTES", 24000):
+            result = self.recommend(graph)
+        self.assertTrue(result["recommend"])
+        self.assertFalse(result["inventory_complete"])
+        self.assertGreaterEqual(result["source_files"], 200)
+        self.assertLess(result["source_files"], 451)
+        with mock.patch.object(graph, "PROBE_MAX_BYTES", 2000):
+            result = self.recommend(graph)
+        self.assertEqual((result["recommend"], result["decision"], result["inventory_complete"]),
+                         (False, "defer", False))
+
+    def test_recommendation_suppresses_current_and_off_base_but_offers_stale_cache(self):
+        graph = helper()
+        self.add_sources(self.primary, ("src", 199))
+        self.placeholder_graph(graph, self.primary, "baselines")
+        with mock.patch.object(graph, "graphify_version", side_effect=AssertionError("Graphify ran")):
+            result = self.recommend(graph)
+        self.assertFalse(result["recommend"])
+        self.assertIn("already matches", result["reason"])
+        self.commit_file(self.primary, "later.py", "")
+        self.assertTrue(self.recommend(graph)["recommend"])
+        git(self.primary, "switch", "-qc", "feature")
+        self.assertEqual(self.recommend(graph)["decision"], "defer")
+
+    def test_recommendation_uses_exact_worktree_inventory_and_cache(self):
+        graph = helper()
+        self.add_sources(self.alpha, ("src", 199))
+        self.placeholder_graph(graph, self.primary, "baselines")
+        self.assertFalse(self.recommend(graph)["recommend"])
+        result = self.recommend(graph, worktree_path=self.alpha)
+        self.assertEqual((result["recommend"], result["scope"], result["source_files"]), (True, "worktrees", 200))
+        self.assertFalse(self.recommend(graph, worktree_path=self.beta)["recommend"])
+        self.placeholder_graph(graph, self.alpha, "worktrees")
+        self.assertFalse(self.recommend(graph, worktree_path=self.alpha)["recommend"])
+        with self.assertRaisesRegex(ValueError, "registered linked worktree"):
+            self.recommend(graph, worktree_path=self.product_repository("foreign", ["main"]))
+
+    def test_recommendation_does_not_read_linked_or_unbounded_graph_metadata(self):
+        graph = helper()
+        graph_dir = self.placeholder_graph(graph, self.primary, "baselines")
+        identity = graph_dir / "source.json"
+        identity.write_bytes(b" " * (graph.MAX_GRAPH_METADATA_BYTES + 1))
+        with self.assertRaisesRegex(ValueError, "Invalid graph source identity"):
+            self.recommend(graph)
+        identity.unlink()
+        sentinel = self.package / "sentinel.json"
+        sentinel.write_text("outside graph metadata", encoding="utf-8")
+        try:
+            os.link(sentinel, identity)
+        except OSError as exc:
+            self.skipTest(f"hardlinks unavailable: {exc}")
+        with mock.patch.object(graph, "_read_graph_metadata", side_effect=AssertionError("linked metadata was read")):
+            with self.assertRaisesRegex(ValueError, "linked graph file"):
+                self.recommend(graph)
+
+    def test_recommendation_ignores_inherited_repo_overrides_and_keeps_scope(self):
+        graph = helper()
+        foreign = self.product_repository("foreign with spaces", ["main"])
+        self.add_sources(foreign, ("src", 199))
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(foreign / ".git"), "GIT_WORK_TREE": str(foreign),
+                                          "GIT_INDEX_FILE": str(foreign / ".git" / "index")}):
+            result = self.recommend(graph)
+        self.assertEqual((result["recommend"], result["source_files"]), (False, 1))
+
+    def test_recommendation_rejects_git_worktree_redirection_to_parent_checkout(self):
+        graph = helper()
+        nested = self.primary / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q", "-b", "main")
+        git(nested, "config", "core.worktree", str(self.primary))
+        with self.assertRaisesRegex(ValueError, "does not match the requested checkout identity"):
+            graph.recommend_graph(nested, self.package, baseline_branch="main", clean_checkouts=True)
+
+    def test_recommendation_cli_is_advisory_in_json_and_does_not_build(self):
+        repo = self.product_repository("product with spaces", ["release"])
+        self.add_sources(repo, ("src", 199))
+        cmd = [sys.executable, str(SCRIPT), str(repo), "--action", "recommend",
+               "--baseline-branch", "release", "--clean-checkouts", "--task-size", "broad"]
+        run = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertTrue(result["recommend"])
+        self.assertEqual(result["source_files"], 200)
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+        self.assertFalse((repo / "graphify-out").exists())
 
 
 if __name__ == "__main__":

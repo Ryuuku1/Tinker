@@ -24,7 +24,8 @@ clearly; point to them instead. Mark an unverified line `(unverified)`.
 - Worktrees: <when to use one>; location `.claude/worktrees/<name>` (git-ignored).
 - Live pass: <none | start `<command>`, ready when `<URL or log line>`, local
   identity `<how>`, stop `<command>`>.
-- Graph: on-demand (or `auto` to refresh the Graphify graph at task start).
+- Graph: on-demand (suggest a graph when useful; do not build on suggestion).
+  Use `off` to mute proactive graph work or `auto` for task-start refresh.
 - Pitfalls:
   - <a mistake that cost time once, and how to avoid it>.
 ```

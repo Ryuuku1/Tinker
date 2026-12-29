@@ -5,17 +5,13 @@ description: Build or inspect clean-commit baseline and linked-worktree Graphify
 
 # Graphify a clean Git worktree
 
-Use this skill for an explicit graph request, a broad topology question that
-source search cannot answer, or task start in a repository whose
-`## Agent playbook` says `Graph: auto`: then refresh the baseline (its base
-branch) after the task start's fetch, in the background, reading source
-meanwhile; a dirty or off-branch primary checkout or a failed extraction is
-reported and never blocks the task. Otherwise worktree
-creation, a new request and a narrow code question do not trigger indexing. Resolve the exact repository and read
-its instructions and Git status first. Use the shared
-`scripts/graphify_project.py` helper from the Tinker checkout in every host.
-It writes only below this package's ignored `.tinker/graphs/` directory;
-never write Graphify output to a product checkout or into another tool's graph state.
+For requested graphs, justified broad topology needs, or `Graph: auto` task
+start. Follow [task start](../../../policies/workspace.md#graphify-at-task-start)
+for suggestions and opt-outs. A suggestion alone never builds a graph. Under
+`auto`, refresh the baseline in the background after fetch; inspect source
+meanwhile and continue when refresh cannot run. Resolve the repository and its
+instructions and Git status first. Use the same helper on every host; write
+only below Tinker's ignored `.tinker/graphs/`, never into product or other tools' state.
 
 The primary checkout must be clean, including staged, unstaged and untracked
 files, and on the baseline branch you pass with `--baseline-branch`: confirm it
@@ -49,6 +45,7 @@ First worktree indexing copies the baseline `graph.json` and
 used. Cleanup removes only transient `cache/` and retains graphs, manifests,
 renders, revision metadata and legacy graph directories. If Python 3.11+ or
 the optional Graphify CLI is unavailable, or extraction fails, report that
-status and continue with ordinary source evidence. Code-only extraction is
-local AST work; include semantic content only after checking its model and
-data path. Do not install hooks, watchers or global graph registration.
+status and continue with ordinary source evidence. The helper uses local AST
+extraction with LLM backends and query logging disabled. Including semantic
+content needs separate authorization for its model and data path. Do not
+install hooks, watchers or global graph registration.

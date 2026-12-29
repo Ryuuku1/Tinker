@@ -6,18 +6,32 @@ not shell input. The caller must capture the native result and exit status.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
 
+# Git's repository-local environment (see `git rev-parse --local-env-vars`)
+# can override the worktree, object store, index and diff context even with -C.
+# Keep discovery limits and no-replace settings, not repository redirections.
+GIT_CONTEXT_OVERRIDES = {
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+}
+
+
 def git(cwd, *args):
     """Only invoked with fixed, read-only Git operations below."""
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in GIT_CONTEXT_OVERRIDES
+           and not key.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
     try:
         proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
                                "-C", str(cwd), *args], capture_output=True, check=False,
-                              timeout=30)
+                              timeout=30, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
     return proc.stdout if proc.returncode == 0 else None
@@ -31,16 +45,33 @@ def file_hash(path):
     return digest.hexdigest()
 
 
+def git_path(output):
+    return Path(output.decode("utf-8").rstrip("\r\n")).resolve(strict=True) if output else None
+
+
 def snapshot(cwd, files):
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir():
         raise ValueError("the check directory is not a directory")
     top = git(cwd, "rev-parse", "--show-toplevel")
-    root = Path(top.decode("utf-8").rstrip("\r\n")).resolve(strict=True) if top else cwd
+    root = git_path(top) or cwd
+    if not cwd.is_relative_to(root):
+        raise ValueError("the discovered Git root does not contain the check directory")
+    if root != cwd:
+        # A local core.worktree may point into an enclosing checkout; do not
+        # rediscover that checkout's different Git directory when anchoring at root.
+        selected_git = git_path(git(cwd, "rev-parse", "--absolute-git-dir"))
+        root_git = git_path(git(root, "rev-parse", "--absolute-git-dir"))
+        if not selected_git or selected_git != root_git:
+            raise ValueError("the discovered Git root resolves to a different Git repository")
     revision = git(root, "rev-parse", "--verify", "HEAD") if top else None
     revision = revision.decode("ascii").strip() if revision else None
+    # Git diff trusts these flags; a hash of that diff could hide real edits.
+    flags = git(root, "ls-files", "-v", "-z") if revision else None
+    diff_available = flags is not None and not any(entry[:1] == b"S" or entry[:1].islower()
+                                                   for entry in flags.split(b"\0"))
     diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv",
-               "--ignore-submodules=none", "HEAD", "--") if revision else None
+               "--ignore-submodules=none", "HEAD", "--") if diff_available else None
     others = git(root, "ls-files", "-z", "--others", "--exclude-standard") if top else None
     fingerprints = {}
     for value in files:

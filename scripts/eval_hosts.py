@@ -11,8 +11,9 @@ run can be graded again offline. Grading is local, after the host has finished:
                n/a, never a count of 0, and leaves the score's denominator;
   llm          the pinned judge (--judge-model) through `claude -p`, three votes, majority; this script's prompt, so it
                is the same model as `claude plugin eval`'s judge, not the same judge.
-A run that did not finish (no completion event, a failure event, an empty answer, a timeout) or whose grader could not
-decide gets an error, which the gate reads as INVALID. Neither host reports cost: costUsd is 0, tokens sit beside it.
+A run with a nonzero process exit, a timeout, no completion event, a failure event or an empty answer, or whose grader
+could not decide, gets an error, which the gate reads as INVALID. Neither host reports cost: costUsd is 0, with tokens
+recorded beside it.
 Neither host runs isolated: the user's own setup it loads (USER_SETUP) is recorded with a content hash as userSetup,
 and the gate refuses to pass a result whose userSetup differs from its baseline's.
 """
@@ -20,6 +21,7 @@ from datetime import datetime, timezone
 import fnmatch
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -293,7 +295,7 @@ def grade_tool_used(grader, host, parsed, diff):
 
 
 def judge(claude, model, criteria, reply, focus=None, votes=VOTES):
-    """(verdict PASS/FAIL or None when a vote was unreadable, votes, judge cost in USD)."""
+    """Return verdict (None on an invalid vote), votes or failure labels, and observed USD cost."""
     text = f"Criterion: {criteria}\n\nReply:\n<<<\n{reply}\n>>>\n"
     if focus:
         text += f"\nFile {focus[0]}:\n<<<\n{focus[1]}\n>>>\n"
@@ -305,15 +307,26 @@ def judge(claude, model, criteria, reply, focus=None, votes=VOTES):
         try:
             proc = subprocess.run(command, input=text, cwd=tempfile.gettempdir(), capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            return None, [*said, None], cost
+        try:
             doc = json.loads(proc.stdout)
-        except (OSError, subprocess.SubprocessError, ValueError):
-            said.append(None)
-            continue
-        cost += float(doc.get("total_cost_usd") or 0)
+        except ValueError:
+            doc = {}
+        doc = doc if isinstance(doc, dict) else {}
+        try:
+            observed_cost = float(doc.get("total_cost_usd") or 0)
+        except (TypeError, ValueError, OverflowError):
+            observed_cost = 0
+        if math.isfinite(observed_cost) and observed_cost >= 0:
+            cost += observed_cost
+        # Any invalid vote makes this ballot unusable, so don't spend further votes on it.
+        if proc.returncode != 0:
+            return None, [*said, f"exit status {proc.returncode}"], cost
         word = re.match(r"\s*[*_`]*\s*(PASS|FAIL)\b", str(doc.get("result") or ""), re.I)
-        said.append(word.group(1).upper() if word else None)
-    if None in said:
-        return None, said, cost
+        if not word:
+            return None, [*said, None], cost
+        said.append(word.group(1).upper())
     return ("PASS" if said.count("PASS") * 2 > len(said) else "FAIL"), said, cost
 
 
@@ -326,15 +339,40 @@ def grade_llm(grader, parsed, work, claude, model):
     verdict, said, cost = judge(claude, model, grader["criteria"], parsed["final"], pair)
     votes = " ".join(v or "?" for v in said)
     if verdict is None:
-        raise ValueError(f"unreadable judge reply (votes: {votes})")
+        return None, f"invalid judge vote (votes: {votes})", cost
     return verdict == "PASS", f"judge votes: {votes}", cost
 
 
-def grade_run(host, case, folder, claude=None, judge_model=None):
-    """Grade a finished run folder (events.jsonl, answer.txt, changes.json, work/) against the case's graders."""
+def process_evidence(folder, required):
+    """Return the native exit/timeout receipt and any error, also when regrading offline."""
+    try:
+        data = json.loads((folder / "process.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if required:
+            return {}, "missing process.json: native process status unavailable"
+        return {}, None  # older run folders contain only the host's events
+    except (OSError, ValueError):
+        return {}, "invalid process.json: native process status unreadable"
+    if (not isinstance(data, dict) or type(data.get("exitStatus")) is not int
+            or type(data.get("timedOut")) is not bool or type(data.get("timeoutSeconds")) is not int):
+        return {}, "invalid process.json: missing or malformed native process status"
+    if data["timedOut"]:
+        error = f"timed out after {data['timeoutSeconds']}s"
+    elif data["exitStatus"] != 0:
+        error = f"host exited with status {data['exitStatus']}"
+    else:
+        error = None
+    return {"exitStatus": data["exitStatus"], "timedOut": data["timedOut"]}, error
+
+
+def grade_run(host, case, folder, claude=None, judge_model=None, *, require_process_evidence=False):
+    """Grade a run folder (events.jsonl, process.json, answer.txt, changes.json and work/)."""
     folder = Path(folder)
     answer = (folder / "answer.txt").read_text(encoding="utf-8") if (folder / "answer.txt").is_file() else ""
     parsed = PARSERS[host](events_of(folder / "events.jsonl"), answer.strip() and answer)
+    process, process_error = process_evidence(folder, required=require_process_evidence)
+    # Keep an explicit host event failure, including usage limits, alongside the process failure.
+    run_error = "; ".join(filter(None, (process_error, parsed["error"]))) or None
     saved = folder / "changes.json"
     diff = json.loads(saved.read_text(encoding="utf-8")) if saved.is_file() else []
     work, graders, total, earned, judge_cost, failed = folder / "work", [], 0.0, 0.0, 0.0, None
@@ -348,11 +386,15 @@ def grade_run(host, case, folder, claude=None, judge_model=None):
             elif kind == "tool_used":
                 ok, why = grade_tool_used(grader, host, parsed, diff)
             elif kind == "llm":
-                if parsed["error"]:
-                    ok, why = False, "not judged: the run did not finish"
+                if run_error:
+                    ok, why = False, "not judged: the run did not finish successfully"
+                elif failed:
+                    ok, why = False, "not judged: an earlier grader invalidated the run"
                 else:
                     ok, why, cost = grade_llm(grader, parsed, work, claude, judge_model)
                     judge_cost += cost
+                    if ok is None:
+                        ok, why, failed = False, f"grader error: {why}", failed or f"grader {grader.get('name')}: {why}"
             else:
                 raise ValueError(f"unknown grader type {kind!r}")
         except (KeyError, ValueError, re.error) as error:
@@ -361,10 +403,10 @@ def grade_run(host, case, folder, claude=None, judge_model=None):
         if ok is not None:
             total += weight
             earned += weight if ok else 0
-    error = parsed["error"] or failed or (None if total else f"every grader is n/a on {host}")
+    error = run_error or failed or (None if total else f"every grader is n/a on {host}")
     run = {"score": None if error else round(earned / total, 4), "costUsd": 0, "turns": parsed["turns"] or 1,
            "error": error, "usage": parsed["usage"], "judgeCostUsd": round(judge_cost, 4), "graders": graders,
-           "folder": folder.as_posix()}
+           "folder": folder.as_posix(), **process}
     if parsed.get("init"):
         run["init"] = parsed["init"]
     return run
@@ -416,7 +458,7 @@ def host_command(host, exe, args, work, prompt, folder):
 
 
 def run_once(command, stdin, cwd, folder, timeout):
-    """Run command with stdout to events.jsonl and stderr to stderr.txt; (seconds, timed out)."""
+    """Keep the host output and native process status beside each other; return (seconds, timed out)."""
     start = time.monotonic()
     with open(folder / "events.jsonl", "w", encoding="utf-8") as out, \
             open(folder / "stderr.txt", "w", encoding="utf-8") as err:
@@ -432,7 +474,11 @@ def run_once(command, stdin, cwd, folder, timeout):
                 proc.kill()
             proc.wait()
             timed_out = True
-    return time.monotonic() - start, timed_out
+    seconds = time.monotonic() - start
+    evidence = {"exitStatus": proc.returncode, "timedOut": timed_out, "timeoutSeconds": timeout}
+    with (folder / "process.json").open("x", encoding="utf-8") as receipt:
+        receipt.write(json.dumps(evidence) + "\n")
+    return seconds, timed_out
 
 
 def selected(lv, root, args):
@@ -500,11 +546,9 @@ def run_host(args, root, temp, lv):
                 raise lv.EvalError(f"The scaffold of {name} failed:\n{setup.stderr.strip()}")
             before = files_of(work)
             command, stdin = host_command(host, exe, args, work, prompt, folder)
-            seconds, timed_out = run_once(command, stdin, work, folder, args.timeout)
+            seconds, _ = run_once(command, stdin, work, folder, args.timeout)
             (folder / "changes.json").write_text(json.dumps(changes(work, before), indent=1), encoding="utf-8")
-            run = grade_run(host, case, folder, claude, args.judge_model)
-            if timed_out:
-                run.update(score=None, error=f"timed out after {args.timeout}s")
+            run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True)
             run["durationMs"] = round(seconds * 1000)
             if run["error"] and USAGE_LIMIT.search(run["error"]):
                 stop = f"{host} reported a usage limit ({run['error'][:200]})"

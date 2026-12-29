@@ -46,8 +46,10 @@ count. Tool availability does not grant permission. Do not automatically install
 integrations, connect accounts, change models or switch providers after a failure.
 
 Use [Graphify](../.agents/skills/tinker-graphify/SKILL.md) only when explicitly
-requested or when source search leaves a justified broad topology question.
-The helper requires a clean primary checkout on the baseline branch passed with
+requested, when source search leaves a justified broad topology question, or
+under `Graph: auto`. A bounded, read-only recommendation for substantive
+cross-area work follows [task start](workspace.md#graphify-at-task-start), not
+a build or a tool install. Honor `Graph: off`. The graph helper requires a clean primary checkout on the baseline branch passed with
 `--baseline-branch` (confirmed from the repository, never assumed from its name)
 and, for a linked worktree, its clean committed HEAD. It refreshes the baseline
 before indexing that worktree. Status, query and handoff links use only the

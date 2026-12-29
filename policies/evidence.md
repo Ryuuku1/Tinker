@@ -49,9 +49,12 @@ records HEAD, SHA-256 of the tracked diff, whether untracked files exist, and
 explicit source/test file SHA-256s. Use one `--file` for each relevant untracked or
 non-Git file; omit `--file` when none are relevant. Retain the JSON printed in the
 native tool output; saving it in an evidence file outside the product is optional.
-It does not fingerprint ignored files or contents of unselected untracked files,
-or the internal changes of dirty submodules; identify those relevant scopes
-separately. Do not lose earlier snapshots when taking new ones.
+It uses the checkout containing `--cwd`, not inherited Git repository/index
+overrides. If the check itself redirects Git to different source, capture that
+source separately. It leaves the tracked diff unverified when index flags can
+hide changes (skip-worktree or assume-unchanged). Fingerprint relevant files
+explicitly in that case, as well as ignored files and internal changes of dirty
+submodules when relevant. Do not lose earlier snapshots when taking new ones.
 
 The native stdout plus the directly observed process status and summary are enough
 for the final answer. If formatting a receipt is useful, run

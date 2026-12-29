@@ -151,6 +151,12 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn(f'python "{(ROOT / "scripts" / "graphify_project.py").as_posix()}"', skill)
 
 
+    def test_graphify_recommendation_uses_the_canonical_checkout_helper(self):
+        workspace = install_apps.charter_tree(ROOT)["policies/workspace.md"]
+        helper = f'python "{(ROOT / "scripts" / "graphify_project.py").as_posix()}"'
+        self.assertIn(f"{helper} <absolute-primary-path> --action recommend", workspace)
+        self.assertIn("--clean-checkouts --task-size <standard|broad>", workspace)
+
     def test_check_evidence_commands_point_at_the_checkout(self):
         for lead in ("AGENTS.md", "rules/AGENTS.md"):
             policy = install_apps.charter_tree(ROOT, lead_path=lead)["policies/evidence.md"]

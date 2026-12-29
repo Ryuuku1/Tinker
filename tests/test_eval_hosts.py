@@ -35,6 +35,7 @@ count.write_text(str(n + 1))
 with open(here / "judge.log", "a", encoding="utf-8") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
 print(json.dumps({"type": "result", "result": replies[n % len(replies)], "total_cost_usd": 0.001}))
+sys.exit(int((here / "exit.txt").read_text(encoding="utf-8")))
 '''
 
 
@@ -158,6 +159,7 @@ class GradeTests(TempCase):
         self.assertEqual(run["score"], round(sum(g["weight"] for g in applicable if g["pass"])
                                              / sum(g["weight"] for g in applicable), 4))
         self.assertEqual(run["costUsd"], 0)
+        self.assertNotIn("exitStatus", run)  # legacy traces lacked a native process receipt
 
     def test_recorded_agy_run_counts_its_subagent_and_reads(self):
         folder = copy_fixture("agy-simple-question", self.tmp / "run")
@@ -339,11 +341,12 @@ class GradeTests(TempCase):
 
 
 class JudgeTests(TempCase):
-    def fake_judge(self, replies):
+    def fake_judge(self, replies, exit_status=0):
         bin_dir = self.tmp / "judge"
         bin_dir.mkdir()
         (bin_dir / "fake_judge.py").write_text(FAKE_JUDGE, encoding="utf-8")
         (bin_dir / "judge.json").write_text(json.dumps(replies), encoding="utf-8")
+        (bin_dir / "exit.txt").write_text(str(exit_status), encoding="utf-8")
         if os.name == "nt":
             exe = bin_dir / "claude.cmd"
             exe.write_text(f'@"{PYTHON}" "%~dp0fake_judge.py" %*\r\n@exit /b %errorlevel%\r\n', encoding="utf-8")
@@ -373,6 +376,17 @@ class JudgeTests(TempCase):
         run = eval_hosts.grade_run("codex", case, folder, claude, "m")
         self.assertIsNone(run["score"])
         self.assertIn("grader judged", run["error"])
+
+
+    def test_judge_pass_json_from_nonzero_process_does_not_count_and_cost_is_retained(self):
+        claude, log = self.fake_judge(["PASS"], exit_status=7)
+        folder = copy_fixture("codex-simple-question", self.tmp / "run")
+        case = {"graders": [{"name": "judged", "type": "llm", "criteria": "answers"}]}
+        run = eval_hosts.grade_run("codex", case, folder, claude, "m")
+        self.assertIsNone(run["score"])
+        self.assertIn("status 7", run["error"])
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertAlmostEqual(run["judgeCostUsd"], 0.001)
 
 
 class HostGateTests(TempCase):
@@ -482,6 +496,85 @@ class HostRunTests(TempCase):
         self.assertEqual(command[command.index("--log-file") + 1], str(folder / "agy.log"))
         self.assertNotIn("--dangerously-skip-permissions", command)
         self.assertIsNone(stdin)
+
+
+class NativeProcessTests(TempCase):
+    CASE = {"graders": [{"name": "text", "type": "regex", "pattern": "hello"},
+                        {"name": "judged", "type": "llm", "criteria": "answers"}]}
+
+    def host_run(self, host, code, *, delay=0, timeout=5, failure=None):
+        folder = self.tmp / f"{host}-{code}-{delay}"
+        work = folder / "work"
+        work.mkdir(parents=True)
+        event = ({"type": "turn.completed"} if host == "codex"
+                 else {"event": "result", "result": {"status": "SUCCESS"}})
+        event_lines = "".join(f"print({json.dumps(item)!r}, flush=True)\n" for item in (event, failure) if item)
+        fake = ("import pathlib, sys, time\n"
+                "pathlib.Path(sys.argv[1]).write_text('hello', encoding='utf-8')\n"
+                f"{event_lines}"
+                "print('native diagnostic', file=sys.stderr, flush=True)\n"
+                f"time.sleep({delay})\nsys.exit({code})\n")
+        eval_hosts.run_once([PYTHON, "-c", fake, str(folder / "answer.txt")], None, work, folder, timeout)
+        return folder
+
+    def test_completion_and_answer_do_not_override_nonzero_native_exit(self):
+        for host in ("codex", "agy"):
+            with self.subTest(host=host), mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:
+                folder = self.host_run(host, 7)
+                run = eval_hosts.grade_run(host, self.CASE, folder)
+                self.assertIsNone(run["score"])
+                self.assertEqual(run["exitStatus"], 7)
+                self.assertIn("status 7", run["error"])
+                self.assertIn("native diagnostic", (folder / "stderr.txt").read_text(encoding="utf-8"))
+                self.assertTrue(run["graders"][0]["pass"])  # local diagnostic is retained, not a result score
+                self.assertEqual(run["judgeCostUsd"], 0)
+                judge.assert_not_called()
+
+    def test_exit_zero_and_completion_are_graded_normally(self):
+        for host in ("codex", "agy"):
+            with self.subTest(host=host), mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:
+                run = eval_hosts.grade_run(host, self.CASE, self.host_run(host, 0))
+                self.assertEqual((run["score"], run["error"], run["exitStatus"], run["judgeCostUsd"]),
+                                 (1.0, None, 0, 0.1))
+                judge.assert_called_once()
+
+    def test_timeout_remains_invalid_even_after_success_marker(self):
+        with mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:
+            folder = self.host_run("codex", 0, delay=30, timeout=2)
+            self.assertIn("turn.completed", (folder / "events.jsonl").read_text(encoding="utf-8"))
+            run = eval_hosts.grade_run("codex", self.CASE, folder)
+            self.assertIsNone(run["score"])
+            self.assertTrue(run["timedOut"])
+            self.assertIsInstance(run["exitStatus"], int)
+            self.assertIn("timed out after 2s", run["error"])
+            judge.assert_not_called()
+
+    def test_failed_process_keeps_host_event_error_for_usage_stop(self):
+        failure = {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}
+        folder = self.host_run("codex", 1, failure=failure)
+        run = eval_hosts.grade_run("codex", self.CASE, folder)
+        self.assertIn("status 1", run["error"])
+        self.assertRegex(run["error"], eval_hosts.USAGE_LIMIT)
+        self.assertIsNone(run["score"])
+
+    def test_new_run_requires_a_native_receipt_even_with_a_complete_trace(self):
+        folder = self.host_run("codex", 7)
+        (folder / "process.json").unlink(missing_ok=True)
+        with mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:
+            run = eval_hosts.grade_run("codex", self.CASE, folder, require_process_evidence=True)
+            self.assertIsNone(run["score"])
+            self.assertEqual(run["error"], "missing process.json: native process status unavailable")
+            judge.assert_not_called()
+
+    def test_corrupt_native_receipt_is_not_a_passing_old_trace(self):
+        folder = self.host_run("codex", 0)
+        for content in ('{"exitStatus": false, "timedOut": false, "timeoutSeconds": 5}', "{"):
+            with self.subTest(content=content), mock.patch.object(eval_hosts, "grade_llm") as judge:
+                (folder / "process.json").write_text(content, encoding="utf-8")
+                run = eval_hosts.grade_run("codex", self.CASE, folder)
+                self.assertIsNone(run["score"])
+                self.assertIn("invalid process.json", run["error"])
+                judge.assert_not_called()
 
 
 class UserSetupTests(TempCase):

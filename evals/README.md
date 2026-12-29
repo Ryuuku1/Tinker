@@ -205,20 +205,24 @@ plugin rather than the snapshot's skill (not verified). `--timeout` (900 s) kill
 and its children.
 
 Each run keeps these files in `<temp>/tinker_eval_<runId>/runs/<case>-<n>/`: the
-prompt, the raw event stream, `stderr.txt`, the answer, the workspace, and
-`changes.json` (the files it created or changed). The result JSON records the host, its
-CLI version, the model and the effort. It also keeps each run's tokens, because neither
+prompt, the raw event stream, `stderr.txt`, the answer, the workspace,
+`changes.json` (the files it created or changed), and `process.json` (native exit
+status and timeout, also used for offline regrading). The result JSON records the
+host, its CLI version, the model, the effort and the observed process status for
+each run. It also keeps each run's tokens, because neither
 host reports cost. `--adaptive` and `--ablation with-without` stay claude-only.
 
-A run counts only when it finished:
+A run counts only when its native process exits zero without timing out and its
+host-specific completion evidence is present:
 
 - **Codex:** `turn.completed` with no `turn.failed`, and a non-empty `-o` answer.
 - **agy:** a `result` event with status `SUCCESS` and a non-empty answer, and no
   `denied_actions`. A print-mode run that stops on a permission request still reports
   `SUCCESS`.
 
-Anything else, a timeout, or a grader that cannot decide is an error, and the gate
-reads the result as INVALID.
+Anything else or a grader that cannot decide is an error, and the gate reads the
+result as INVALID. No model judge is called for a failed or timed-out run. Older
+run folders have no `process.json`; their exit status is not independently known.
 
 Grading is local, after the run:
 

@@ -41,8 +41,7 @@ diverged (the merge refuses), stop and report; never force-push.
 `@claude` and `@claude stop` pull request comments post as the user, so post them
 only when the user asks. Never move the primary checkout for a task whose branch
 lives in a worktree. A repository without a remote or base is reported, not
-guessed. When the playbook says `Graph: auto`, refresh the graph after this step
-per [Graphify](../.agents/skills/tinker-graphify/SKILL.md).
+guessed. Follow [Graphify at task start](#graphify-at-task-start) after this step.
 
 If `mcp__ccd_directory__request_directory` is among your tools (deferred ones
 included), add each checkout you work in that is outside this chat's folders (the
@@ -129,6 +128,46 @@ authorized root and no longer needed. Never follow links during deletion.
 Sessions are never cleaned up: archive, end or delete a session (this one, a side
 session or any other) only when the user names it in that request; finished and idle
 sessions stay open.
+
+## Graphify at task start
+
+Read the graph mode from the trusted playbook. `Graph: auto` keeps the baseline
+refresh after fetch per [Graphify](../.agents/skills/tinker-graphify/SKILL.md).
+`Graph: off` suppresses proactive graph work and suggestions; an explicit user
+request still routes to the skill. With `Graph: on-demand` or no graph setting,
+suggest a local code graph only when it could pay for itself across future
+work. No mode or suggestion widens native permissions.
+
+For a standard or broad implementation or investigation with a concrete need
+to navigate across components repeatedly, assess once after the exact checkout
+and baseline are known. Do not assess for a narrow edit, a one-off lookup, an
+unattended run, a declined suggestion in this task, an unknown/dirty checkout
+or unknown baseline. Continue from source if the shell or probe is unavailable.
+Use the normal task-start evidence for cleanliness; do not clean, commit, fetch,
+or move a checkout merely to assess or enable a graph.
+
+```text
+python scripts/graphify_project.py <absolute-primary-path> --action recommend --baseline-branch <branch> --clean-checkouts --task-size <standard|broad>
+```
+
+Include `--worktree-path <absolute-worktree-path>` for a registered linked
+worktree. Pass `--clean-checkouts` only if you already observed that the primary
+and the selected checkout are clean. The probe does not run Git status again.
+It reads bounded committed tree metadata (not file contents), counts ordinary
+source files and source areas, and checks whether a local cache already matches
+the selected committed HEAD without invoking Graphify. The size heuristic is
+200 source files, or 60 across at least 3 areas with 5 files each; a bounded
+partial inventory can prove eligibility but its counts are only lower bounds.
+Common test, generated and vendor paths and Git links do not count. This is a conservative signal, not a complexity measurement.
+
+Only on `recommend: true`, make one optional suggestion per repository and
+task: name the real navigation need, offer to create or refresh a local code-only
+graph, and keep working from source without waiting. Do not promise speed or token
+savings, repeat the offer after a decline, or treat a suggestion as permission to
+build, install, upload, publish, schedule, or change the playbook. Note the offer
+or decline in the task's existing checkpoint, if any, so it survives a handoff.
+On approval, use the graph skill's normal clean-HEAD checks; the recommendation
+does not validate the installed CLI or authorize queries.
 
 ## Slices
 

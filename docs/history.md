@@ -7,6 +7,26 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-29: suggest reusable graph context and harden native evidence
+
+Graphify remains optional. At task start, repeated cross-component navigation in
+an adequately large or distributed repository can justify a one-time suggestion.
+The recommendation uses bounded committed Git tree metadata and existing checkout
+state, not file contents, a Graphify invocation, or a new graph. A current graph,
+small task, opt-out, unavailable or dirty checkout stays on the ordinary path.
+Only explicit graph authorization or the existing `Graph: auto` playbook allows a
+build, with the established clean-HEAD checks. Savings depend on the project and
+reuse; no measured token or latency improvement is claimed.
+
+Independent review also reproduced two evidence defects. A host or judge process
+could exit nonzero after emitting a successful event/answer; the evaluation must
+now preserve native process status and refuse scoring invalid fresh runs, without
+paying for a judge of a failed host. Inherited repository-local Git settings could
+redirect source identity or hide the actual index; the evidence helper now uses
+the target checkout's own Git context and reports an incomplete identity if it
+cannot safely fingerprint tracked changes. This is not a new live model evaluation
+or a change to the accepted behavioral baselines.
+
 ## 2026-12-29: follow up on independent beta retests
 
 A WSL/Claude Code retest of the previous change reported all five final receipt

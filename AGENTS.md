@@ -18,9 +18,9 @@ code, do the
 [task start](policies/workspace.md#task-start).
 Host/system instructions and the user's authorized scope govern.
 
-Load [Graphify](.agents/skills/tinker-graphify/SKILL.md) only for an explicit
-graph request, a justified broad topology question, or task start under
-`Graph: auto`; use only a verified clean-HEAD graph.
+Use [Graphify](.agents/skills/tinker-graphify/SKILL.md) for explicit graph work
+or justified broad topology questions. [Task-start graph rules](policies/workspace.md#graphify-at-task-start)
+cover recommendations and modes. Use only a verified clean-HEAD graph.
 
 - Question, explanation or comparison: answer first from relevant source, cite
   `path:line`, separate verified facts, inference and unknowns; no product source

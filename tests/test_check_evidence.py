@@ -1,6 +1,7 @@
 """Offline regression for check receipts (no host or model invocation)."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,9 +27,9 @@ class CheckEvidenceTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args]).decode().strip()
 
-    def cli(self, *args, check=True):
+    def cli(self, *args, check=True, env=None):
         return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)],
-                              capture_output=True, text=True, check=check)
+                              capture_output=True, text=True, check=check, env=env)
 
     def snapshot(self, *args):
         return json.loads(self.cli("snapshot", "--cwd", self.repo, *args).stdout)
@@ -108,6 +109,83 @@ class CheckEvidenceTests(unittest.TestCase):
         self.assertEqual(capture["cwd"], str(nested.resolve()))
         self.assertEqual(capture["root"], str(self.repo.resolve()))
         self.assertTrue(capture["untracked_present"])
+
+    def test_snapshot_uses_the_selected_checkout_not_inherited_git_overrides(self):
+        other = self.root / "foreign"
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(self.repo), str(other)], check=True)
+        (other / "source.py").write_text("value = 9\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(other), "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qam", "foreign revision"], check=True)
+        (self.repo / "source.py").write_text("value = 2\n", encoding="utf-8")
+        expected = self.snapshot()
+        overrides = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+                     "GIT_COMMON_DIR": str(other / ".git"), "GIT_OBJECT_DIRECTORY": str(other / ".git" / "objects")}
+        for redirected in (overrides, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "diff.noprefix",
+                                       "GIT_CONFIG_VALUE_0": "true"},
+                           {"GIT_CONFIG_PARAMETERS": "'diff.noprefix'='true'"}):
+            with self.subTest(variables=tuple(redirected)):
+                result = self.cli("snapshot", "--cwd", self.repo, env={**os.environ, **redirected})
+                self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_snapshot_respects_git_discovery_limits(self):
+        ceiling = self.repo / "nested"
+        nested = ceiling / "deeper"
+        nested.mkdir(parents=True)
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(ceiling.resolve())}
+        result = self.cli("snapshot", "--cwd", nested, env=env)
+        snap = json.loads(result.stdout)
+        self.assertEqual(snap["root"], str(nested.resolve()))
+        self.assertEqual(snap["identity"], "not-verified")
+        self.assertIsNone(snap["revision"])
+
+    def test_snapshot_ignores_alternate_index_even_in_a_linked_worktree(self):
+        linked = self.root / "linked"
+        self.git("worktree", "add", "--detach", "-q", str(linked), "HEAD")
+        (linked / "source.py").write_text("value = 3\n", encoding="utf-8")
+        expected = json.loads(self.cli("snapshot", "--cwd", linked).stdout)
+        self.assertEqual(expected["root"], str(linked.resolve()))
+        self.assertFalse(expected["untracked_present"])
+        env = {**os.environ, "GIT_INDEX_FILE": str(self.root / "empty-index")}
+        subprocess.run(["git", "-C", str(linked), "read-tree", "--empty"], check=True, env=env)
+        result = self.cli("snapshot", "--cwd", linked, env=env)
+        self.assertEqual(json.loads(result.stdout), expected)
+
+    def test_snapshot_refuses_discovered_git_root_outside_check_directory(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.git("config", "core.worktree", str(outside))
+        result = self.cli("snapshot", "--cwd", self.repo, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("does not contain the check directory", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_snapshot_refuses_root_that_rediscovers_an_enclosing_repository(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / "parent.txt").write_text("parent revision\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "parent.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "parent revision"], check=True)
+        self.git("config", "core.worktree", str(self.root))
+        result = self.cli("snapshot", "--cwd", self.repo, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("resolves to a different Git repository", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_snapshot_does_not_claim_a_complete_diff_with_hidden_index_entries(self):
+        for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"),
+                           ("--skip-worktree", "--no-skip-worktree")):
+            with self.subTest(flag=flag):
+                self.git("update-index", flag, "source.py")
+                try:
+                    data = b"value = 4\n"
+                    (self.repo / "source.py").write_bytes(data)
+                    snap = self.snapshot("--file", "source.py")
+                    self.assertEqual(snap["revision"], self.git("rev-parse", "HEAD"))
+                    self.assertIsNone(snap["tracked_diff_sha256"])
+                    self.assertEqual(snap["identity"], "selected-files-only")
+                    self.assertEqual(snap["files_sha256"], {"source.py": hashlib.sha256(data).hexdigest()})
+                finally:
+                    self.git("update-index", undo, "source.py")
 
     def test_final_handoff_eval_requires_both_omitted_fields(self):
         scripts = SCRIPT.parent
