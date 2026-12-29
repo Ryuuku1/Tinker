@@ -226,7 +226,8 @@ add `--model opus` to a few runs of the cases a change aims at when the week all
 
 ```bash
 python scripts/update.py --dry-run   # fetches, then says what it would pull and reinstall
-python scripts/update.py             # fast-forwards and reinstalls; then restart the apps
+python scripts/update.py             # fast-forwards, reinstalls stale apps and refreshes packages
+python scripts/update.py --no-packages  # skip third-party skills
 ```
 
 `update.py` fast-forwards the default branch only when this checkout is on it, clean and
@@ -235,7 +236,16 @@ the installer for each installation made from this checkout that is stale, with 
 apps, interpreter and `--instance` it recorded. Run it yourself: like the installer,
 the gate refuses it inside an agent, except `--check` and `--dry-run`. Each run records
 its result in `.tinker/update.json`, which `/tinker status` and the session-start note
-read.
+read. Restart refreshed apps afterward.
+
+Even when Git is current, a manual update for an installed checkout refreshes the
+complete design and engineering bundle through `install_apps.py --skills` for the
+registered apps. Detection requires every skill in `skills-lock.json` and Impeccable
+under `~/.agents/skills`, with matching sources for the locked skills in
+`~/.agents/.skill-lock.json`. Partial or mismatched bundles are skipped. The reviewed
+pins still apply, and Impeccable fetches its current bundle. Graphify, other global
+packages and host applications stay untouched.
+Use `--dry-run` to preview. A package failure returns a nonzero exit and is recorded.
 
 The installer also schedules `update.py --check` once a day at 09:00, caught up after
 sleep or shutdown: a `git fetch` with no agent and no tokens, so a new chat says when
@@ -300,7 +310,7 @@ hosts, invoke the `tinker` skill or just say the form ("tinker status").
 | `/tinker <task>` | Routes the task to the right workflow in this chat; a question gets a direct answer with `path:line` evidence |
 | `/tinker` | Where you stand: branch, changed files, open checkpoints and up to three next steps |
 | `/tinker status` | Health (checkout behind its remote at the last update check, stale installs), install state, open checkpoints, recent retros, the eval baseline, the newest report, cost per workflow |
-| `/tinker update` | Checks whether this checkout is behind its remote and gives you the command that pulls and reinstalls |
+| `/tinker update [check]` | Previews Git, app and package updates and gives the terminal command to apply them. Use `check` for Git only |
 | `/tinker reload [path ...]` | Pulls the default branch and removes worktrees and branches proven merged; reports what it kept |
 | `/tinker remember <fact>` | Saves the fact as a knowledge candidate that every host reads |
 | `/tinker playbook <repo>` | Drafts that repository's `## Agent playbook` section for your approval |

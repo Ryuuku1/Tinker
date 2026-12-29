@@ -133,6 +133,52 @@ class UpdateTests(unittest.TestCase):
         self.assertIn("current", out)
         self.assertEqual(self.record()["status"], "current")
 
+    def skill_bundle(self, source="reviewed/skills"):
+        skills = self.home / ".agents" / "skills"
+        for name in ("sharp-edges", "impeccable"):
+            (skills / name).mkdir(parents=True)
+            (skills / name / "SKILL.md").touch()
+
+        def lock(path, repo):
+            path.write_text(json.dumps({"skills": {"sharp-edges": {"source": repo}}}), encoding="utf-8")
+        lock(self.root / "skills-lock.json", "reviewed/skills")
+        lock(skills.parent / ".skill-lock.json", source)
+
+    def test_packages_refresh_once_even_when_current(self):
+        self.skill_bundle()
+        digest = tinker_runtime.charter_digest(self.root)
+        self.install(digest=digest)
+        self.install("personal", digest=digest)
+        self.install("other", root=self.other, apps=("codex",))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            self.assertEqual(self.update(check=True)[0], 0)
+            self.assertEqual(self.update(packages=False)[0], 0)
+            code, out = self.update(dry_run=True)
+            self.assertEqual((code, self.runs), (0, []))
+            self.assertIn("--skills", out)
+            code, out = self.update()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.runs), 1)
+        self.assertTrue(self.runs[0][1].endswith("install_apps.py"))
+        self.assertEqual(self.runs[0][-3:], ["--app", "claude", "--skills"])
+
+    def test_package_from_another_source_is_left_alone(self):
+        self.skill_bundle(source="different/skills")
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            code, out = self.update()
+        self.assertEqual((code, self.runs), (0, []))
+        self.assertIn("skipping skills", out)
+
+    def test_package_failure_is_recorded(self):
+        self.skill_bundle()
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        with mock.patch.object(Path, "home", return_value=self.home):
+            code = update.update(self.root, self.home, say=lambda _: None,
+                                 run=lambda cmd, **_: subprocess.CompletedProcess(cmd, 3))
+        self.assertEqual(code, 1)
+        self.assertIn("--skills", self.record()["detail"])
+
     def test_a_failed_reinstall_is_an_error(self):
         self.install()
         self.upstream()

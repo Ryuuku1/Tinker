@@ -35,14 +35,15 @@ set), the newest report under `<root>/.tinker/reports/`, and cost per workflow f
 
 ## `update`
 
-Run `python scripts/update.py --check` from `<root>`; report it. The update runs the
-installer: the user runs `python <root>/scripts/update.py` in a terminal.
+Report `python scripts/update.py --dry-run` from `<root>` (use `--check` for
+`update check` or `update --check`). The user applies it in a terminal with
+`python <root>/scripts/update.py` (`--no-packages` skips managed skills).
 
 ## `reload [path ...]`
 
-Run `python scripts/reload.py [--dry-run] [path ...]` from `<root>` (default: the
-current one). It removes worktrees and branches only when proven merged and
-fast-forwards the default branch; report what it kept.
+Run `python scripts/reload.py [--dry-run] [--keep BRANCH] [path ...]` in `<root>`
+or `python "<root>/scripts/reload.py"` with those args elsewhere. Previews fetch
+with prune. Report kept items.
 
 ## `remember <fact>`
 
@@ -75,5 +76,4 @@ repository, or the graph refresh for a `Graph: auto` repository.
 
 ## `help`
 
-List these forms in one short block; ordinary requests, an addressed role ("Designer,
-...") and "grill me on this plan" need no command.
+List forms briefly. Tasks, roles and "grill me on this plan" need no command.

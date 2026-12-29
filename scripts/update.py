@@ -1,6 +1,6 @@
 """Update this Tinker checkout and the installations made from it, or only check whether it is behind.
 
-    python scripts/update.py [--check] [--dry-run]
+    python scripts/update.py [--check] [--dry-run] [--no-packages]
     python scripts/update.py --schedule [--every-hours N] [--dry-run]
     python scripts/update.py --unschedule [--dry-run]
 
@@ -184,7 +184,28 @@ class Lock:
 
 # ---------------------------------------------------------------- update and check
 
-def update(root, home, check=False, dry_run=False, scheduled=False, say=print, run=subprocess.run):
+def package_runs(root, home, installs, say):
+    """Refresh only the managed skills bundle, shared across instances of this checkout."""
+    apps = [app for app in tinker_runtime.HOSTS if any(app in item["apps"] for item in installs)]
+    if not apps or not same_path(home, Path.home()):
+        return []
+    lock = tinker_runtime.read_json(root / "skills-lock.json")
+    skills = lock.get("skills") if isinstance(lock, dict) else None
+    folder = Path(home) / ".agents" / "skills"
+    registry = tinker_runtime.read_json(folder.parent / ".skill-lock.json")
+    installed = registry.get("skills") if isinstance(registry, dict) else None
+    if not (isinstance(skills, dict) and skills and isinstance(installed, dict)
+            and (folder / "impeccable" / "SKILL.md").is_file()
+            and all(isinstance(entry, dict) and entry.get("source")
+                    and isinstance(installed.get(name), dict)
+                    and installed[name].get("source") == entry["source"]
+                    and (folder / name / "SKILL.md").is_file() for name, entry in skills.items())):
+        say("  skipping skills: complete Tinker bundle with matching sources not detected")
+        return []
+    return [command + ["--skills"] for command in installer_runs(installs[0], apps, home, root)]
+
+
+def update(root, home, check=False, dry_run=False, scheduled=False, say=print, run=subprocess.run, packages=True):
     """Check or update one checkout; returns the exit code."""
     root = Path(root)
 
@@ -256,11 +277,13 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
     facts.update(head=first(root, "rev-parse", "--short", "HEAD", env=env), behind=behind if dry_run else 0)
     moved = behind > 0
     plans = []
-    for found in installations(home, root):
+    installs = installations(home, root)
+    for found in installs:
         apps = found["apps"] if moved else stale_apps(found, root)
         if apps:
             plans.append((found, apps))
-    if not plans:
+    refresh = package_runs(root, home, installs, say) if packages and not scheduled else []
+    if not plans and not refresh:
         say("  no installation from this checkout needs a reinstall" if moved
             else "  every installation from this checkout is current")
         if not dry_run:
@@ -279,12 +302,23 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
             done = run(command, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
             if done.returncode != 0:
                 failed.append(f"{label} (installer exit {done.returncode})")
-    if dry_run:
-        return 0
     if failed:
         return stop("error", f"reinstall failed: {'; '.join(failed)}", facts)
+    for command in refresh:
+        say(f"  {'would refresh' if dry_run else 'refreshing'} packages: {subprocess.list2cmdline(command)}")
+        if dry_run:
+            continue
+        try:
+            done = run(command, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except OSError as exc:
+            return stop("error", f"package refresh failed for {command[-1]}: {exc}", facts)
+        if done.returncode:
+            return stop("error", f"package refresh failed for {command[-1]} (exit {done.returncode})", facts)
+    if dry_run:
+        return 0
     say("  next: start a new chat (restart Codex and Antigravity, and trust the hooks in Codex)")
-    save_record(root, {"status": "updated", "detail": f"updated to {facts['head']} and reinstalled", **facts}, scheduled)
+    detail = f"updated to {facts['head']}" + (" and reinstalled" if plans else "")
+    save_record(root, {"status": "updated", "detail": detail + ("; refreshed packages" if refresh else ""), **facts}, scheduled)
     return 0
 
 
@@ -422,6 +456,7 @@ def main(argv=None):
     action.add_argument("--schedule", action="store_true", help="register the daily check (Windows Task Scheduler)")
     action.add_argument("--unschedule", action="store_true", help="remove this checkout's scheduled check")
     parser.add_argument("--dry-run", action="store_true", help="fetch, then say what would happen; record nothing")
+    parser.add_argument("--no-packages", action="store_true", help="skip the installed Tinker skills bundle")
     parser.add_argument("--every-hours", type=hours, default=24, help="with --schedule: 24 (daily, the default) or 1-23")
     parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--home", default=str(Path.home()), help="user home whose installations are refreshed (tests)")
@@ -433,7 +468,8 @@ def main(argv=None):
         if not lock.held:
             print("Tinker update: another update of this checkout is running; skipped.")
             return 0
-        return update(ROOT, args.home, check=args.check, dry_run=args.dry_run, scheduled=args.scheduled)
+        return update(ROOT, args.home, check=args.check, dry_run=args.dry_run, scheduled=args.scheduled,
+                      packages=not args.no_packages)
 
 
 if __name__ == "__main__":
