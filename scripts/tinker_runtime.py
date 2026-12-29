@@ -196,24 +196,87 @@ def front_matter(path):
 
 # ---------------------------------------------------------------- repositories
 
+GIT_METADATA_LIMIT = 128 * 1024
+GIT_SYMBOLIC_HEAD = re.compile(rb"ref:[ \t]*(refs/[^\s]+)")
+
+
+def git_metadata_line(path):
+    """Read one bounded line of Git metadata, not arbitrary files or devices."""
+    try:
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(GIT_METADATA_LIMIT + 1)
+    except OSError:
+        return None
+    line = data.rstrip(b"\r\n")
+    if len(data) > GIT_METADATA_LIMIT or not line or any(c in line for c in (b"\x00", b"\r", b"\n")):
+        return None
+    return line
+
+
+def git_common_dir(gitdir):
+    """An ordinary Git directory holds its own objects and refs; linked worktrees share them."""
+    marker = gitdir / "commondir"
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return gitdir
+    except OSError:
+        return None
+    line = git_metadata_line(marker)
+    try:
+        return (gitdir / os.fsdecode(line)).resolve(strict=True) if line else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def git_head(gitdir):
+    head = gitdir / "HEAD"
+    try:  # Older repositories can use a symlink to a branch as a symbolic HEAD.
+        if head.is_symlink():
+            ref = os.fsencode(os.readlink(head))
+            if ref.startswith(b"refs/"):
+                return b"ref: " + ref
+    except OSError:
+        return None
+    return git_metadata_line(head)
+
+
+def is_git_directory(gitdir):
+    if not gitdir.is_dir():
+        return False
+    head = git_head(gitdir)
+    if not head or not (GIT_SYMBOLIC_HEAD.fullmatch(head) or re.fullmatch(rb"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", head)):
+        return False
+    common = git_common_dir(gitdir)
+    return bool(common and (common / "objects").is_dir() and (common / "refs").is_dir())
+
+
 def git_location(start):
     """(checkout top, git dir) for the checkout containing start, read from disk without git."""
     try:
-        path = Path(start).resolve()
-    except (OSError, ValueError):
-        return None
-    for top in [path, *path.parents][:64]:
-        dot = top / ".git"
-        if dot.is_dir():
-            return top, dot
-        if dot.is_file():
-            try:
-                line = dot.read_text(encoding="utf-8").strip()
-            except OSError:
-                return None
-            if line.startswith("gitdir:"):
-                return top, (top / line[7:].strip()).resolve()
+        path = Path(start).resolve(strict=True)
+        if not path.is_dir():
             return None
+        for top in [path, *path.parents][:64]:
+            dot = top / ".git"
+            try:
+                dot.lstat()
+            except FileNotFoundError:
+                continue
+            if dot.is_dir():
+                if is_git_directory(dot):
+                    return top, dot
+                continue  # As in Git, an unrelated directory named .git does not end discovery.
+            line = git_metadata_line(dot)
+            if not line or not line.startswith(b"gitdir: ") or not line[8:]:
+                return None
+            gitdir = (top / os.fsdecode(line[8:])).resolve(strict=True)
+            # A damaged gitfile (e.g. a stale worktree or submodule pointer) must not use a parent checkout.
+            return (top, gitdir) if is_git_directory(gitdir) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
     return None
 
 
@@ -222,9 +285,10 @@ def primary_checkout(start):
     if not location:
         return None
     top, gitdir = location
-    common = gitdir / "commondir"
-    if common.is_file():
-        shared = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+    shared = git_common_dir(gitdir)
+    if shared is None:
+        return None
+    if shared != gitdir:
         return shared.parent if shared.name == ".git" else shared
     return top
 
@@ -233,11 +297,13 @@ def current_branch(start):
     location = git_location(start)
     if not location:
         return None
+    head = git_head(location[1])
+    ref = GIT_SYMBOLIC_HEAD.fullmatch(head) if head else None
+    branch = ref[1].removeprefix(b"refs/heads/") if ref and ref[1].startswith(b"refs/heads/") else None
     try:
-        head = (location[1] / "HEAD").read_text(encoding="utf-8").strip()
-    except OSError:
+        return branch.decode("utf-8") if branch else None
+    except UnicodeError:
         return None
-    return head[16:] if head.startswith("ref: refs/heads/") else None
 
 
 def repo_key(project):
@@ -1325,6 +1391,8 @@ def repository_lines(root, cwd):
     if not root or not location:
         return lines
     primary = primary_checkout(cwd)
+    if not primary:
+        return lines
     notes = knowledge_index(root, primary)
     lines.append(f"Knowledge folder for this repository: .tinker/knowledge/{repo_key(primary)}/ under the root "
                  "(write notes only there).")
@@ -1463,36 +1531,53 @@ class Output:
 
 # ---------------------------------------------------------------- test logs and output trimming
 
+# Match colorized runner output without altering the retained evidence.
+ANSI_STYLE = re.compile(r"\x1b\[[0-9;:]*m")
 NOISE = re.compile(r"(?i)(:\s*warning(\s+[A-Za-z0-9]+)?:\s*|^\s*warning(\s+[A-Za-z0-9]+)?:\s*|\bwarning\s+(CS|TS)\d+:"
-                   r"|^\s*(Passed|PASS)\s+|[✓√]\s+|\bPASSED\b|^\s*Skipped\s+|\bSKIPPED\b"
+                   r"|^\s*(?:Passed|PASS|Skipped|[✓√✔﹣]|ok\s+\d+)\s+|^\s*\S+::.*\s(?:PASSED|SKIPPED)(?:\s+\(.*\))?"
+                   r"(?:\s+\[\s*\d+%\])?\s*$"
                    r"|^\s*(Time Elapsed|Build started|Total time:))")
 FAILURE = re.compile(r"(?i)(Failed\s+[\w.]+|^\s*FAIL\s+|●|AssertionError|Expected:|Received:|Stack\s*Trace:"
                      r"|^\s*at\s+[\w.<>$]+\(.*\)|:\s*error(\s+[A-Za-z0-9_-]+)?:\s*|:\s*error\[[A-Za-z0-9]+\]:"
                      r"|^\s*error(\s+[A-Za-z0-9_-]+)?:\s*|^\s*error\[[A-Za-z0-9]+\]:|ERROR:|\bFAILED\b"
                      r"|^(FAIL|ERROR): |^Traceback \(most recent call last\):|^=+ (FAILURES|ERRORS) =+$)")
-COUNTED = re.compile(r"(?i)(Failed\s+[\w.]+|^\s*FAIL\s+|●|:\s*error|^\s*error|^ERROR:|^FAIL:)")
-SUMMARY = re.compile(r"(?i)(Total tests:|^\s*Failed:\s*\d+|^\s*Passed!|^\s*Failed!|Tests:.*\b(failed|passed)\b"
-                     r"|FAILED\s+\(|^Ran \d+ tests? in|^OK(\s+\(|$)|^=+ .*\b(passed|failed|error)s?\b.* =+$"
-                     r"|\b\d+ (passed|failed)\b|Build (succeeded|FAILED)|\d+ Error\(s\)|\d+ Warning\(s\))")
+# Explicit aborts and error headers are actionable even if they mention a pass, skip or warning.
+CRITICAL_FAILURE = re.compile(r"^\s*(?:ERROR(?:\s|:|$)|✖\s+"
+                              r"|(?i:error:|test (?:run|session) (?:aborted|cancell?ed)\b|not ok \d+\b|bail out!))")
+COUNTED = re.compile(r"(?i)(Failed\s+[\w.]+|^\s*FAIL(?:ED)?\s+|●|:\s*error|^\s*error|^ERROR:|^FAIL:"
+                     r"|^\s*test .+ \.\.\. FAILED\s*$)")
+COUNT_TALLY = r"\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?|warnings?|interrupted|did not run)"
+SUMMARY = re.compile(
+    r"(?i)^\s*(?:Total tests:|Failed:\s*\d+|Passed!|Failed!|(?:Test Suites|Tests):.*\b\d+\b"
+    r"|(?:Test Files|Tests)\s+\d+\s+(?:passed|failed|skipped)\b|Tests Passed:\s*\d+\b|FAILED\s+\("
+    r"|Ran \d+ tests? in|OK(\s+\(|$)|test result:\s+|Build (?:succeeded|FAILED)\b|\d+ (?:Error|Warning)\(s\)\s*$"
+    r"|(?:\[(?:INFO|ERROR)\]\s+)?Tests run:\s*\d+\b|(?:\?|ok)\s+.*\[no test(?:s to run| files)\]\s*$"
+    r"|[ℹ#]\s+(?:tests|suites|pass|fail|cancell?ed|skipped|todo)\s+\d+\s*$"
+    r"|No (?:tests?(?: files)? found|test is available|test matches the given testcase filter)\b"
+    rf"|(?:=+\s*)?(?:no tests ran|{COUNT_TALLY})(?:, {COUNT_TALLY})*"
+    r"(?: in [0-9.]+s(?: \([^)]*\))?| \([^)]*\))?\s*(?:=+\s*)?$)"
+)
 
 
 def summarize(lines, max_lines=50, tail=20):
-    """Failure blocks (at most max_lines lines) and every summary line, then what was dropped; with no failure
-    marker, the last `tail` meaningful lines (none when tail is 0, for a caller that adds its own tail)."""
+    """Failure blocks (at most max_lines lines) and every recognized summary line, then what was dropped;
+    with no markers, optionally show the last `tail` meaningful lines without implying a test result."""
     kept, summaries = [], []
     capturing, blanks, failures, dropped = False, 0, 0, 0
     for line in lines:
-        if SUMMARY.search(line):
+        plain = ANSI_STYLE.sub("", line)
+        if SUMMARY.search(plain):
             summaries.append(line)
             capturing = False
             continue
-        if NOISE.search(line):
+        critical = CRITICAL_FAILURE.search(plain)
+        if not critical and NOISE.search(plain):
             dropped += 1
             continue
-        if FAILURE.search(line):
+        if critical or FAILURE.search(plain):
             capturing, blanks = True, 0
-            failures += bool(COUNTED.search(line))
-        elif capturing and not line.strip():
+            failures += bool(critical or COUNTED.search(plain))
+        elif capturing and not plain.strip():
             blanks += 1
             if blanks > 2:
                 capturing = False
@@ -1508,14 +1593,12 @@ def summarize(lines, max_lines=50, tail=20):
         else:
             dropped += 1
     if not kept and not summaries:
-        clean = [line for line in lines if line.strip() and not NOISE.search(line)]
-        if not clean:
-            return "No test or compiler failures detected (no output besides passes, skips and warnings)."
-        if tail <= 0:
-            return "[filter: no failure markers found]"
-        tail = clean[-tail:]
-        return "\n".join(["--- no failure markers found; last lines ---", *tail,
-                          f"[filter: showed the last {len(tail)} of {len(lines)} lines]"])
+        clean = [line for line in lines if (plain := ANSI_STYLE.sub("", line)).strip() and not NOISE.search(plain)]
+        unverified = "[filter: no failure markers or runner summary found; test execution is unverified]"
+        if not clean or tail <= 0:
+            return f"{unverified}\n[filter: showed 0 of {len(lines)} lines in the summary]"
+        return "\n".join(["--- no failure markers found; last lines ---", *clean[-tail:], unverified,
+                          f"[filter: showed the last {min(len(clean), tail)} of {len(lines)} lines]"])
     out = kept + (["--- summary ---", *summaries] if summaries else [])
     out.append(f"[filter: {failures} failure marker(s); kept {len(kept)} block line(s) and {len(summaries)} summary "
                f"line(s); dropped {dropped} of {len(lines)} lines (passes, skips, warnings, context"

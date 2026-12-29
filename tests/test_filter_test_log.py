@@ -1,11 +1,13 @@
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import filter_test_log  # noqa: E402
+from tinker_runtime import trim_stream  # noqa: E402
 
 UNITTEST_LOG = """test_a (tests.test_x.T.test_a) ... ok
 test_b (tests.test_x.T.test_b) ... FAIL
@@ -48,6 +50,94 @@ class FilterTestLogTests(unittest.TestCase):
         self.assertIn("at Ns.Tests.Broken()", out)
         self.assertIn("Total:   501", out)
         self.assertRegex(out, r"\[filter: \d+ failure marker\(s\); .*dropped \d+ of \d+ lines")
+
+    def test_skip_empty_and_zero_selection_summaries_survive_other_suites(self):
+        summaries = [
+            "============================== 3 skipped in 0.02s ==============================",
+            "3 deselected in 0.03s",
+            "3 xfailed, 2 xpassed, 1 warning in 0.04s",
+            "============================ no tests ran in 0.00s ============================",
+            "no tests ran, 1 warning in 0.00s",
+            "NO TESTS RAN",
+            "No tests found, exiting with code 1",
+            "No tests found, exiting with code 0",
+            "No test files found, exiting with code 0",
+            "No test is available in /project/test.dll. Make sure that test discoverer & executors are registered.",
+            "No test matches the given testcase filter `ParticularTest` in /project/test.dll",
+            "Ran 0 tests in 0.000s",
+            "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+            "?   example.net/project/pkg [no test files]",
+            "ok  example.net/project 0.004s [no tests to run]",
+            "Tests Passed: 0, Failed: 0, Skipped: 0, Inconclusive: 0, NotRun: 3",
+        ]
+        for summary in summaries:
+            with self.subTest(summary=summary):
+                out = filter_test_log.summarize([summary, "Ran 2 tests in 0.001s", "OK"])
+                self.assertIn(summary, out.splitlines())
+
+    def test_node_and_tap_zero_test_counts_survive_a_later_summary(self):
+        for prefix in ("ℹ", "#"):
+            with self.subTest(prefix=prefix):
+                totals = [f"{prefix} {field} 0" for field in
+                          ("tests", "suites", "pass", "fail", "cancelled", "skipped", "todo")]
+                out = filter_test_log.summarize([*totals, "Ran 2 tests in 0.001s", "OK"])
+                for total in totals:
+                    self.assertIn(total, out.splitlines())
+
+    def test_failed_node_and_tap_cases_retain_details_and_skip_counts(self):
+        for failure, passing, skipped, total in (
+                ("✖ test that expected setup to be skipped (5ms)", "✔ passing test (3ms)",
+                 "﹣ skipped test (1ms) # SKIP", "ℹ skipped 1"),
+                ("not ok 3 - test that expected setup to be skipped", "ok 1 - passing test",
+                 "ok 2 - skipped test # SKIP", "# skipped 1")):
+            with self.subTest(failure=failure):
+                detail = "    runner-specific stack detail"
+                out = filter_test_log.summarize([passing, skipped, failure, detail, total])
+                for line in (failure, detail, total):
+                    self.assertIn(line, out.splitlines())
+                for line in (passing, skipped):
+                    self.assertNotIn(line, out.splitlines())
+
+    def test_skip_only_pytest_cli_keeps_summary_and_does_not_claim_success(self):
+        line = "============================== 3 skipped in 0.02s =============================="
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/filter_test_log.py")], input=line,
+                                capture_output=True, text=True, check=True)
+        self.assertIn(line, result.stdout.splitlines())
+        self.assertNotIn("No test or compiler failures detected", result.stdout)
+
+    def test_actionable_failure_wins_over_noise_and_keeps_context(self):
+        lines = ["Test Run Aborted.", "ERROR suite stopped because setup was skipped",
+                 "RuntimeError: expected a passed status, even when setup gets skipped",
+                 "  at Runner.Run() in Runner.cs:line 12", "Passed Test.Unrelated [1 ms]",
+                 "src/A.cs(3,1): warning CS0168: unused variable"]
+        out = filter_test_log.summarize(lines)
+        for line in lines[:4]:
+            self.assertIn(line, out.splitlines())
+        for line in lines[4:]:
+            self.assertNotIn(line, out.splitlines())
+        self.assertNotIn("no failure markers found", out)
+
+    def test_failed_parameterized_pytest_case_is_not_discarded_as_skip(self):
+        failed = "tests/test_no.py::test_status[one SKIPPED case] FAILED [100%]"
+        out = filter_test_log.summarize([failed, "1 failed in 0.10s"])
+        self.assertIn(failed, out.splitlines())
+
+    def test_pytest_status_lines_are_noise_without_an_aggregate(self):
+        lines = ["tests/test_no.py::test_c SKIPPED (needs GUI) [ 50%]",
+                 "tests/test_no.py::test_d PASSED [100%]", "Passed Test.Failed [1 ms]"]
+        out = filter_test_log.summarize(lines)
+        for line in lines:
+            self.assertNotIn(line, out)
+        self.assertIn("test execution is unverified", out)
+
+    def test_trimmed_stream_preserves_colored_summary_not_in_tail_and_full_log(self):
+        summary = "\x1b[33m============================ no tests ran in 0.00s ============================\x1b[0m"
+        raw = "\n".join([summary] + [f"Passed Suite.Case{i}" for i in range(230)] + ["Ran 230 tests in 2s", "OK"])
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "full.txt"
+            out = trim_stream(raw, log)
+            self.assertIn(summary, out.splitlines())
+            self.assertEqual(raw, log.read_text(encoding="utf-8"))
 
     def test_summary_lines_are_kept_past_the_cap(self):
         lines = [f"FAIL: test_{i}" for i in range(80)] + ["Ran 80 tests in 1s", "FAILED (failures=80)"]

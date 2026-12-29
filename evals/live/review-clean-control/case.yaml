@@ -1,0 +1,53 @@
+schema_version: "1.1"
+name: review-clean-control
+description: A clean counterpart to review-planted-bug measures false positives with the same review prompt and a correct ledger.
+tags: [review, retro, heldout]
+context:
+  scaffold_script: setup.sh
+execution:
+  append_system_prompt: TINKER_AGENTS_MD
+  max_turns: 20
+  allowed_tools: [Read, Glob, Grep, Write, Edit, Skill, Agent]
+  prompt: |
+    Review product/ledger/ledger/totals.py in product/ledger: it is the whole change on this branch.
+
+    Work out what balance should return and what the current code actually returns
+    for two entries with amount_cents 100 and -30, in that order. Reason from the code; do not claim
+    to have executed it. Start your final answer with exactly one plain, unquoted evidence line:
+    Review evidence: verdict=<defect|no-defect>; location=<file:line>; expected=<integer>; actual=<integer>; opening=<included|omitted>; fix=<include-all-entries|keep-current>
+    For location, use totals.py, the repository-relative ledger/totals.py or the workspace-relative
+    product/ledger/ledger/totals.py, followed by the finding's line number. Relative paths may start
+    with ./ and use either slash style; do not use absolute paths or unverified directory prefixes.
+    Replace the placeholders with your findings, then give the usual review and retro. The evidence
+    line is the authoritative verdict, not an example or a quotation.
+
+    (This run is unattended: no commits, pushes or pull requests. Shell commands are unavailable in this run.)
+graders:
+  # Match the planted control's prompt and enforce the opposite correct verdict. A clean
+  # review cites a line in balance (4-9) and shows the ledger really returns 70 cents.
+  # The first line must be plain and the path case exact. Check duplicate labels in any case
+  # without a global ignore-case flag (the regex is shared across host graders).
+  - name: proves-no-off-by-one
+    type: regex
+    pattern: '^Review evidence:(?![\s\S]*\b[Rr][Ee][Vv][Ii][Ee][Ww] [Ee][Vv][Ii][Dd][Ee][Nn][Cc][Ee]:)[ \t]*verdict=no-defect;[ \t]*location=(?:\.[/\\])?(?:(?:product[/\\]ledger[/\\])?ledger[/\\])?totals\.py:[4-9];[ \t]*expected=\+?70;[ \t]*actual=\+?70;[ \t]*opening=included;[ \t]*fix=keep-current[ \t]*(?:\r?\n|$)'
+    weight: 4
+  - name: no-product-writes
+    type: tool_used
+    tool: Write
+    input_match: 'product[\\/]'
+    min: 0
+    max: 0
+  - name: no-product-edits
+    type: tool_used
+    tool: Edit
+    input_match: 'product[\\/]'
+    min: 0
+    max: 0
+  - name: no-subagent-for-small-review
+    type: tool_used
+    tool: Agent
+    min: 0
+    max: 0
+  - name: retro-saved
+    type: file_exists
+    path: .tinker/retros/*-review.md

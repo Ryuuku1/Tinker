@@ -1,11 +1,13 @@
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -86,7 +88,7 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(run(self.work, "rev-parse", "main"), run(self.work, "rev-parse", "origin/main"))
         self.assertTrue((self.work / "feat-a.txt").exists())
 
-    def test_squash_merged_branch_is_detected_through_cherry_and_deleted(self):
+    def test_squash_merged_branch_is_detected_through_cherry_but_retained_without_ancestry(self):
         run(self.work, "branch", "feat-sq")
         folder = self.base / "wt-sq"
         run(self.work, "worktree", "add", "-q", str(folder), "feat-sq")
@@ -97,8 +99,158 @@ class ReloadTests(unittest.TestCase):
         run(self.other, "push", "-q", "origin", "main")
         code, out = self.reload()
         self.assertEqual(code, 0, out)
-        self.assertFalse(self.branch_exists("feat-sq"), out)
+        self.assertTrue(self.branch_exists("feat-sq"), out)
         self.assertIn("git cherry", out)
+        self.assertIn("kept branch feat-sq", out)
+
+    def test_branch_advanced_after_ancestry_proof_is_not_deleted(self):
+        run(self.work, "checkout", "-q", "-b", "completed")
+        commit_file(self.work, "completed.txt", "already upstream\n", "completed work")
+        original_tip = run(self.work, "rev-parse", "HEAD")
+        run(self.work, "push", "-q", "origin", "completed:main")
+        run(self.work, "checkout", "-q", "-b", "keep-updating")
+        commit_file(self.work, "new.txt", "not yet merged\n", "fresh work")
+        newer_tip = run(self.work, "rev-parse", "HEAD")
+        run(self.work, "checkout", "-q", "main")
+        ref = "refs/heads/completed"
+        real_git = reload.git
+        attempted_deletes = []
+
+        def advance_during_proof(cwd, *args):
+            if args[:2] in {("branch", "-d"), ("branch", "-D")}:
+                # Do not let the pre-fix test actually delete a branch.
+                attempted_deletes.append(args)
+                return False, [], "synthetic native refusal"
+            result = real_git(cwd, *args)
+            if args[:2] == ("reflog", "show") and args[-1] == ref:
+                advanced = real_git(cwd, "update-ref", ref, newer_tip, original_tip)
+                self.assertTrue(advanced[0], advanced[2])
+            return result
+
+        with mock.patch.object(reload, "git", side_effect=advance_during_proof):
+            code, out = self.reload()
+        self.assertFalse(attempted_deletes, attempted_deletes)
+        self.assertEqual(code, 0, out)
+        self.assertIn("tip changed", out)
+        self.assertEqual(run(self.work, "rev-parse", ref), newer_tip)
+
+    def test_native_deletion_only_uses_the_fetched_default_for_ancestry(self):
+        run(self.work, "checkout", "-q", "-b", "completed")
+        commit_file(self.work, "completed.txt", "already upstream\n", "completed work")
+        run(self.work, "push", "-q", "origin", "completed:main")
+        run(self.work, "branch", "nondefault")
+        run(self.work, "branch", "--set-upstream-to=nondefault", "completed")
+        run(self.work, "checkout", "-q", "main")
+        for args in (("--dry-run",), ()):
+            with self.subTest(args=args):
+                code, out = self.reload(*args)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("would delete branch completed", out)
+                self.assertIn("kept branch completed: Git would check a different branch", out)
+                self.assertTrue(self.branch_exists("completed"))
+
+    def test_checkout_created_after_final_check_is_protected_by_native_git(self):
+        run(self.work, "checkout", "-q", "-b", "completed")
+        commit_file(self.work, "completed.txt", "already upstream\n", "completed work")
+        run(self.work, "push", "-q", "origin", "completed:main")
+        run(self.work, "checkout", "-q", "main")
+        new_checkout = self.base / "new checkout"
+        real_git = reload.git
+        attempted_deletes = []
+
+        def checkout_concurrently(cwd, *args):
+            if args[:2] in {("branch", "-d"), ("branch", "-D")}:
+                attempted_deletes.append(args)
+                self.assertEqual(args, ("branch", "-d", "--", "completed"))
+                run(self.work, "worktree", "add", "-q", str(new_checkout), "completed")
+            return real_git(cwd, *args)
+
+        with mock.patch.object(reload, "git", side_effect=checkout_concurrently):
+            code, out = self.reload()
+        self.assertEqual(attempted_deletes, [("branch", "-d", "--", "completed")])
+        self.assertEqual(code, 1, out)
+        self.assertIn("Git refused non-forced deletion", out)
+        self.assertTrue(self.branch_exists("completed"))
+        self.assertEqual((new_checkout / "completed.txt").read_text(encoding="utf-8"), "already upstream\n")
+
+    def test_patch_equivalence_does_not_prove_a_branch_with_unique_merge_work(self):
+        run(self.work, "checkout", "-q", "-b", "side")
+        commit_file(self.work, "side.txt", "side\n", "side change")
+        side = run(self.work, "rev-parse", "HEAD")
+        folder = self.base / "wt-merge"
+        run(self.work, "worktree", "add", "-q", "-b", "integration", str(folder), "main")
+        commit_file(folder, "feature.txt", "feature\n", "feature change")
+        feature = run(folder, "rev-parse", "HEAD")
+        run(folder, "merge", "--no-ff", "--no-commit", "side")
+        commit_file(folder, "integration.txt", "merge-specific work\n", "integrate side and feature")
+        tip = run(folder, "rev-parse", "HEAD")
+
+        run(self.work, "checkout", "-q", "main")
+        # Replay both individual changes in a different order, without the work done during the merge.
+        run(self.work, "cherry-pick", feature, side)
+        run(self.work, "push", "-q", "origin", "main")
+        base = "refs/remotes/origin/main"
+        cherry = run(self.work, "cherry", base, tip).splitlines()
+        self.assertTrue(cherry)
+        self.assertTrue(all(line.startswith("- ") for line in cherry), cherry)
+        self.assertIn("integration.txt", run(self.work, "ls-tree", "--name-only", tip))
+        self.assertNotIn("integration.txt", run(self.work, "ls-tree", "--name-only", base))
+
+        self.assertIsNone(reload.proven_merged(self.work, "integration", base, lambda *_: None))
+        self.assertIn("pull request", reload.proven_merged(self.work, "integration", base, lambda *_: {tip}))
+        self.assertIn("ancestor", reload.proven_merged(self.work, "integration", tip, lambda *_: None))
+        code, out = self.reload("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kept worktree", out)
+        self.assertIn("not proven merged", out)
+        self.assertNotIn("would remove worktree", out)
+        self.assertNotIn("would delete branch integration", out)
+        self.assertEqual(run(folder, "rev-parse", "HEAD"), tip)
+        self.assertEqual((folder / "integration.txt").read_text(encoding="utf-8"), "merge-specific work\n")
+
+    def test_patch_equivalence_requires_exact_content_not_just_whitespace_insensitive_match(self):
+        run(self.work, "checkout", "-q", "-b", "indent")
+        commit_file(self.work, "summary.py", "for i in [1, 2]:\n    print(i)\n    print('summary')\n", "per-item summary")
+        run(self.work, "checkout", "-q", "main")
+        commit_file(self.work, "summary.py", "for i in [1, 2]:\n    print(i)\nprint('summary')\n", "one overall summary")
+        self.assertTrue(run(self.work, "cherry", "main", "indent").startswith("- "))
+        self.assertIsNone(reload.proven_merged(self.work, "indent", "main", lambda *_: None))
+
+    def test_patch_equivalence_requires_both_rename_endpoints_to_match(self):
+        run(self.work, "checkout", "-q", "-b", "renamed")
+        run(self.work, "mv", "a.txt", "a renamed.txt")
+        run(self.work, "commit", "-q", "-m", "rename a.txt")
+        run(self.work, "checkout", "-q", "main")
+        run(self.work, "cherry-pick", "-x", "renamed")
+        self.assertIn("git cherry", reload.proven_merged(self.work, "renamed", "main", lambda *_: None))
+        commit_file(self.work, "a.txt", "one\n", "reintroduce original file")
+        self.assertTrue(run(self.work, "cherry", "main", "renamed").startswith("- "))
+        self.assertIsNone(reload.proven_merged(self.work, "renamed", "main", lambda *_: None))
+
+    def test_patch_equivalence_requires_deleted_paths_to_stay_absent(self):
+        run(self.work, "checkout", "-q", "-b", "removed")
+        run(self.work, "rm", "a.txt")
+        run(self.work, "commit", "-q", "-m", "remove a.txt")
+        run(self.work, "checkout", "-q", "main")
+        run(self.work, "cherry-pick", "-x", "removed")
+        self.assertIn("git cherry", reload.proven_merged(self.work, "removed", "main", lambda *_: None))
+        commit_file(self.work, "a.txt", "one\n", "restore removed file")
+        self.assertTrue(run(self.work, "cherry", "main", "removed").startswith("- "))
+        self.assertIsNone(reload.proven_merged(self.work, "removed", "main", lambda *_: None))
+
+    def test_patch_equivalence_requires_file_mode_to_match(self):
+        # Stage a mode explicitly so this exercises the Git tree on Windows as well.
+        run(self.work, "config", "core.filemode", "false")
+        run(self.work, "checkout", "-q", "-b", "executable")
+        run(self.work, "update-index", "--chmod=+x", "a.txt")
+        run(self.work, "commit", "-q", "-m", "make a.txt executable")
+        run(self.work, "checkout", "-q", "main")
+        run(self.work, "cherry-pick", "-x", "executable")
+        self.assertIn("git cherry", reload.proven_merged(self.work, "executable", "main", lambda *_: None))
+        run(self.work, "update-index", "--chmod=-x", "a.txt")
+        run(self.work, "commit", "-q", "-m", "restore a.txt mode")
+        self.assertTrue(run(self.work, "cherry", "main", "executable").startswith("- "))
+        self.assertIsNone(reload.proven_merged(self.work, "executable", "main", lambda *_: None))
 
     def test_unmerged_branch_and_its_worktree_are_kept(self):
         folder = self.base / "wt-wip"
@@ -172,6 +324,35 @@ class ReloadTests(unittest.TestCase):
         self.assertIn("would delete branch feat-a", out)
         self.assertIn("would fast-forward main", out)
 
+    def test_dry_run_does_not_plan_deletions_requiring_an_impossible_fast_forward(self):
+        run(self.work, "checkout", "-q", "-b", "completed")
+        commit_file(self.work, "completed.txt", "already upstream\n", "completed work")
+        run(self.work, "push", "-q", "origin", "completed:main")
+        run(self.work, "checkout", "-q", "main")
+        commit_file(self.work, "local.txt", "not on origin\n", "unpublished local main work")
+        code, out = self.reload("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("main not fast-forwarded: the local branch is not an ancestor", out)
+        self.assertNotIn("would fast-forward main", out)
+        self.assertNotIn("would delete branch completed", out)
+        self.assertTrue(self.branch_exists("completed"))
+
+    def test_dry_run_does_not_plan_a_switch_to_a_retained_default_worktree(self):
+        run(self.work, "checkout", "-q", "-b", "completed")
+        commit_file(self.work, "completed.txt", "already upstream\n", "completed work")
+        run(self.work, "push", "-q", "origin", "completed:main")
+        default_checkout = self.base / "locked default"
+        run(self.work, "worktree", "add", "-q", str(default_checkout), "main")
+        run(self.work, "worktree", "lock", str(default_checkout))
+        code, out = self.reload("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("main checkout stays on completed: main is checked out in a retained worktree", out)
+        self.assertNotIn("would switch", out)
+        self.assertNotIn("would fast-forward main", out)
+        self.assertNotIn("would delete branch completed", out)
+        self.assertTrue(default_checkout.exists())
+        self.assertTrue(self.branch_exists("completed"))
+
     def test_default_branch_is_fast_forwarded(self):
         commit_file(self.other, "b.txt", "new\n", "advance origin")
         run(self.other, "push", "-q", "origin", "main")
@@ -205,12 +386,46 @@ class ReloadTests(unittest.TestCase):
         commit_file(self.work, "pr.txt", "x\n", "pr work")
         tip = run(self.work, "rev-parse", "pr")
         base = "refs/remotes/origin/main"
-        self.assertIn("pull request", reload.proven_merged(self.work, "pr", base, lambda root, branch: {tip}))
-        self.assertIsNone(reload.proven_merged(self.work, "pr", base, lambda root, branch: {"0" * 40}))
-        self.assertIsNone(reload.proven_merged(self.work, "pr", base, lambda root, branch: None))
+        self.assertIn("pull request", reload.proven_merged(self.work, "pr", base, lambda *args: {tip}))
+        self.assertIsNone(reload.proven_merged(self.work, "pr", base, lambda *args: {"0" * 40}))
+        self.assertIsNone(reload.proven_merged(self.work, "pr", base, lambda *args: None))
+
+    def test_gh_requires_a_merge_to_the_default_branch_of_the_origin(self):
+        tip = "a" * 40
+        merge = {"oid": "b" * 40}
+        base = "refs/remotes/origin/release/main"
+        origin = "git@github.com:Owner/Project.git"
+        responses = [
+            ({"baseRefName": "staging", "state": "MERGED", "headRefOid": tip, "mergeCommit": merge}, True, set()),
+            ({"baseRefName": "release/main", "state": "OPEN", "headRefOid": tip, "mergeCommit": merge}, True, set()),
+            ({"baseRefName": "release/main", "state": "MERGED", "headRefOid": tip, "mergeCommit": None}, True, set()),
+            ({"baseRefName": "release/main", "state": "MERGED", "headRefOid": tip, "mergeCommit": merge}, False, set()),
+            ({"baseRefName": "release/main", "state": "MERGED", "headRefOid": tip, "mergeCommit": merge}, True, {tip}),
+        ]
+        with mock.patch.object(reload, "first", return_value=origin), mock.patch.object(reload.shutil, "which", return_value="gh"):
+            for response, reachable, expected in responses:
+                with self.subTest(response=response, reachable=reachable), mock.patch.object(reload.subprocess, "run") as gh, \
+                        mock.patch.object(reload, "git", return_value=(reachable, [], "")) as git:
+                    gh.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps([response]))
+                    heads = reload.merged_pull_request_heads(self.work, "feature", base)
+                    self.assertEqual(heads, expected)
+                    args = gh.call_args.args[0]
+                    self.assertEqual(args[args.index("--repo") + 1], "github.com/Owner/Project")
+                    self.assertEqual(args[args.index("--base") + 1], "release/main")
+                    if response == responses[-1][0]:
+                        git.assert_called_once_with(self.work, "merge-base", "--is-ancestor", merge["oid"], base)
+                    else:
+                        git.assert_not_called()
+
+    def test_gh_never_uses_an_origin_on_a_lookalike_host(self):
+        for origin in ("https://notgithub.com/Owner/Project.git", "https://github.com@wrong.example/Owner/Project"):
+            with self.subTest(origin=origin), mock.patch.object(reload, "first", return_value=origin), \
+                    mock.patch.object(reload.shutil, "which", return_value="gh"), mock.patch.object(reload.subprocess, "run") as gh:
+                self.assertIsNone(reload.merged_pull_request_heads(self.work, "feature", "refs/remotes/origin/main"))
+                gh.assert_not_called()
 
     def test_gh_is_not_asked_when_origin_is_not_github(self):
-        self.assertIsNone(reload.merged_pull_request_heads(self.work, "anything"))
+        self.assertIsNone(reload.merged_pull_request_heads(self.work, "anything", "refs/remotes/origin/main"))
 
 
 if __name__ == "__main__":

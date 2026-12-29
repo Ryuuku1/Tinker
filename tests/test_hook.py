@@ -29,6 +29,12 @@ def load_module():
     return module
 
 
+def git_metadata(directory, head=b"ref: refs/heads/main\n"):
+    (directory / "objects").mkdir(parents=True)
+    (directory / "refs").mkdir()
+    (directory / "HEAD").write_bytes(head)
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -39,7 +45,7 @@ class Fixture(unittest.TestCase):
         (self.root / ".tinker" / "tasks").mkdir(parents=True)
         (self.root / "roles").mkdir()
         (self.root / "roles" / "reviewer.md").write_text("---\ndescription: r\naccess: read\n---\n", encoding="utf-8")
-        (self.repo / ".git").mkdir(parents=True)
+        git_metadata(self.repo / ".git")
         self.set_branch("feature")
         state = self.home / ".tinker"
         (state / "plugin").mkdir(parents=True)
@@ -414,8 +420,7 @@ class ClassifierTests(Fixture):
         # macOS's default APFS, like Windows, opens ~/.TINKER/Runtime as ~/.tinker/runtime.
         variant = str(self.home / ".TINKER" / "Runtime" / "tinker_runtime.py")
         mixed = self.tmp / "Mixed"  # a repository whose path keeps its case after the comparison
-        (mixed / ".git").mkdir(parents=True)
-        (mixed / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        git_metadata(mixed / ".git")
         with mock.patch.object(self.tb, "FOLD_CASE", True):
             labels, tamper = self.tb.classify_paths([variant], "", str(self.repo))
             self.assertTrue(tamper, labels)
@@ -1213,10 +1218,104 @@ class PayloadContractTests(Fixture):
         self.assertIn("git.pushProtected", self.tb.classify_call(call, False)[0])
 
 
+class GitLocationTests(Fixture):
+    def test_unborn_branch_subdirectory_and_detached_head(self):
+        subdir = self.repo / "source"
+        subdir.mkdir()
+        self.assertEqual(self.tb.git_location(subdir), (self.repo, self.repo / ".git"))
+        self.assertEqual(self.tb.current_branch(subdir), "feature")
+        for width in (40, 64):
+            with self.subTest(width=width):
+                (self.repo / ".git" / "HEAD").write_bytes(b"a" * width + b"\n")
+                self.assertEqual(self.tb.git_location(subdir), (self.repo, self.repo / ".git"))
+                self.assertIsNone(self.tb.current_branch(subdir))
+
+    def test_incomplete_markers_and_non_directory_starts(self):
+        plain = self.tmp / "plain"
+        gitdir = plain / ".git"
+        gitdir.mkdir(parents=True)
+        self.assertIsNone(self.tb.git_location(plain))
+        (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        self.assertIsNone(self.tb.git_location(plain))
+        (gitdir / "objects").mkdir()
+        (gitdir / "refs").mkdir()
+        (gitdir / "HEAD").write_bytes(b"not-a-head\xff\n")
+        self.assertIsNone(self.tb.git_location(plain))
+
+        source = self.repo / "source.py"
+        source.touch()
+        self.assertIsNone(self.tb.git_location(source))
+        self.assertIsNone(self.tb.git_location(self.repo / "missing"))
+
+    def test_empty_git_subdirectory_uses_containing_checkout(self):
+        nested = self.repo / "nested"
+        (nested / ".git").mkdir(parents=True)
+        self.assertEqual(self.tb.git_location(nested), (self.repo, self.repo / ".git"))
+        self.assertEqual(self.tb.current_branch(nested), "feature")
+
+    def test_broken_gitfile_does_not_fall_back_to_containing_checkout(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "empty").mkdir()
+        for payload in (b"not a gitfile\n", b"gitdir: missing\n", b"gitdir: empty\n",
+                        b"gitdir: \n", b"gitdir: missing\x00\n"):
+            with self.subTest(payload=payload):
+                (nested / ".git").write_bytes(payload)
+                self.assertIsNone(self.tb.git_location(nested))
+                self.assertIsNone(self.tb.current_branch(nested))
+
+    def test_linked_worktree_uses_the_common_repository_storage(self):
+        admin = self.repo / ".git" / "worktrees" / "linked"
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/linked\n", encoding="utf-8")
+        (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        linked = self.tmp / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text("gitdir: ../product/.git/worktrees/linked\r\n", encoding="utf-8", newline="")
+        self.assertEqual(self.tb.git_location(linked), (linked, admin))
+        self.assertEqual(self.tb.primary_checkout(linked), self.repo)
+        self.assertEqual(self.tb.current_branch(linked), "linked")
+        (admin / "commondir").write_text("nonexistent\n", encoding="utf-8")
+        self.assertIsNone(self.tb.git_location(linked))
+
+    def test_submodule_and_separate_git_dir_resolve_to_their_own_checkout(self):
+        nested = self.repo / "my module"
+        nested.mkdir()
+        admin = self.repo / ".git" / "modules" / nested.name
+        git_metadata(admin)
+        (nested / ".git").write_text("gitdir: ../.git/modules/my module\n", encoding="utf-8")
+        self.assertEqual(self.tb.git_location(nested), (nested, admin))
+        self.assertEqual(self.tb.primary_checkout(nested), nested)
+
+        standalone = self.tmp / "standalone"
+        standalone.mkdir()
+        other_admin = self.tmp / "metadata folder"
+        git_metadata(other_admin)
+        (standalone / ".git").write_text(f"gitdir: {other_admin}\n", encoding="utf-8")
+        self.assertEqual(self.tb.git_location(standalone), (standalone, other_admin))
+        self.assertEqual(self.tb.primary_checkout(standalone), standalone)
+
+
 class CommandTests(Fixture):
     def cli(self, *argv):
         result = subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), *argv], capture_output=True, env=self.env, timeout=30)
         return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+    def test_schedule_rejects_an_empty_git_marker(self):
+        project = self.tmp / "plain" / "project"
+        project.mkdir(parents=True)
+        (project.parent / ".git").mkdir()
+        code, _, err = self.cli("schedule-plan", "--app", "codex", "--role", "reviewer", "--repo", str(project),
+                                "--cron", "0 7 * * 1-5", "--task", "Review today's changes")
+        self.assertEqual(code, 1)
+        self.assertIn("not an absolute path inside a Git checkout", err)
+
+    def test_invalid_repo_does_not_supply_session_context(self):
+        plain = self.tmp / "plain"
+        (plain / ".git").mkdir(parents=True)
+        code, out, err = self.hook("session-start", "codex", {"session_id": "c1", "cwd": str(plain), "source": "startup"})
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("Knowledge folder for this repository", out)
 
     def test_status_lists_chats_approvals_and_checkpoints(self):
         self.hook("session-start", "claude", {"session_id": "s1", "cwd": str(self.repo), "source": "startup"})

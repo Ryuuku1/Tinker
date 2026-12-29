@@ -20,17 +20,17 @@ run   Snapshots this checkout once (tracked and untracked files, never ignored o
       Graders are judged by one pinned model (--judge-model, default an exact Haiku id), recorded in the result, so
       an alias moving to a new release never shifts the scores the gate compares.
       Every run then checks each case against the accepted baseline measured the same way (model and effort, judge,
-      --adaptive or not) with the same case.yaml: a case whose mean fell --collapse-drop (0.67) or more below the
+      --adaptive or not) with the same fixture: a case whose mean fell --collapse-drop (0.67) or more below the
       baseline's runs again from the same snapshot until it has CASE_MIN_RUNS (6) runs, plugin arm only, recorded as
       collapse.rechecked, so the gate can fail it on its own.
 gate  Compares a result with evals/live/accepted.json per set (regression, heldout), averaging per case and pooling
       any baseline runs --adaptive measured again. When a set shares at least --min-paired cases with the baseline
-      (same case.yaml), the verdict compares those cases pairwise with a one-sided 95% bound, so one flaky case
-      cannot fail it while a broad slide still does; otherwise it compares set means. A shared case still
+      (same case specification and scaffold), the verdict compares those cases pairwise with a one-sided 95% bound.
+      Below that threshold it compares the complete unchanged baseline cohort or reports UNVERIFIED. A shared case still
       --case-drop (0.5) or more below its baseline over --case-min-runs (6) or more runs fails its set by itself
       (FAIL: case), since one case collapsing barely moves a set mean. New or changed cases are listed, not gated.
-      Exit 0 pass, 1 fail, 2 invalid. --accept records the result as the new baseline, with
-      each case's means and case.yaml hash, the judge and the measured tree's fingerprint.
+      Exit 0 pass, 1 fail or unverified, 2 invalid. --accept requires a complete, current snapshot and records
+      each case's means and fixture hash, the judge and the measured tree's fingerprint.
 
 --host codex|agy runs the same cases through `codex exec` or `agy -p` instead, one at a time, and grades them locally
 (scripts/eval_hosts.py says how); its result records the host, and the gate compares it only with that host's own
@@ -45,10 +45,12 @@ import fnmatch
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -57,6 +59,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE = Path("evals") / "live"
+CASE_ID_PREFIX = "fixture-v2:"
 BUNDLE_EVALS = "evals"  # the bundle's eval dir (a single segment, claude plugin eval's default)
 SETS = ("regression", "heldout")
 PLACEHOLDER = "  append_system_prompt: TINKER_AGENTS_MD"
@@ -136,8 +139,10 @@ def read_case(path):
 
 
 def case_dirs(root):
-    live = Path(root) / LIVE
-    return [p.parent for p in sorted(live.glob("*/case.yaml")) if not p.parent.name.startswith("_")]
+    root = Path(root)
+    live = root / LIVE
+    return [p.parent for p in sorted(live.glob("*/case.yaml")) if not p.parent.name.startswith("_")
+            and snapshot_source(root, p.relative_to(root)) is not None]
 
 
 def case_set(case):
@@ -204,8 +209,33 @@ def with_runs(case):
     return (case.get("arms") or {}).get("with") or []
 
 
+def valid_number(value, low=0, high=math.inf):
+    try:
+        return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+    except OverflowError:
+        return False
+
+
+def run_error(run, native=False):
+    if not isinstance(run, dict):
+        return "run is not an object"
+    if run.get("error") or type(run.get("turns")) is not int or run["turns"] <= 0:
+        return "run errored or never started"
+    if (native or "exitStatus" in run) and (type(run.get("exitStatus")) is not int or run["exitStatus"] != 0):
+        return "missing or nonzero process exit status"
+    if (native or "timedOut" in run) and run.get("timedOut") is not False:
+        return "missing, malformed or timed-out process status"
+    if not valid_number(run.get("score"), high=1):
+        return "score must be a finite number from 0 to 1"
+    if not valid_number(run.get("costUsd")):
+        return "costUsd must be a finite nonnegative number"
+    if "judgeCostUsd" in run and not valid_number(run["judgeCostUsd"]):
+        return "judgeCostUsd must be a finite nonnegative number"
+    return None
+
+
 def complete(runs):  # an errored run keeps a result invalid whatever follows, so only complete cases run again
-    return bool(runs) and all(r.get("turns") and not r.get("error") for r in runs)
+    return bool(runs) and all(run_error(r) is None for r in runs)
 
 
 def below_one(runs):
@@ -230,6 +260,31 @@ def costly_cases(doc, accepted, args):
     return costly
 
 
+def auxiliary_runs(doc, command, cwd, env, path, case, expected):
+    """Keep every launched rerun's actual exit status and cost, even when its evidence cannot be used."""
+    status = subprocess.run(command, cwd=cwd, env=env).returncode
+    attempt = {"result": path.name, "case": case, "exitStatus": status, "usable": False}
+    doc.setdefault("auxiliaryAttempts", []).append(attempt)
+    try:
+        report = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(report, dict) or not valid_number(report.get("costUsd", 0)):
+            raise ValueError("bad rerun report")
+        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + report.get("costUsd", 0), 4)
+        matching = [entry for entry in report.get("cases", []) if entry.get("name") == case]
+        runs = with_runs(matching[0]) if len(matching) == 1 else []
+    except (OSError, ValueError, TypeError, AttributeError):
+        runs = []
+    if status or not isinstance(runs, list) or len(runs) != expected or not complete(runs):
+        print(f"Invalid rerun: {case} ({path.name}, CLI exit {status}); evidence not merged.", file=sys.stderr)
+        return []
+    attempt["usable"] = True
+    return runs
+
+
+def auxiliary_failed(doc):
+    return any(not attempt["usable"] for attempt in doc.get("auxiliaryAttempts", []))
+
+
 def rerun_short(args, claude, base, bundle, env, doc, run_dir, short_before=(),
                 why="fell short, here or in the baseline"):
     """--adaptive: run each case that fell short here or is named in short_before RERUNS more times, unless it
@@ -250,17 +305,12 @@ def rerun_short(args, claude, base, bundle, env, doc, run_dir, short_before=(),
         short = []
     for case in short:
         again_path = run_dir / f"rerun-{case['name']}.json"
-        subprocess.run(base + ["--ablation", "none", "--json", str(again_path), "--case", case["name"],
-                               "--runs", str(RERUNS)], cwd=bundle, env=env)
-        try:
-            again = json.loads(again_path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            print(f"Adaptive: the re-run of {case['name']} wrote no result; its first runs stand.", file=sys.stderr)
-            continue
-        for other in again.get("cases") or []:
-            if other.get("name") == case["name"]:
-                case.setdefault("arms", {}).setdefault("with", []).extend(with_runs(other))
-        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + float(again.get("costUsd") or 0), 4)
+        command = base + ["--ablation", "none", "--json", str(again_path), "--case", case["name"],
+                          "--runs", str(RERUNS)]
+        runs = auxiliary_runs(doc, command, bundle, env, again_path, case["name"], RERUNS)
+        if not runs:
+            break
+        case["arms"]["with"].extend(runs)
         doc["mergedFrom"].append(again_path.name)
 
 
@@ -278,7 +328,7 @@ def baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly=()):
             needs[case["name"]] = len(runs) - before["runs"]
     if not needs:
         return
-    commit, tree = baseline_commit(root, accepted["tree"], run_dir / "baseline")
+    commit, tree = baseline_commit(root, accepted["tree"], run_dir / "baseline", accepted.get("commit"))
     if not commit:
         print(f"Adaptive: no recent commit holds the baseline's measured tree ({accepted['tree']}), so "
               f"{', '.join(needs)} keep their baseline runs; the gate lists them as uneven.", file=sys.stderr)
@@ -294,19 +344,14 @@ def baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly=()):
     topup = {}
     for name, extra in needs.items():
         path = run_dir / f"baseline-{name}.json"
-        subprocess.run(eval_command(claude, args) + ["--ablation", "none", "--json", str(path), "--case", name,
-                                                     "--runs", str(extra)], cwd=bundle, env=env)
-        try:
-            more = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            print(f"Adaptive: the baseline run of {name} wrote no result; it keeps its runs.", file=sys.stderr)
-            continue
-        runs = [r for c in more.get("cases") or [] if c.get("name") == name for r in with_runs(c) if complete([r])]
-        if runs:
-            topup[name] = runs
-        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + float(more.get("costUsd") or 0), 4)
+        command = eval_command(claude, args) + ["--ablation", "none", "--json", str(path), "--case", name,
+                                               "--runs", str(extra)]
+        runs = auxiliary_runs(doc, command, bundle, env, path, name, extra)
+        if not runs:
+            break
+        topup[name] = runs
     if topup:
-        doc["baselineTopUp"] = {"commit": commit, "cases": topup}
+        doc["baselineTopUp"] = {"commit": commit, "tree": accepted["tree"], "cases": topup}
 
 
 def recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree):
@@ -326,8 +371,8 @@ def recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, t
                 or not (tree / LIVE / str(name) / "case.yaml").is_file()):
             continue
         here = case_hash(tree, name)
-        drop = float(was["score"]) - mean([float(r.get("score") or 0) for r in runs])
-        if was.get("case", here) == here and drop >= args.collapse_drop:
+        drop = float(was["score"]) - mean([r["score"] for r in runs])
+        if was.get("case") == here and drop >= args.collapse_drop:
             needs[name] = CASE_MIN_RUNS - len(runs)
     doc["collapse"] = {"drop": args.collapse_drop, "minRuns": CASE_MIN_RUNS, "rechecked": []}
     if not needs:
@@ -342,17 +387,11 @@ def recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, t
     cases = {case.get("name"): case for case in doc.get("cases") or []}
     for name, extra in needs.items():
         path = run_dir / f"collapse-{name}.json"
-        subprocess.run(base + ["--ablation", "none", "--json", str(path), "--case", name, "--runs", str(extra)],
-                       cwd=bundle, env=env)
-        try:
-            again = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            print(f"The re-run of collapsed {name} wrote no result; its first runs stand.", file=sys.stderr)
-            continue
-        for other in again.get("cases") or []:
-            if other.get("name") == name:
-                cases[name].setdefault("arms", {}).setdefault("with", []).extend(with_runs(other))
-        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + float(again.get("costUsd") or 0), 4)
+        command = base + ["--ablation", "none", "--json", str(path), "--case", name, "--runs", str(extra)]
+        runs = auxiliary_runs(doc, command, bundle, env, path, name, extra)
+        if not runs:
+            break
+        cases[name]["arms"]["with"].extend(runs)
         doc["collapse"]["rechecked"].append(name)
 
 
@@ -376,21 +415,27 @@ def extract_commit(root, commit, dest):
                              capture_output=True)
     if archive.returncode != 0:
         raise EvalError(f"git archive {commit} failed: {archive.stderr.decode('utf-8', 'replace').strip()}")
-    Path(dest).mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        members = tar.getmembers()
+        for member in members:
+            path = Path(member.name)
+            if path.anchor or ".." in path.parts or not (member.isdir() or member.isreg()):
+                raise EvalError(f"Archived snapshot requires ordinary files and directories: {member.name}")
+        Path(dest).mkdir(parents=True, exist_ok=True)
         if hasattr(tarfile, "data_filter"):
-            tar.extractall(dest, filter="data")
-        else:  # Pythons without extraction filters; git's own archive holds no links outside the tree
-            tar.extractall(dest)
+            tar.extractall(dest, members=members, filter="data")
+        else:  # the checks above also apply to Python 3.11 builds without extraction filters
+            tar.extractall(dest, members=members)
 
 
-def baseline_commit(root, fingerprint, scratch):
+def baseline_commit(root, fingerprint, scratch, recorded_commit=None):
     """(commit, extracted tree) for the commit whose files match the baseline's measured tree: HEAD, else one of the
     last ten commits that changed the baseline file; (None, None) when none does."""
     head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
     log = subprocess.run(["git", "-C", str(root), "log", "--format=%H", "-n", "10", "--",
                           (LIVE / "accepted.json").as_posix()], capture_output=True, text=True)
-    candidates = [c for c in dict.fromkeys([head.stdout.strip(), *log.stdout.split()]) if c]
+    candidates = [c for c in dict.fromkeys([head.stdout.strip(), recorded_commit, *log.stdout.split()])
+                  if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{7,64}", c)]
     for index, commit in enumerate(candidates):
         dest = Path(scratch) / f"candidate-{index}"
         try:
@@ -398,21 +443,40 @@ def baseline_commit(root, fingerprint, scratch):
         except EvalError:
             continue
         if tree_fingerprint(dest) == fingerprint:
-            return commit, dest
+            identity = subprocess.run(["git", "-C", str(root), "rev-parse", commit], capture_output=True, text=True)
+            return identity.stdout.strip() or commit, dest
         shutil.rmtree(dest, ignore_errors=True)
     return None, None
 
 
+def snapshot_source(root, relative):
+    path = Path(relative)
+    if path.anchor or ".." in path.parts:
+        raise EvalError(f"Path outside the checkout: {relative}")
+    if not path.parts:
+        return None
+    source = Path(root)
+    for component in path.parts:
+        source /= component
+        try:
+            info = source.lstat()  # do not follow the leaf or a replaced parent directory
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise EvalError(f"Snapshot refuses symbolic links and junctions: {relative}")
+    return source if stat.S_ISREG(info.st_mode) else None
+
+
 def snapshot(root, dest):
-    """Copy the checkout's tracked and untracked-but-not-ignored files into dest."""
+    """Copy ordinary tracked and untracked-but-not-ignored files; links are not snapshot inputs."""
     listed = subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off", "ls-files", "-z", "--cached",
                              "--others", "--exclude-standard"], capture_output=True)
     if listed.returncode != 0:
         raise EvalError(f"Listing the working tree of {root} failed (eval_live.py runs from a git checkout).")
     count = 0
     for rel in listed.stdout.decode("utf-8").split("\0"):
-        source = Path(root) / rel
-        if not rel or not source.is_file():  # deleted from the working tree, or a submodule
+        source = snapshot_source(root, rel)
+        if source is None:  # deleted from the working tree, or a submodule directory
             continue
         target = Path(dest) / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -554,8 +618,9 @@ def run(args, root, temp=None):
     run_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     run_dir = Path(temp or tempfile.gettempdir()) / f"tinker_eval_{run_id}"
     tree = run_dir / "tinker"
+    source_commit = checkout_commit(root)
     snapshot(root, tree)
-    fingerprint = tree_fingerprint(tree)
+    measurement = measured_snapshot(tree, source_commit)
     bundle = render_bundle(tree, run_dir / "home")
     result = run_dir / "result.json"
     base = eval_command(claude, args)
@@ -572,18 +637,23 @@ def run(args, root, temp=None):
         print(f"No result was written ({result}); claude exited with {code}.", file=sys.stderr)
         return code or 1
     doc = json.loads(result.read_text(encoding="utf-8-sig"))
-    doc["tree"] = fingerprint  # what --accept records, so a later --adaptive run can find this tree's commit
+    doc.update(measurement, suiteExitStatus=code, auxiliaryAttempts=[])
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
     if args.effort:
         doc["suite"]["effort"] = args.effort
-    accepted = read_accepted(args, root)
-    if args.adaptive:
+    accepted = verified_baseline(read_accepted(args, root), root, run_dir / "legacy-baseline")
+    if code == 0 and args.adaptive:
         rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
-        costly = costly_cases(doc, accepted, args)
-        rerun_short(args, claude, base, bundle, env, doc, run_dir, costly,
-                    why="cost more than the baseline in a set too small to pair")
-        baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
-    recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
+        if not auxiliary_failed(doc):
+            costly = costly_cases(doc, accepted, args)
+            rerun_short(args, claude, base, bundle, env, doc, run_dir, costly,
+                        why="cost more than the baseline in a set too small to pair")
+            if not auxiliary_failed(doc):
+                baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
+    if code == 0 and not auxiliary_failed(doc):
+        recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
+    code = code or int(auxiliary_failed(doc))
+    doc["suiteExitStatus"] = code
     result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
     kept = Path(root) / LIVE / "results" / f"{run_id}.json"
     kept.parent.mkdir(parents=True, exist_ok=True)
@@ -595,32 +665,87 @@ def run(args, root, temp=None):
 # ---------------------------------------------------------------- gate
 
 def mean(values):
-    return sum(values) / len(values)
+    return math.fsum(v / len(values) for v in values)
 
 
 def case_means(result, root):
-    """Each case's set, mean score, mean cost per run and run count on the plugin arm, and the cases with errored or
-    unstarted runs."""
-    means, errored = {}, []
-    for case in result.get("cases") or []:
-        name = case.get("name")
-        yaml = Path(root) / LIVE / str(name) / "case.yaml"
-        if not yaml.is_file():
-            raise EvalError(f"Case '{name}' in the result has no {LIVE.as_posix()}/{name}/case.yaml.")
-        runs = with_runs(case)
-        if not runs or any(r.get("error") or not r.get("turns") for r in runs):
-            errored.append(name)
-        if runs:
-            means[name] = {"set": case_set(read_case(yaml)), "score": mean([float(r.get("score") or 0) for r in runs]),
-                           "costPerRunUsd": mean([float(r.get("costUsd") or 0) for r in runs]), "runs": len(runs)}
-    return means, list(dict.fromkeys(errored))
+    """Means on the plugin arm, and invalid case runs that must never produce a verdict."""
+    means, errored, seen = {}, [], set()
+    known = {folder.name: folder / "case.yaml" for folder in case_dirs(root)}
+    cases = result.get("cases")
+    if not isinstance(cases, list):
+        raise EvalError("The result does not contain a case list.")
+    native = host_of(result) != "claude"
+    for case in cases:
+        name = case.get("name") if isinstance(case, dict) else None
+        if not isinstance(name, str) or name not in known:
+            raise EvalError(f"Unknown case in the result: {name!r}.")
+        if name in seen:
+            raise EvalError(f"Duplicate case in the result: {name}.")
+        seen.add(name)
+        arms = case.get("arms")
+        runs = arms.get("with") if isinstance(arms, dict) else None
+        if not isinstance(runs, list) or not runs:
+            errored.append(f"{name}: no plugin-arm runs")
+            continue
+        issues = [(index, run_error(run, native=native)) for index, run in enumerate(runs, 1)]
+        errors = [f"{name} #{index}: {issue}" for index, issue in issues if issue]
+        if errors:
+            errored.extend(errors)
+            continue
+        means[name] = {"set": case_set(read_case(known[name])), "score": mean([r["score"] for r in runs]),
+                       "costPerRunUsd": mean([r["costUsd"] for r in runs]), "runs": len(runs)}
+    return means, errored
 
 
 def case_hash(root, name):
-    """A short hash of the case's case.yaml with line endings normalized: a changed prompt, scaffold or grader makes
-    the case a new one for the paired gate."""
-    data = (Path(root) / LIVE / str(name) / "case.yaml").read_bytes().replace(b"\r\n", b"\n")
-    return hashlib.sha256(data).hexdigest()[:12]
+    """Versioned identity of the case data and shared scaffold files, normalized like the rendered bundle."""
+    live = Path(root) / LIVE
+    digest = hashlib.sha256()
+    for directory in (live / name, live / "_shared"):
+        files = sorted((p for p in directory.rglob("*") if p.is_file()), key=lambda p: p.relative_to(live).as_posix())
+        for path in files:
+            rel = path.relative_to(live)
+            if "__pycache__" in rel.parts or rel.as_posix() == "_shared/root.txt":  # generated scratch file
+                continue
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+            digest.update(rel.as_posix().encode("utf-8") + b"\0" + str(len(data)).encode("ascii") + b"\0" + data)
+    return CASE_ID_PREFIX + digest.hexdigest()[:16]
+
+
+def case_inventory(root):
+    return {folder.name: {"case": case_hash(root, folder.name), "set": case_set(read_case(folder / "case.yaml"))}
+            for folder in case_dirs(root)}
+
+
+def checkout_commit(root):
+    head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+    return head.stdout.strip() if head.returncode == 0 else None
+
+
+def measured_snapshot(tree, source_commit):
+    """Identify the snapshot before any model sees it, not by inspecting the checkout when the gate runs."""
+    return {"tree": tree_fingerprint(tree), "sourceCommit": source_commit, "caseInventory": case_inventory(tree)}
+
+
+def verified_baseline(accepted, root, scratch):
+    """Recover v1 case identities only from an archive known to equal the historical measured tree."""
+    candidates = {name: case for name, case in accepted.get("cases", {}).items()
+                  if re.fullmatch(r"[0-9a-f]{12}", case.get("case") or "")}
+    if not candidates or not accepted.get("tree"):
+        return accepted
+    _, tree = baseline_commit(root, accepted["tree"], scratch, accepted.get("commit"))
+    if not tree:
+        return accepted
+    cases = dict(accepted["cases"])
+    for name, case in candidates.items():
+        yaml = tree / LIVE / name / "case.yaml"
+        if not yaml.is_file():
+            continue
+        data = yaml.read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest()[:12] == case["case"]:
+            cases[name] = {**case, "case": case_hash(tree, name)}
+    return {**accepted, "cases": cases}
 
 
 def bound(values, sign):
@@ -632,20 +757,23 @@ def bound(values, sign):
     return centre + sign * (1.645 + 1.524 / (n - 1)) * (variance / n) ** 0.5
 
 
-def paired_sets(means, compare, root, min_paired, case_drop=CASE_DROP, case_min_runs=CASE_MIN_RUNS):
-    """Per set, the cases measured on both sides with the same case.yaml: their mean score change with its 95% upper
+def paired_sets(means, compare, inventory, min_paired, case_drop=CASE_DROP, case_min_runs=CASE_MIN_RUNS):
+    """Per set, cases measured on both sides with the same fixture: their mean score change with its 95% upper
     bound and mean cost change with its 95% lower bound, when there are at least min_paired of them. Also the notes
     on cases left out (new or changed) and on cases that dropped by half a point or more, and per set the shared
     cases still case_drop or more below the baseline over case_min_runs or more runs, which fail it by themselves."""
     before = (compare or {}).get("cases") or {}
-    paired, notes, collapsed = {}, [], {}
+    paired, notes, collapsed, comparable = {}, [], {}, {}
     for name in SETS:
         mine = sorted(case for case, m in means.items() if m["set"] == name)
         both = [case for case in mine if case in before and before[case].get("set") == name
-                and before[case].get("case", case_hash(root, case)) == case_hash(root, case)]
+                and before[case].get("case") == inventory[case]["case"]]
+        comparable[name] = set(both)
         skipped = [case for case in mine if case not in both]
         if skipped and before:
             notes.append(f"{name}: new or changed cases, not gated: {', '.join(skipped)}")
+            notes.append(f"Standalone {name} scores ({len(skipped)} cases): " + ", ".join(
+                f"{case} {means[case]['score']:.3f}" for case in skipped) + ".")
         failed = [c for c in both if means[c]["runs"] >= case_min_runs
                   and means[c]["score"] - before[c]["score"] <= -case_drop]
         if failed:
@@ -661,7 +789,7 @@ def paired_sets(means, compare, root, min_paired, case_drop=CASE_DROP, case_min_
         drops = [c for c, d in zip(both, score) if d <= -0.5 and c not in failed]
         if drops:
             notes.append(f"{name}: cases that dropped by 0.5 or more (check their graders): {', '.join(drops)}")
-    return paired, notes, collapsed
+    return paired, notes, collapsed, comparable
 
 
 def summarize(result, root):
@@ -670,6 +798,10 @@ def summarize(result, root):
     means, errored = case_means(result, root)
     if not means and not errored:
         raise EvalError("The result holds no case runs.")
+    return summarize_means(means), errored
+
+
+def summarize_means(means):
     summary = {}
     for name in SETS:
         items = [m for m in means.values() if m["set"] == name]
@@ -677,7 +809,7 @@ def summarize(result, root):
             summary[name] = {"score": round(mean([m["score"] for m in items]), 3),
                              "costPerRunUsd": round(mean([m["costPerRunUsd"] for m in items]), 4),
                              "runs": sum(m["runs"] for m in items)}
-    return summary, errored
+    return summary
 
 
 def pooled_baseline(accepted, topup):
@@ -687,10 +819,15 @@ def pooled_baseline(accepted, topup):
     sets = {name: dict(means) for name, means in (accepted.get("sets") or {}).items()}
     cases = {name: dict(means) for name, means in (accepted.get("cases") or {}).items()}
     lines = []
-    for name, runs in sorted(((topup or {}).get("cases") or {}).items()):
+    if topup is None:
+        return accepted, []
+    if (not isinstance(topup, dict) or not accepted.get("tree") or topup.get("tree") != accepted["tree"]
+            or not isinstance(topup.get("cases"), dict)):
+        raise EvalError("Baseline top-ups do not identify the accepted measured tree.")
+    for name, runs in sorted(topup["cases"].items()):
         before = cases.get(name)
-        if not before or not runs:
-            continue
+        if not before or not isinstance(runs, list) or not complete(runs):
+            raise EvalError(f"Invalid baseline top-up runs for {name}.")
         count = before["runs"] + len(runs)
         score = (before["score"] * before["runs"] + sum(float(r.get("score") or 0) for r in runs)) / count
         cost = (before["costPerRunUsd"] * before["runs"] + sum(float(r.get("costUsd") or 0) for r in runs)) / count
@@ -719,79 +856,139 @@ def uneven_cases(means, accepted):
 
 def gate(args, root):
     result_path = Path(args.result)
-    if not result_path.is_file():  # Path("") is the current folder: an empty --result reads as a permission error
+    if not result_path.is_file():  # Path("") is the current folder
         print(f"INVALID: --result {args.result!r} is not a result file; pass the path `run` printed after Result:.")
         return 2
     try:
         result = json.loads(result_path.read_text(encoding="utf-8-sig"))
-        summary, errored = summarize(result, root)
-        means, _ = case_means(result, root)
-    except (OSError, ValueError, EvalError) as error:
+        if not isinstance(result, dict):
+            raise EvalError("The result must be a JSON object.")
+        if "suiteExitStatus" in result and (type(result["suiteExitStatus"]) is not int or result["suiteExitStatus"]):
+            raise EvalError("The evaluation suite process did not exit successfully.")
+        attempts = result.get("auxiliaryAttempts", [])
+        if not isinstance(attempts, list) or any(not isinstance(attempt, dict) or attempt.get("usable") is not True
+                or type(attempt.get("exitStatus")) is not int or attempt["exitStatus"] != 0 for attempt in attempts):
+            raise EvalError("The evaluation suite includes failed rerun evidence.")
+        host = host_of(result)
+        if host not in ("claude", "codex", "agy"):
+            raise EvalError(f"Unknown evaluation host: {host!r}.")
+        accepted_path = accepted_file(args, root, host)
+        if host != "claude" and accepted_path.resolve() == (Path(root) / LIVE / "accepted.json").resolve():
+            raise EvalError(f"a {host} result is never compared with or accepted into the claude baseline "
+                            f"{accepted_path}; drop --accepted to use accepted-{host}.json.")
+        accepted = json.loads(accepted_path.read_text(encoding="utf-8-sig")) if accepted_path.is_file() else None
+        if accepted is not None:
+            validate_baseline(accepted)
+        if accepted and host_of(accepted) != host:
+            raise EvalError(f"the result was measured on {host} and the baseline {accepted_path} on "
+                            f"{host_of(accepted)}; hosts are never compared, so neither a verdict nor --accept applies.")
+        suite = result.get("suite") or {}
+        setup = result.get("userSetup") or {}
+        if not isinstance(suite, dict) or not isinstance(setup, dict):
+            raise EvalError("The result has invalid suite or user setup metadata.")
+        measured = result.get("caseInventory")
+        source_commit = result.get("sourceCommit")
+        if source_commit is not None and (not isinstance(source_commit, str)
+                                          or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", source_commit)):
+            raise EvalError("Malformed source commit in result.")
+        if not valid_number(result.get("judgeCostUsd", 0)):
+            raise EvalError("judgeCostUsd must be a finite nonnegative number.")
+        if not all(valid_number(value) for value in (args.score_tolerance, args.cost_tolerance, args.case_drop)) or min(
+                args.min_paired, args.case_min_runs) < 1:
+            raise EvalError("Gate tolerances must be finite and nonnegative; gate counts must be positive.")
+        with tempfile.TemporaryDirectory(prefix="tinker_gate_") as scratch:
+            tree = Path(scratch) / "current"
+            snapshot(root, tree)
+            means, errored = case_means(result, tree)
+            if errored:
+                raise EvalError("Invalid run(s): " + "; ".join(errored))
+            if not means:
+                raise EvalError("The result holds no case runs.")
+            if (not isinstance(measured, dict) or not result.get("tree") or "suiteExitStatus" not in result
+                    or "sourceCommit" not in result):
+                print("UNVERIFIED: this legacy result has no run-time fixture inventory, tree or suite process status. "
+                      "Run the current harness before gating or accepting.")
+                return 1
+            if measured != case_inventory(tree) or result["tree"] != tree_fingerprint(tree):
+                print("UNVERIFIED: this result measured another checkout snapshot. Re-run before gating or accepting.")
+                return 1
+            extra = sorted(means.keys() - measured.keys())
+            if extra:
+                raise EvalError("Cases absent from the measured snapshot: " + ", ".join(extra))
+            missing = sorted(measured.keys() - means.keys())
+            if missing:
+                print(f"UNVERIFIED: incomplete suite ({len(means)}/{len(measured)} cases); missing {', '.join(missing)}. "
+                      "A focused run cannot pass or replace a full baseline.")
+                return 1
+            if accepted:
+                accepted = verified_baseline(accepted, root, Path(scratch) / "baseline")
+        summary = summarize_means(means)
+        model, adaptive = identity(suite.get("modelOverride"), suite.get("effort")), bool(result.get("adaptive"))
+        judge = judge_of(result)
+        new_model = bool(accepted) and str(accepted.get("model")) != str(model)
+        new_judge = bool(accepted) and not new_model and judge_of(accepted) != judge
+        new_mode = bool(accepted) and bool(accepted.get("adaptive")) != adaptive
+        new_setup = bool(accepted) and host != "claude" and (accepted.get("userSetup") or {}) != setup
+        fresh = new_model or new_judge or new_mode or new_setup
+        passed = not fresh and bool(summary)
+        compare, pooled = (pooled_baseline(accepted, result.get("baselineTopUp")) if accepted and not fresh
+                           else (accepted, []))
+        paired, notes, collapsed, comparable = (
+            paired_sets(means, compare, measured, args.min_paired, args.case_drop, args.case_min_runs)
+            if accepted and not fresh else ({}, [], {}, {}))
+    except (OSError, ValueError, OverflowError, EvalError) as error:
         print(f"INVALID: {error}")
         return 2
-    host = host_of(result)
-    accepted_path = accepted_file(args, root, host)
-    if host != "claude" and accepted_path.resolve() == (Path(root) / LIVE / "accepted.json").resolve():
-        print(f"INVALID: a {host} result is never compared with or accepted into the claude baseline "
-              f"{accepted_path}; drop --accepted to use accepted-{host}.json.")
-        return 2
-    accepted = json.loads(accepted_path.read_text(encoding="utf-8-sig")) if accepted_path.is_file() else None
-    if accepted and host_of(accepted) != host:
-        print(f"INVALID: the result was measured on {host} and the baseline {accepted_path} on "
-              f"{host_of(accepted)}; hosts are never compared, so neither a verdict nor --accept applies.")
-        return 2
-    suite = result.get("suite") or {}
-    model, adaptive = identity(suite.get("modelOverride"), suite.get("effort")), bool(result.get("adaptive"))
-    judge = judge_of(result)
-    new_model = bool(accepted) and str(accepted.get("model")) != str(model)
-    new_judge = bool(accepted) and not new_model and judge_of(accepted) != judge  # another grader scores differently
-    new_mode = bool(accepted) and bool(accepted.get("adaptive")) != adaptive  # re-runs lift a flaky case's score
-    setup = result.get("userSetup") or {}  # what a codex or agy run loaded beside the snapshot (eval_hosts.USER_SETUP)
-    new_setup = bool(accepted) and host != "claude" and (accepted.get("userSetup") or {}) != setup
-    fresh = new_model or new_judge or new_mode or new_setup
-    passed = not errored and not fresh and bool(summary)
-    compare, pooled = (pooled_baseline(accepted, result.get("baselineTopUp")) if accepted and not fresh
-                       else (accepted, []))
-    paired, notes, collapsed = (paired_sets(means, compare, root, args.min_paired, args.case_drop, args.case_min_runs)
-                                if accepted and not fresh else ({}, [], {}))
+
     print("| Set | Runs | Score | Accepted | Cost/run (USD) | Accepted | Verdict |")
     print("| --- | --- | --- | --- | --- | --- | --- |")
-    for name, now in summary.items():
-        base = ((compare or {}).get("sets") or {}).get(name)
-        if errored:
-            verdict = "INVALID"
-        elif new_model:
+    base_sets = (compare or {}).get("sets") or {}
+    for name in sorted(set(summary) | set(base_sets)):
+        now, base = summary.get(name), base_sets.get(name)
+        if new_model:
             verdict = "new model"
         elif new_judge:
             verdict = "new judge"
         elif new_mode:
             verdict = "new mode"
+        elif new_setup:
+            verdict = "new user setup"
+        elif not now:
+            verdict = "UNVERIFIED: set absent from current suite"
         elif not base:
             verdict = "no baseline"
         elif name in collapsed:
             verdict = "FAIL: case"
         elif name in paired:
+            cohort = sorted(comparable[name])
+            now = summarize_means({c: means[c] for c in cohort})[name]
+            base = summarize_means({c: compare["cases"][c] for c in cohort})[name]
             pair = paired[name]
             if pair["scoreUpper"] < 0 and pair["scoreDelta"] < -args.score_tolerance / 2:
                 verdict = "FAIL: score"
-            elif pair["costLower"] > 0 and pair["costDelta"] > args.cost_tolerance * pair["baseCost"]:
+            elif host == "claude" and pair["costLower"] > 0 and pair["costDelta"] > args.cost_tolerance * pair["baseCost"]:
                 verdict = "FAIL: cost"
             else:
                 verdict = "pass"
-        elif now["score"] < base["score"] - args.score_tolerance:
-            verdict = "FAIL: score"
-        elif now["costPerRunUsd"] > base["costPerRunUsd"] * (1 + args.cost_tolerance):
-            verdict = "FAIL: cost"
         else:
-            verdict = "pass"
+            cohort = {c for c, m in (compare.get("cases") or {}).items() if m["set"] == name}
+            if not cohort or comparable[name] != cohort:
+                verdict = "UNVERIFIED: insufficient comparable fixtures"
+            else:
+                now = summarize_means({c: means[c] for c in sorted(cohort)})[name]
+                base = summarize_means({c: compare["cases"][c] for c in sorted(cohort)})[name]
+                if len(cohort) < sum(m["set"] == name for m in means.values()):
+                    notes.append(f"Small-set {name} verdict: only the {len(cohort)} unchanged baseline cases.")
+                if now["score"] < base["score"] - args.score_tolerance:
+                    verdict = "FAIL: score"
+                elif host == "claude" and now["costPerRunUsd"] > base["costPerRunUsd"] * (1 + args.cost_tolerance):
+                    verdict = "FAIL: cost"
+                else:
+                    verdict = "pass"
         passed = passed and verdict == "pass"
-        print(f"| {name} | {now['runs']} | {now['score']} | {base['score'] if base else '-'} | {now['costPerRunUsd']} "
+        print(f"| {name} | {now['runs'] if now else '-'} | {now['score'] if now else '-'} | "
+              f"{base['score'] if base else '-'} | {now['costPerRunUsd'] if now else '-'} "
               f"| {base['costPerRunUsd'] if base else '-'} | {verdict} |")
-    if errored:
-        print(f"INVALID: run(s) errored or never started ({', '.join(map(str, errored))}); re-run before gating.")
-        if args.accept:
-            print("Refusing to accept a result with errored runs.")
-        return 2
     if new_model:
         print(f"Model changed ({accepted.get('model')} -> {model}): this result cannot pass the gate; "
               "--accept makes it the new baseline.")
@@ -812,15 +1009,18 @@ def gate(args, root):
         print(f"Not isolated: this {host} run also loaded {len(setup)} plugins, skills or instruction files of the "
               "user's own setup (userSetup in the result); it measures the snapshot with them, not alone.")
     if host != "claude":
-        print(f"{host} reports no cost: every cost is 0, so the cost verdict cannot fail; compare the tokens in the "
-              "result instead.")
+        print(f"{host} reports no cost for agent runs; cost is not gated. "
+              f"Reported judge cost: {result.get('judgeCostUsd', 0):.4f} USD, separate from agent usage.")
     for name, pair in paired.items():
-        print(f"Paired {name} ({pair['n']} cases): score change {pair['scoreDelta']:+.3f} (95% upper bound "
-              f"{pair['scoreUpper']:+.3f}), cost change {pair['costDelta']:+.4f} USD/run (95% lower bound "
-              f"{pair['costLower']:+.4f}).")
+        message = (f"Paired {name} ({pair['n']} cases): score change {pair['scoreDelta']:+.3f} (95% upper bound "
+                   f"{pair['scoreUpper']:+.3f})")
+        if host == "claude":
+            message += (f", cost change {pair['costDelta']:+.4f} USD/run (95% lower bound "
+                        f"{pair['costLower']:+.4f})")
+        print(message + ".")
     for name, lines in collapsed.items():
         print(f"Collapsed {name} cases (still {args.case_drop} or more below the baseline over {args.case_min_runs} "
-              f"or more runs): {', '.join(lines)}")
+              f"or more runs): {', '.join(lines)}.")
     for note in notes:
         print(note)
     if pooled:
@@ -831,26 +1031,37 @@ def gate(args, root):
         print("Uneven runs: " + "; ".join(uneven) + ". A mean over fewer runs is the weaker estimate; measure that "
               "side to the same count before trusting a verdict these cases decide.")
     if args.accept:
-        kept = not fresh
-        sets = dict((accepted or {}).get("sets") or {}) if kept else {}
-        sets.update(summary)
-        cases = dict((accepted or {}).get("cases") or {}) if kept else {}
-        cases.update({name: {"set": m["set"], "score": round(m["score"], 3),
-                             "costPerRunUsd": round(m["costPerRunUsd"], 4), "runs": m["runs"],
-                             "case": case_hash(root, name)}
-                      for name, m in means.items()})
-        commit = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+        cases = {name: {"set": m["set"], "score": round(m["score"], 3), "costPerRunUsd": round(m["costPerRunUsd"], 4),
+                        "runs": m["runs"], "case": measured[name]["case"]} for name, m in means.items()}
         record = {"acceptedAt": result.get("startedAt"), "result": result_path.name,
-                  "commit": commit.stdout.strip() if commit.returncode == 0 else "", "tree": result.get("tree"),
-                  "model": model, "judgeModel": judge, "adaptive": adaptive, "sets": sets,
-                  "cases": dict(sorted(cases.items()))}
+                  "commit": source_commit, "tree": result["tree"], "model": model, "judgeModel": judge,
+                  "adaptive": adaptive, "sets": summary, "cases": dict(sorted(cases.items()))}
         if host != "claude":
             record = {"host": host, "hostVersion": result.get("hostVersion"), "userSetup": setup, **record}
         accepted_path.parent.mkdir(parents=True, exist_ok=True)
-        accepted_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8", newline="\n")
+        accepted_path.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
         print(f"Accepted as the new baseline: {accepted_path}")
         return 0
     return 0 if passed else 1
+
+
+def validate_baseline(accepted):
+    if not isinstance(accepted, dict):
+        raise EvalError("The accepted baseline must be a JSON object.")
+    if not isinstance(accepted.get("userSetup", {}), dict):
+        raise EvalError("The accepted baseline has invalid user setup metadata.")
+    for field in ("sets", "cases"):
+        records = accepted.get(field, {})
+        if not isinstance(records, dict):
+            raise EvalError(f"The accepted baseline has invalid {field}.")
+        for name, record in records.items():
+            if (not isinstance(record, dict) or not valid_number(record.get("score"), high=1)
+                    or not valid_number(record.get("costPerRunUsd")) or type(record.get("runs")) is not int
+                    or record["runs"] < 1 or (field == "sets" and name not in SETS)
+                    or (field == "cases" and (record.get("set") not in SETS
+                                             or not re.fullmatch(r"[a-zA-Z0-9_-]+", name)
+                                             or ("case" in record and not isinstance(record["case"], str))))):
+                raise EvalError(f"Invalid {field} record in accepted baseline: {name}.")
 
 
 # ---------------------------------------------------------------- command line

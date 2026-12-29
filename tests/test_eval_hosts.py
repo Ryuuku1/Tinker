@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import eval_hosts  # noqa: E402
 import eval_live  # noqa: E402
-from test_eval_live import PYTHON, TempCase, write_case  # noqa: E402
+from test_eval_live import PYTHON, TempCase, git, init_gate_checkout, write_case, write_gate_result  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures" / "eval_hosts"
 FAKE_JUDGE = r'''
@@ -394,6 +394,7 @@ class HostGateTests(TempCase):
         super().setUp()
         write_case(self.tmp, "reg-case", ["review", "regression"])
         write_case(self.tmp, "held-case", ["review", "heldout"])
+        init_gate_checkout(self.tmp)
         self.claude_baseline = self.tmp / "evals" / "live" / "accepted.json"
         self.count = 0
 
@@ -404,11 +405,12 @@ class HostGateTests(TempCase):
                          for n in ("reg-case", "held-case")]}
         if host:
             doc.update(host=host, hostVersion="1.0")
+            for case in doc["cases"]:
+                case["arms"]["with"][0].update(exitStatus=0, timedOut=False)
         if setup:
             doc["userSetup"] = setup
         path = self.tmp / f"result{self.count}.json"
-        path.write_text(json.dumps(doc), encoding="utf-8")
-        return path
+        return write_gate_result(self.tmp, path, doc)
 
     def gate(self, path, *extra):
         return self.main("gate", "--result", str(path), *extra, root=self.tmp)
@@ -471,6 +473,26 @@ class HostRunTests(TempCase):
                 code, out = self.main("run", "--host", "codex", *argv, root=self.tmp)
             self.assertEqual(code, 1)
             self.assertIn(message, out)
+
+    def test_failed_native_wrapper_keeps_receipt_but_exits_nonzero(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        fake = ("import sys; print('{\"type\": \"turn.completed\"}'); sys.exit(7)")
+        real_which = shutil.which
+        with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+             mock.patch.object(eval_hosts, "host_command", return_value=([PYTHON, "-c", fake], None)), \
+             mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+             mock.patch.object(eval_hosts, "user_setup", return_value={}):
+            code, out = self.main("run", "--host", "codex", "--case", "triage-small-task", root=checkout, temp=runs)
+        self.assertEqual(code, 1, out)
+        (path,) = (checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["suiteExitStatus"], 1)
+        self.assertEqual(doc["caseInventory"], eval_live.case_inventory(checkout))
+        (run,) = doc["cases"][0]["arms"]["with"]
+        self.assertEqual((run["exitStatus"], run["score"]), (7, None))
+        self.assertEqual(self.main("gate", "--result", str(path), root=checkout)[0], 2)
 
     def test_host_defaults(self):
         args = eval_live.parser().parse_args(["run", "--host", "codex"])

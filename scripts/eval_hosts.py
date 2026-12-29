@@ -509,14 +509,16 @@ def run_host(args, root, temp, lv):
     run_id = f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     run_dir = Path(temp or tempfile.gettempdir()) / f"tinker_eval_{run_id}"
     tree = run_dir / "tinker"
+    source_commit = lv.checkout_commit(root)
     lv.snapshot(root, tree)
-    fingerprint = lv.tree_fingerprint(tree)
+    measurement = lv.measured_snapshot(tree, source_commit)
+    cases = list(selected(lv, tree, args))
     suite = lv.render_bundle(tree, run_dir / "home") / lv.BUNDLE_EVALS  # the scaffolds, LF and with root.txt
     bash = shutil.which("bash", path=env["PATH"])
     doc = {"host": host, "hostVersion": version(exe), "startedAt": datetime.now(timezone.utc).isoformat(),
            "suite": {"modelOverride": args.model or CODEX_MODEL, "judgeModel": args.judge_model,
                      "effort": args.effort or "provider-default"},
-           "tree": fingerprint, "userSetup": user_setup(host), "costUsd": 0, "cases": []}
+           **measurement, "userSetup": user_setup(host), "costUsd": 0, "cases": []}
     total = sum(args.runs or case.get("runs") or 1 for _, case in cases)
     print(f"Run folder: {run_dir} ({total} {host} runs, one at a time)", flush=True)
     if doc["userSetup"]:
@@ -558,6 +560,8 @@ def run_host(args, root, temp, lv):
             print(f"{name} #{index + 1}: score {run['score']} in {round(seconds)}s"
                   + (f", ERROR {run['error']}" if run["error"] else "") + f" ({verdicts})", flush=True)
         doc["cases"].append({"name": name, "arms": {"with": runs}})
+    failed = bool(stop) or any(lv.run_error(r, native=True) for c in doc["cases"] for r in c["arms"]["with"])
+    doc["suiteExitStatus"] = int(failed)
     doc["judgeCostUsd"] = round(sum(r.get("judgeCostUsd") or 0 for c in doc["cases"] for r in c["arms"]["with"]), 4)
     result = run_dir / "result.json"
     result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -567,4 +571,4 @@ def run_host(args, root, temp, lv):
     print(f"Result: {kept.as_posix()}")
     if stop:
         print(f"Stopped early: {stop}. Retry after the reset; the result stays invalid.", flush=True)
-    return 1 if stop else 0
+    return int(failed)

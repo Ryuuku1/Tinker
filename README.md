@@ -254,9 +254,13 @@ python scripts/usage_report.py --days 7         # tokens and estimated cost per 
 python scripts/cleanup.py --dry-run             # idle temp leftovers it would delete; drop --dry-run to do it
 ```
 
-`reload.py` fetches, removes only worktrees and branches proven merged (an ancestor of
-the default branch, every commit already upstream, or the head of a merged pull
-request), keeps anything dirty, locked or in use, and fast-forwards the default branch.
+`reload.py` fetches, removes only clean, unlocked, unused worktrees whose tips are
+ancestors of the fetched default branch, and fast-forwards the default branch before
+asking Git to delete eligible local branches without force. Exact squash, rebase or
+merged pull request evidence is reported but does not permit automatic deletion.
+Tinker rechecks the branch tip before deletion, but cleanup is not atomic with
+activity in other sessions. `--dry-run` still fetches origin, but doesn't change local
+branches or worktrees.
 Attended chats run it without a gate prompt; unattended scheduled runs deny it without
 `--dry-run`. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
 temp folders after 3 days, Claude session scratchpads after 7 (a session parked on Friday
