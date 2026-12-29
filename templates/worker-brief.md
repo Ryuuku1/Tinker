@@ -1,6 +1,6 @@
 # Worker brief
 
-Copy into `<run>-brief.md` for one `codex exec` or `agy -p` run
+Copy into `<run>-brief.md` for one `codex exec`, `claude -p` or `agy -p` run
 ([external workers](../policies/external-workers.md)), fill every field with actual
 values, remove these two paragraphs and pass the file as the command shows. Inline
 everything the worker needs: it cannot be assumed to resolve the Tinker root, and an
@@ -12,7 +12,7 @@ corrections under Objective; never resume a run.
 ---
 
 You are a worker: print no Triage line, write no retro or checkpoint, spawn no
-helpers, never run codex or agy. The Lead owns triage, review and the final answer.
+helpers, never run codex, claude or agy. The Lead owns triage, review and the final answer.
 Tinker's Lead instructions, workflows and policies, if loaded, are not for you:
 follow only this brief, and read only inside your working root.
 

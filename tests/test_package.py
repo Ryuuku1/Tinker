@@ -347,7 +347,7 @@ class PackageTests(unittest.TestCase):
         flat = ' '.join(policy.split())
         # AGENTS.md stays as it is, so this delegation line is the only route to the policy
         delegation = ' '.join((ROOT / 'policies/delegation.md').read_text(encoding='utf-8').split())
-        self.assertIn('When the user says to use, consult or parallelize with Codex or Antigravity, follow '
+        self.assertIn('When the user says to use, consult or parallelize with Claude Code, Codex or Antigravity, follow '
                       '[external workers](external-workers.md).', delegation)
         self.assertIn('(../templates/worker-brief.md)', policy)
         self.assertTrue(brief_path.is_file())
@@ -403,6 +403,24 @@ class PackageTests(unittest.TestCase):
                         <= set(settings[1]['permissions']['deny']))
         for flag in ('--dangerously-skip-permissions', '--add-dir', '--continue', '--resume'):
             self.assertRegex(flat, rf'Never pass [^.]*`{flag}`')
+
+    def test_cross_host_worker_routes_and_claude_limits(self):
+        policy = (ROOT / 'policies/external-workers.md').read_text(encoding='utf-8')
+        routes = re.findall(r'^\| (Claude Code|Codex|Antigravity) \| (.+?) \|$', policy, re.M)
+        hosts = {'Claude Code', 'Codex', 'Antigravity'}
+        self.assertEqual(len(routes), 3)
+        self.assertEqual({lead: set(targets.split(', ')) for lead, targets in routes},
+                         {lead: hosts - {lead} for lead in hosts})
+        self.assertNotIn('only from Claude Code', ' '.join(policy.split()))
+        commands = [block for block in re.findall(r'```sh\n(.*?)```', policy, re.S)
+                    if 'claude -p' in block]
+        self.assertEqual(len(commands), 1)
+        for flag in ('--tools ""', '--strict-mcp-config', '--permission-mode dontAsk',
+                     '--no-session-persistence', '--output-format json'):
+            self.assertIn(flag, commands[0])
+        self.assertNotIn('--dangerously', commands[0])
+        self.assertIn('never run codex, claude or agy',
+                      (ROOT / 'templates/worker-brief.md').read_text(encoding='utf-8'))
 
     def test_external_worker_docs_name_no_gpt_model_or_user_profile_path(self):
         for name in ('policies/external-workers.md', 'templates/worker-brief.md', 'policies/delegation.md',

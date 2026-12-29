@@ -1,13 +1,23 @@
 # External workers
 
-The Lead can hand bounded work to the Codex CLI (`codex exec`) or the Antigravity
-CLI (`agy -p`, [below](#antigravity)) as an external worker and verify the result;
-it keeps triage, ownership, review and the final answer. This is a recipe the Lead
-runs with its own shell, not a launcher.
+Any of the three hosts can lead. Only the Lead launches workers, verifies their
+work and delivers the answer. Workers cannot delegate back or start other workers.
+
+| Lead | Eligible workers |
+| --- | --- |
+| Claude Code | Codex, Antigravity |
+| Codex | Claude Code, Antigravity |
+| Antigravity | Claude Code, Codex |
+
+Use the target's local CLI with its own signed-in account. Never copy credentials,
+share session identifiers or transfer quota. Respect both hosts' permissions.
+Report unavailable tools, denials or usage limits and keep the affected work with
+the Lead. The user can authorize both eligible workers together and let the Lead
+choose the split.
 
 ## When: the user's words only
 
-Codex works only when the user says so in plain words, in any language, read by
+Each worker runs only when the user says so in plain words, in any language, read by
 intent. It is never automatic, never by quota and never on the Lead's own
 initiative: no slash command, no automation, no usage-based trigger.
 
@@ -37,8 +47,8 @@ initiative: no slash command, no automation, no usage-based trigger.
   ([enforcement](../docs/providers.md#what-is-enforced-where)). In Claude Code's
   default permission mode each still asks once per run; in bypass and auto modes it is
   silent; a Codex host denies it with a request id; an unattended run is denied with
-  no grant path. The Lead never asks again, but the host's gate may. Run either CLI
-  only from Claude Code.
+  no grant path. The Lead never asks again, but the host's gate may. Use the target CLI from either
+  eligible Lead. For Claude Code, require explicit scope even when no gate prompts.
 
 ## Modes and commands
 
@@ -191,6 +201,30 @@ so research that needs the web stays with the [Researcher](../roles/researcher.m
 - Not verified: network in the sandbox, push being blocked, `taskkill` at a limit
   (no run reached one), `unelevated` and `mxc` through `exec`, macOS and Linux
   ([evidence](../docs/providers.md#evidence-status)).
+
+## Claude Code
+
+From Codex or Antigravity, "consult Claude Code", "use Claude Code too for these tasks"
+and "parallelize with Claude Code" select the same scopes as above. Use the
+installed Claude CLI with the provider default. Verify the flags with `claude --help`
+after a version change. Use `claude-<n>-<mode>` under the same evidence directory.
+Supply only the allowed source excerpts in the brief, redacting sensitive data.
+Keep system and host safeguards enabled. No tools, connectors or session reuse.
+
+```sh
+cd <target checkout> && claude -p --tools "" --permission-mode dontAsk \
+  --strict-mcp-config --no-session-persistence --output-format json \
+  < <run>-brief.md > <run>.json 2> <run>.err
+```
+
+For study or plan, require citations to the included paths and check them locally.
+For implementation, give it an isolated worktree as above and ask for a unified
+diff in its answer. The Lead checks every path and hunk, applies only the scoped
+diff after `git apply --check` in that worktree and runs the gate. The worker
+cannot run commands or edit the checkout. Use the same time limits as Codex.
+Require exit zero, a JSON result with `is_error=false` and a complete handoff in
+`result`. Report input and output tokens from `usage` when present. A denied,
+truncated or failed response never counts as completed work.
 
 ## Antigravity
 

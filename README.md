@@ -332,7 +332,8 @@ a Fable chat's model. Fable runs only as the advisor, called at real forks
 ([delegation](policies/delegation.md#advisor)); pin it with
 `"advisorModel": "claude-fable-5-2"` in your Claude Code user settings.
 
-From Claude Code, the Codex CLI joins as an [external worker](policies/external-workers.md)
+Claude Code, Codex and Antigravity can each delegate to either of the other two.
+Only the Lead delegates. Each CLI uses its own quota. For example, the Codex CLI joins as an [external worker](policies/external-workers.md)
 only when you ask in plain words, in any language: "consult Codex" for one read-only
 second opinion, "use Codex too for these tasks", or "parallelize with Codex" to hand it
 the eligible pieces, each edit in its own worktree. It covers only the tasks you name
@@ -342,7 +343,8 @@ tokens and does not ask again within that scope, though in Claude Code's default
 permission mode the installed gate still asks once per `codex exec`. The Antigravity
 CLI joins the same way on "consult Antigravity", "use Antigravity too for these
 tasks" or "parallelize with Antigravity" (or Gemini), pinned for now to Gemini 4
-Hydrogen at xhigh; the installed gate asks once per `agy -p` run the same way.
+Hydrogen at xhigh. Ask to "consult Claude Code" or "parallelize with Claude Code"
+from Codex or Antigravity. Host approval rules still apply.
 
 ### Workflows
 

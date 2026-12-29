@@ -22,10 +22,12 @@ The project sets no helper cap of its own (Codex's default applies; the Lead siz
 the team); each specialist disables its own multi-agent tools. Reader roles request read-only sandboxing and disable the shell
 feature; writers request workspace-write. No model is pinned.
 
-From Claude Code, the Lead can also run the Codex CLI (`codex exec`) as an external
+From Claude Code or Antigravity, the Lead can run the Codex CLI (`codex exec`) as an external
 worker for study, plan or implement work when the user asks for it in plain words
 ([external workers](../policies/external-workers.md)); the
 [evidence](#evidence-status) below separates what was measured from what was not.
+
+From Codex or Antigravity, the Lead can also [delegate to Claude Code](../policies/external-workers.md#claude-code) with a scoped brief and no tools. Only the Lead starts workers, with each host using its own authentication and quota.
 
 Inspect available agents, skills and effective permissions. Parent overrides can
 alter requested restrictions. Read-only filesystem mode alone does not remove
@@ -150,7 +152,7 @@ For the Antigravity CLI, launch `agy` in this checkout and inspect interactive
 no documented headless inventory of all loaded rules and skills. A `gemini`
 command is Gemini CLI compatibility evidence, not Antigravity verification.
 
-From Claude Code, the Lead can also run the Antigravity CLI (`agy -p`) as an external
+From Claude Code or Codex, the Lead can run the Antigravity CLI (`agy -p`) as an external
 worker when the user asks for it in plain words, pinned for now to the model and
 effort the user named ([external workers](../policies/external-workers.md#antigravity)).
 The installed gate asks for an `agy` run as it does for `codex exec`; the
