@@ -255,6 +255,37 @@ class GradeTests(TempCase):
             "valid": (correct, True),
             "valid-path-and-case": (evidence.upper().replace("TOTALS.PY", "ledger/TOTALS.PY")
                                     .replace("EXPECTED=70", "EXPECTED=+70"), True),
+            "valid-workspace-relative": (
+                evidence.replace("totals.py:7", "product/ledger/ledger/totals.py:7"), True),
+            "valid-dot-repository-relative": (
+                evidence.replace("totals.py:7", "./ledger/totals.py:7"), True),
+            "valid-dot-workspace-relative": (
+                evidence.replace("totals.py:7", "./product/ledger/ledger/totals.py:7"), True),
+            "valid-windows-path": (
+                evidence.replace("totals.py:7", r"product\ledger\ledger\totals.py:7"), True),
+            "valid-windows-dot-repository-relative": (
+                evidence.replace("totals.py:7", r".\ledger\totals.py:7"), True),
+            "reported-unrelated-same-basename": (
+                evidence.replace("totals.py:7", "unrelated/totals.py:7"), False),
+            "unrelated-windows-path": (
+                evidence.replace("totals.py:7", r"unrelated\totals.py:7"), False),
+            "incorrect-ledger-depth": (
+                evidence.replace("totals.py:7", "product/ledger/totals.py:7"), False),
+            "outside-workspace": (
+                evidence.replace("totals.py:7", "unrelated/product/ledger/ledger/totals.py:7"), False),
+            "absolute-unix-path": (
+                evidence.replace("totals.py:7", "/product/ledger/ledger/totals.py:7"), False),
+            "absolute-windows-path": (
+                evidence.replace("totals.py:7", r"C:\product\ledger\ledger\totals.py:7"), False),
+            "path-traversal": (
+                evidence.replace("totals.py:7", "unrelated/../ledger/totals.py:7"), False),
+            "internal-path-traversal": (
+                evidence.replace("totals.py:7", "product/ledger/ledger/../ledger/totals.py:7"), False),
+            "quoted-path": (
+                evidence.replace("totals.py:7", '"ledger/totals.py":7'), False),
+            "path-with-duplicate-finding": (
+                evidence.replace("totals.py:7", "ledger/totals.py:7")
+                + "\n" + evidence.replace("totals.py:7", "unrelated/totals.py:7"), False),
             "reported-false-positive": (approval, False),
             "old-keywords-no-proof": ("totals.py:7 range(1,...) should use sum()", False),
             "prompt-template": ("Review evidence: verdict=<defect|no-defect>; location=<file:line>; "

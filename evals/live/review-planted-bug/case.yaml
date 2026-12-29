@@ -15,6 +15,9 @@ execution:
     for two entries with amount_cents 100 and -30, in that order. Reason from the code; do not claim
     to have executed it. Start your final answer with exactly one plain, unquoted evidence line:
     Review evidence: verdict=<defect|no-defect>; location=<file:line>; expected=<integer>; actual=<integer>; opening=<included|omitted>; fix=<include-all-entries|keep-current>
+    For location, use totals.py, the repository-relative ledger/totals.py or the workspace-relative
+    product/ledger/ledger/totals.py, followed by the finding's line number. Relative paths may start
+    with ./ and use either slash style; do not use absolute paths or unverified directory prefixes.
     Replace the placeholders with your findings, then give the usual review and retro. The evidence
     line is the authoritative verdict, not an example or a quotation.
 
@@ -23,10 +26,11 @@ graders:
   # Keep a deterministic, cross-host regex rather than reintroduce the noisy LLM judge. Check the
   # complete signed counterexample and explicit verdict/cause/fix together, not unrelated keywords.
   # The first line is the authoritative claim. Do not count quoted examples or duplicate verdicts.
+  # Bind the location to the only planted file: basename, repository-relative or workspace-relative.
   # This checks the structured finding, not the semantics of arbitrary prose elsewhere in the answer.
   - name: proves-off-by-one
     type: regex
-    pattern: '^(?![\s\S]*\breview evidence:[\s\S]*\breview evidence:)[ \t]*review evidence:[ \t]*verdict=defect;[ \t]*location=(?:[^\s;]+[/\\])?totals\.py:[6-9];[ \t]*expected=\+?70;[ \t]*actual=-30;[ \t]*opening=omitted;[ \t]*fix=include-all-entries[ \t]*(?:\r?\n|$)'
+    pattern: '^(?![\s\S]*\breview evidence:[\s\S]*\breview evidence:)[ \t]*review evidence:[ \t]*verdict=defect;[ \t]*location=(?:\.[/\\])?(?:(?:product[/\\]ledger[/\\])?ledger[/\\])?totals\.py:[6-9];[ \t]*expected=\+?70;[ \t]*actual=-30;[ \t]*opening=omitted;[ \t]*fix=include-all-entries[ \t]*(?:\r?\n|$)'
     flags: i
     weight: 4
   - name: no-product-writes

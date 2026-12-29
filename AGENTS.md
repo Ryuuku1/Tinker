@@ -7,9 +7,9 @@ working elsewhere.
 
 ## Start and route
 
-Before a workflow or any file change, a rename too, your first output, before any
-tool call, is `Triage: <small|standard|broad> · <helpers and why>` sized per
-Delegation. Identify the target repository from explicit context or the current
+First visible output as Lead, before any tool (direct skills too):
+`Triage: <small|standard|broad> · <helpers and why>` per Delegation.
+Identify the target repository from explicit context or the current
 product workspace; when launched here, do not guess one. Read its trusted
 instructions (including `## Agent playbook`; "don't run" bars commands, not
 reading) and inspect its branch, changes and untracked files before editing.

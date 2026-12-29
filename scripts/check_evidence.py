@@ -64,8 +64,8 @@ def digest_or_none(value, sizes):
     return value is None or isinstance(value, str) and len(value) in sizes and bool(re.fullmatch(r"[0-9a-f]+", value))
 
 
-def read_snapshot(path):
-    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+def validate_snapshot(data):
+    """Apply the same checks to inline native output and saved snapshot files."""
     required = {"cwd", "root", "revision", "tracked_diff_sha256", "untracked_present", "files_sha256", "identity"}
     if not isinstance(data, dict) or not required <= data.keys():
         raise ValueError("snapshot is missing source identity fields")
@@ -84,6 +84,10 @@ def read_snapshot(path):
     if data["identity"] != identity:
         raise ValueError("snapshot identity does not match its observed fingerprints")
     return {key: data[key] for key in sorted(required)}
+
+
+def read_snapshot(path):
+    return validate_snapshot(json.loads(Path(path).read_text(encoding="utf-8-sig")))
 
 
 def exit_status(value):
@@ -108,14 +112,20 @@ def main(argv=None):
     capture.add_argument("--cwd", required=True)
     capture.add_argument("--file", action="append", default=[], help="fingerprint an explicit relevant file (including untracked)")
     report = commands.add_parser("receipt", help="format the directly observed check; never executes its command")
-    report.add_argument("--snapshot-file", required=True)
+    source = report.add_mutually_exclusive_group(required=True)
+    source.add_argument("--snapshot-file", help="saved snapshot from before the native check")
+    source.add_argument("--snapshot-json", help="same prior snapshot JSON copied from native stdout (no file needed)")
     report.add_argument("--command", required=True, help="actual check command (redact secrets)")
     report.add_argument("--exit-status", type=exit_status, required=True)
     report.add_argument("--result", required=True, help="observed test counts/result or reason unavailable")
     args = parser.parse_args(argv)
     try:
-        value = (snapshot(args.cwd, args.file) if args.action == "snapshot"
-                 else receipt(read_snapshot(args.snapshot_file), args.command, args.exit_status, args.result))
+        if args.action == "snapshot":
+            value = snapshot(args.cwd, args.file)
+        else:
+            source = (read_snapshot(args.snapshot_file) if args.snapshot_file is not None
+                      else validate_snapshot(json.loads(args.snapshot_json)))
+            value = receipt(source, args.command, args.exit_status, args.result)
     except (OSError, UnicodeError, ValueError) as error:
         parser.exit(2, f"check evidence unavailable: {error}\n")
     print(json.dumps(value, ensure_ascii=True))

@@ -5,29 +5,29 @@ description: Implement a requested feature, refactor or other edit, however smal
 
 # Implement
 
-Resolve this package's [AGENTS.md](../../../AGENTS.md) and its applicable policies
-if not already loaded. Read the target repository's rules and existing user diff,
+Lead: before any tool, send `Triage: <small|standard|broad> · <helpers and why>`
+visibly unless already sent. Workers do not triage.
+
+Load [AGENTS.md](../../../AGENTS.md) and applicable policies if needed. Read the target repository's rules and existing user diff,
 then do the [task start](../../../policies/workspace.md#task-start): its
 `## Agent playbook` section, the latest base and the graph when it says `auto`.
 
-1. Translate the request into observable acceptance criteria and list them before
-   coding, with every attached design (mockup, screenshot, design file) opened before
-   the first change. When a design and the text disagree, ask now; unattended, follow
-   the design and record the disagreement. Inspect the owning symbols, relevant
+1. List observable acceptance criteria and open every attached design before coding.
+   If design and text disagree, ask now; unattended, follow design and record why. Inspect the owning symbols, relevant
    callers and an analogous implementation. Ask only for missing information
    that blocks a safe result. Check any access outside the repository (a database, a
-   design file, a cloud resource) now with one cheap call; report a failure at once.
+   design file, cloud) now with one cheap call; report failure at once.
 2. From here on follow [engineering skills](../../../policies/engineering-skills.md).
    Choose the smallest safe change: does the code need to exist; does the codebase,
    standard library or an existing dependency cover it; only then write new code. Never add a dependency for what those cover, and never trim
    validation, error handling, security or accessibility to save lines. State a
-   short plan for multi-step work; no abstractions made only for the ticket.
+   brief multi-step plan; no ticket-only abstractions.
    A change across areas the playbook gates separately, or of 8+ points, first gets
    [slices](../../../policies/workspace.md#slices) in its checkpoint, run one at a time.
-3. Change only the required code and relevant behavioral tests. Behavior changes
-   start with a failing test; no tests that only mirror wording or
-   trivial implementation details. Inspect dependency, generated-file and schema
-   effects when present.
+3. Change only required code and behavioral tests. Start behavior changes with a
+   failing test; snapshot before red, green and each retry per Evidence below.
+   No wording or trivial implementation tests. Inspect dependency, generated-file
+   and schema effects when present.
 4. Run the playbook's gates, narrowest first; widen only for shared contracts or
    unresolved risk. Investigate failures and keep them in the outcome; a failed,
    unavailable or zero-test gate blocks a "done" claim. Use
