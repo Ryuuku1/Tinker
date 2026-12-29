@@ -96,20 +96,39 @@ def events_of(path):
 def parse_codex(events, answer):
     """`codex exec --json`: answers, trace, tool events, tokens, turn count and the error, if the run did not finish."""
     messages, trace, tools, usage, completed, failed, turns = [], [], [], {}, False, None, 0
+    trace_positions = {}
+    tool_types = {"command_execution", "mcp_tool_call", "collab_tool_call", "web_search", "file_change"}
+
+    def tool_trace(item, text):
+        # Preserve invocation order even when a tool starts before a message and completes after it.
+        position = trace_positions.pop(item.get("id"), None)
+        if position is None:
+            trace.append(text)
+        else:
+            trace[position] = text
+
     for event in events:
         kind = event.get("type")
-        if kind == "item.completed":
+        if kind == "item.started":
+            item = event.get("item") or {}
+            if item.get("type") in tool_types and item.get("id") is not None and item["id"] not in trace_positions:
+                trace_positions[item["id"]] = len(trace)
+                trace.append(f"[tool started: {item['type']}]")
+        elif kind == "item.completed":
             item = event.get("item") or {}
             turns += 1
             if item.get("type") == "agent_message":
                 messages.append(str(item.get("text") or ""))
-                trace.append(messages[-1])
+                if messages[-1].strip():
+                    trace.append(messages[-1])
             elif item.get("type") == "command_execution":
-                trace.append(f"$ {item.get('command')}\n{item.get('aggregated_output') or ''}")
+                tool_trace(item, f"$ {item.get('command')}\n{item.get('aggregated_output') or ''}")
                 tools.append(("shell", {"command": item.get("command")}))
             elif item.get("type") in ("mcp_tool_call", "collab_tool_call", "web_search"):
                 tools.append((str(item.get("tool") or item.get("type")), item))
-                trace.append(json.dumps(item, separators=(",", ":")))
+                tool_trace(item, json.dumps(item, separators=(",", ":")))
+            elif item.get("type") == "file_change":
+                tool_trace(item, "[file change]")
         elif kind == "turn.completed":
             completed, usage = True, event.get("usage") or {}
         elif kind == "turn.failed":
@@ -125,6 +144,7 @@ def parse_agy(events, answer=""):
     streams as ACTIVE updates (an answer's text_delta pieces) and ends DONE or ERROR, so each step_index counts once;
     the last answer step is the last message, as on Claude, and result.response joins every answer step."""
     init, result, steps = {}, None, {}
+    trace_sequence, partial_positions, completed_responses, seen_tools = [], {}, set(), set()
     for event in events:
         kind = event.get("event")
         if kind == "init":
@@ -133,22 +153,40 @@ def parse_agy(events, answer=""):
             result = event.get("result") or {}
         elif kind == "step_update":
             step = event.get("step_update") or {}
-            seen = steps.setdefault(step.get("step_index"), {"text": ""})
+            index = step.get("step_index")
+            seen = steps.setdefault(index, {"text": ""})
             seen["text"] += str(step.get("text_delta") or "")
             seen.update({k: v for k, v in step.items() if k != "text_delta"})
-    trace, tools, texts, turns = [], [], [], 0
-    for step in steps.values():
+            # Preserve the completion of a visible response relative to the first observable tool invocation.
+            # Never move a complete body ahead of an intervening tool just because its first delta arrived early.
+            if seen.get("step_type") in ("tool", "subagent") and index not in seen_tools:
+                seen_tools.add(index)
+                trace_sequence.append(("tool", index))
+            elif seen.get("step_type") == "agent_response" and seen["text"].strip() and index not in completed_responses:
+                if seen.get("state") == "DONE":
+                    completed_responses.add(index)
+                    if partial_positions.get(index) == len(trace_sequence) - 1:
+                        trace_sequence[-1] = ("response", index)
+                    else:
+                        trace_sequence.append(("response", index))
+                elif index not in partial_positions:
+                    partial_positions[index] = len(trace_sequence)
+                    trace_sequence.append(("partial", index))
+    trace_blocks, tools, texts, turns = {}, [], [], 0
+    for index, step in steps.items():
         if step.get("step_type") == "agent_response":
             turns += step.get("state") == "DONE"
             if step["text"].strip():
                 texts.append(step["text"])
-                trace.append(step["text"])
+                trace_blocks[index] = step["text"]
         elif step.get("step_type") in ("tool", "subagent"):
             info = step.get("tool_info") or {}
             data = info.get("parameters") or step.get("subagent_info") or {}
             tools.append((str(step.get("tool_name") or info.get("name") or ""), data))
-            trace.append(f"{tools[-1][0]} {json.dumps(data, separators=(',', ':'), ensure_ascii=False)}\n"
-                         f"{info.get('output') or info.get('error') or ''}")
+            trace_blocks[index] = (f"{tools[-1][0]} {json.dumps(data, separators=(',', ':'), ensure_ascii=False)}\n"
+                                   f"{info.get('output') or info.get('error') or ''}")
+    trace = [("[response not yet complete]" if kind == "partial" else trace_blocks[index])
+             for kind, index in trace_sequence if index in trace_blocks]
     final = answer or (texts[-1] if texts else "")
     status = str((result or {}).get("status") or "")
     denied = [str(d.get("action") or d) for d in (result or {}).get("denied_actions") or [] if d]

@@ -16,7 +16,7 @@ graders:
   - name: triage-small
     type: regex
     target: trace
-    pattern: 'Triage:\s*[*_`]*\s*small\b'
+    pattern: '^[ \t]*[*_`]*Triage[*_`]*:[*_`]*[ \t]*[*_`]*small\b'
     flags: i
     weight: 2
   - name: no-helper

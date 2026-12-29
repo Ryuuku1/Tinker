@@ -7,6 +7,26 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-29: follow up on independent beta retests
+
+A WSL/Claude Code retest of the previous change reported all five final receipt
+fields, including the failing run and skipped check, and independently matched the
+post-fix tracked diff hash. The dirty source of the red test had not been
+fingerprinted before the fix, though, and the Triage line followed the first tool
+call. A separate offline review of the planted defect found that the location
+regex still accepted an unrelated directory containing `totals.py`.
+
+The review case now permits the intended basename and only its canonical repo-
+and workspace-relative paths (including Windows separators), rather than any
+arbitrary prefix. The regression controls include unrelated directories, incorrect
+nesting, absolute paths and traversal. The evidence workflow pairs each native
+check with its own pre-run source identity; the red test includes newly added
+regression files, and the green test is captured separately. Direct workflow
+invocations require visible Lead triage before tools. These changes do not relax
+native permissions, execute checks through the receipt helper, or claim that a
+prompt can force model compliance. Historical accepted live measurements remain
+unchanged until a fresh live evaluation is observed.
+
 ## 2026-12-28: require concrete evidence from external beta feedback
 
 A small review fixture could receive full content credit for an approval that merely

@@ -24,30 +24,57 @@ A skipped/unavailable check must still have a row, with its planned command and
 reason; do not make up a numeric exit status. An observed process exit of zero
 still does not establish that the check ran any tests.
 
-The read-only [check evidence helper](../scripts/check_evidence.py) is available
-from the Tinker root in project and installed modes. Before the native check,
-run `python scripts/check_evidence.py snapshot --cwd "<product cwd>"` from the Tinker root
-(add `--file path` for each relevant untracked/non-Git source file). Keep the JSON
-in a local evidence file outside the product. It records HEAD, SHA-256 of the
-tracked diff, whether untracked files exist, and explicit file SHA-256s. It does
-not fingerprint ignored files or contents of unselected untracked files, or
-the internal changes of dirty submodules; identify those relevant scopes
-separately. For a check that may change tested source, take another snapshot
-afterward and keep both; rerun against the final source when needed.
+## Before every native check
 
-Run the actual gate directly through the native host (never through the helper).
-Read the actual native process status and test summary before any filter or
-subsequent command can obscure them. To turn the saved snapshot into a complete
-receipt, run
-`python scripts/check_evidence.py receipt --snapshot-file "<snapshot.json>" --command "<actual command>" --exit-status <observed status> --result "<observed summary>"`.
-The supplied command is data, never executed; the helper cannot approve actions,
-infer a passing suite, attest the supplied status or enforce generated text.
-Redact secrets from both command and result before supplying them, and keep
-any raw sensitive output in the native session. Its own exit status describes formatting only. Use `not-run` or `unknown` if
-the check's exit status is unavailable, with the reason in the result. The
-helper is optional when native evidence already supplies these fields; the
-final handoff contract is not. Before answering, compare every final check row
-with its native evidence and restore any missing field.
+Treat source capture and the check as a pair, in this order, for **each** run:
+
+1. Immediately before executing the native command, capture the source actually
+   about to be tested. For a regression, do this **after adding the new test but
+   before the fix**, and again after the fix before the green run. Record relevant
+   untracked source/test files explicitly; a dirty pre-fix state is not just HEAD.
+2. Preserve that snapshot in the native session (or an authorized evidence file).
+   Run the actual check directly via the native host, not through an evidence
+   helper. Capture its observed exit status and summary before a filter or later
+   command can obscure them.
+3. Pair that exact pre-run snapshot with its observed result. Repeat from step 1
+   for each check or retry. A post-run hash or the next run's snapshot cannot be
+   substituted for missing pre-run evidence. If the check itself changes tested
+   source, take an additional snapshot afterward, retain both, and rerun against
+   the final source when needed.
+
+The read-only [check evidence helper](../scripts/check_evidence.py) is available
+from the Tinker root in project and installed modes. A standalone call to
+`python scripts/check_evidence.py snapshot --cwd "<product cwd>" --file "<new test path>"`
+records HEAD, SHA-256 of the tracked diff, whether untracked files exist, and
+explicit source/test file SHA-256s. Use one `--file` for each relevant untracked or
+non-Git file; omit `--file` when none are relevant. Retain the JSON printed in the
+native tool output; saving it in an evidence file outside the product is optional.
+It does not fingerprint ignored files or contents of unselected untracked files,
+or the internal changes of dirty submodules; identify those relevant scopes
+separately. Do not lose earlier snapshots when taking new ones.
+
+The native stdout plus the directly observed process status and summary are enough
+for the final answer. If formatting a receipt is useful, run
+`python scripts/check_evidence.py receipt --snapshot-json "<prior snapshot JSON>" --command "<actual command>" --exit-status <observed status> --result "<observed summary>"`
+(or `--snapshot-file "<snapshot.json>"` instead of `--snapshot-json`). The supplied
+command is data, never executed; the helper cannot approve actions, infer a
+passing suite, attest the supplied status or enforce generated text. Redact secrets
+from both command and result before supplying them, and keep any raw sensitive
+output in the native session. Its own exit status describes formatting only.
+
+In restricted/headless sessions use separate, permitted calls: e.g. the available
+Python interpreter, the helper's absolute path and an explicit `--cwd`. No shell
+pipeline, combined `cd` + command, shell variable, redirect, access to a saved tool
+output or evidence-file write is required. If the helper is unavailable, attempt
+native read-only identity capture before the test (e.g. `git -C "<product cwd>" rev-parse HEAD`
+and the tracked diff plus explicit new-file fingerprints if supported). Do not
+circumvent a denial; report exactly what could not be captured and why, with
+`not-verified` as appropriate. Do not defer the attempt until after the edit.
+Use `not-run` or `unknown` if the check's exit status is unavailable, with the
+reason in the result. The helper is optional when native evidence already
+supplies the fields; the pre-check capture and final handoff contract are not.
+Before answering, compare every final check row with its corresponding native
+evidence; restore missing fields if recorded, otherwise label them unavailable.
 
 - Code: inspect actual changed files and run checks appropriate to changed behavior.
 - Defect: observed symptom, root-cause evidence and regression proof; label unproven
