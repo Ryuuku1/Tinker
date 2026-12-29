@@ -290,8 +290,10 @@ origin, but doesn't change local branches or worktrees.
 Attended chats run it without a gate prompt; unattended scheduled runs deny it without
 `--dry-run`. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
 temp folders after 3 days, Claude session scratchpads after 7 (a session parked on Friday
-is four days idle by Monday) and graph backups after 1. It never follows a link, keeps
-locked folders, and only reports evidence build output and Docker space; attended and
+is four days idle by Monday) and graph backups after 1. It skips links and Windows
+reparse points from the selected roots down through managed entries, rechecks entries
+before deletion, keeps locked folders, and only reports evidence build output and Docker
+space. These checks are not atomic with concurrent filesystem changes; attended and
 unattended runs treat it the same way. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Claude workflow and cache views share

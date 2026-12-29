@@ -233,7 +233,17 @@ prompt, the raw event stream, `stderr.txt`, the answer, the workspace,
 status and timeout, also used for offline regrading). The result JSON records the
 host, its CLI version, the model, the effort and the observed process status for
 each run. It also keeps each run's tokens, because neither
-host reports cost. `--adaptive` and `--ablation with-without` stay claude-only.
+host reports cost. `--adaptive` and `--ablation with-without` stay Claude-only.
+
+A native gate requires one recognized version line from a successful `--version`
+probe. It only compares runs with a baseline from the same CLI version. Missing or
+ambiguous version evidence cannot pass or be accepted; a full result with a
+different known version can only be accepted explicitly as a new baseline. Native
+results cannot contain Claude-only baseline top-ups. Native hosts do not
+automatically repeat suspicious cases: a comparable drop of at least 0.67 that meets `--case-drop` but
+has too few runs (six required by default) makes a potential pass unverified.
+Re-run the complete suite at the same model, effort and judge with `--runs 6` (or
+the configured `--case-min-runs`) before trusting the gate or replacing the baseline.
 
 Native local graders use one bounded capture of regular workspace files per pre/post
 state, not repeated live reads. Links, reparse points, multiply-linked files, special

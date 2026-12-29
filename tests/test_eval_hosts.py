@@ -622,15 +622,19 @@ class HostGateTests(TempCase):
         self.claude_baseline = self.tmp / "evals" / "live" / "accepted.json"
         self.count = 0
 
-    def result(self, host=None, score=1.0, setup=None):
+    def result(self, host=None, score=1.0, setup=None, *, version="1.0.0", scores=None):
         self.count += 1
+        scores = scores if scores is not None else {"reg-case": [score], "held-case": [score]}
         doc = {"startedAt": "2026-11-25T00:00:00Z", "suite": {"modelOverride": "m", "judgeModel": "j"},
-               "cases": [{"name": n, "arms": {"with": [{"score": score, "costUsd": 0, "turns": 3, "error": None}]}}
-                         for n in ("reg-case", "held-case")]}
+               "cases": [{"name": n, "arms": {"with": [{"score": v, "costUsd": 0, "turns": 3, "error": None}
+                                                       for v in values]}} for n, values in scores.items()]}
         if host:
-            doc.update(host=host, hostVersion="1.0")
+            doc["host"] = host
+            if version is not None:
+                doc["hostVersion"] = version
             for case in doc["cases"]:
-                case["arms"]["with"][0].update(exitStatus=0, timedOut=False, workspaceVerified=True, workspaceEvidenceVersion=1)
+                for run in case["arms"]["with"]:
+                    run.update(exitStatus=0, timedOut=False, workspaceVerified=True, workspaceEvidenceVersion=1)
         if setup:
             doc["userSetup"] = setup
         path = self.tmp / f"result{self.count}.json"
@@ -651,6 +655,109 @@ class HostGateTests(TempCase):
         code, out = self.gate(self.result("codex", score=0.99))
         self.assertEqual(code, 0, out)
         self.assertIn("reports no cost", out)
+
+    def test_native_version_must_match_to_compare(self):
+        for host in ("codex", "agy"):
+            with self.subTest(host=host):
+                self.assertEqual(self.gate(self.result(host), "--accept")[0], 0)
+                self.assertEqual(self.gate(self.result(host))[0], 0)
+                path = self.result(host, version="2.0.0")
+                code, out = self.gate(path)
+                self.assertEqual(code, 1, out)
+                self.assertIn("host version changed", out.lower())
+                self.assertEqual(self.gate(path, "--accept")[0], 0)
+                self.assertEqual(self.gate(path)[0], 0)
+
+    def test_unknown_native_version_cannot_compare_or_replace_baseline(self):
+        own = self.tmp / "evals" / "live" / "accepted-codex.json"
+        self.assertEqual(self.gate(self.result("codex"), "--accept")[0], 0)
+        before = own.read_bytes()
+        for version in (None, "unknown", " UNKNOWN ", "", "1.0.0\n2.0.0",
+                        "WARNING: use newer launcher", True):
+            with self.subTest(version=version):
+                path = self.result("codex", version=version)
+                for extra in ((), ("--accept",)):
+                    code, out = self.gate(path, *extra)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("UNVERIFIED: native host version unavailable", out)
+                self.assertEqual(own.read_bytes(), before)
+        baseline = json.loads(before)
+        del baseline["hostVersion"]
+        own.write_text(json.dumps(baseline), encoding="utf-8")
+        code, out = self.gate(self.result("codex"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("host version unavailable in the baseline", out)
+        self.assertEqual(self.gate(self.result("codex"), "--accept")[0], 0)
+
+    def test_native_severe_case_is_unverified_until_measured_enough(self):
+        for n in range(4):
+            write_case(self.tmp, f"reg-{n}", ["regression"])
+        scores = {n: [1.0] for n in ("reg-case", "held-case", *(f"reg-{n}" for n in range(4)))}
+        self.assertEqual(self.gate(self.result("codex", scores=scores), "--accept")[0], 0)
+        own = self.tmp / "evals" / "live" / "accepted-codex.json"
+        before = own.read_bytes()
+        for n, score in ((1, 0), (5, 0), (1, 0.33)):
+            with self.subTest(runs=n, score=score):
+                path = self.result("codex", scores={**scores, "reg-0": [score] * n})
+                for extra in ((), ("--accept",)):
+                    code, out = self.gate(path, *extra)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("UNVERIFIED: under-sampled drop", out)
+                    self.assertIn("reg-0", out)
+                    self.assertIn("--runs 6", out)
+                self.assertEqual(own.read_bytes(), before)
+        code, out = self.gate(self.result("codex", scores={**scores, "reg-0": [0.0] * 6}))
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: case", out)
+        for score in (0.3301, 0.5, 1.0):
+            with self.subTest(score=score):
+                self.assertEqual(self.gate(self.result("codex", scores={**scores, "reg-0": [score]}))[0], 0)
+        confirmed_recovery = self.result("codex", scores={**scores, "reg-0": [0.0] + [1.0] * 5})
+        self.assertEqual(self.gate(confirmed_recovery)[0], 0)
+        path = self.result("codex", scores={**scores, "reg-0": [0.0] * 6})
+        code, out = self.gate(path, "--case-min-runs", "7")
+        self.assertEqual(code, 1, out)
+        self.assertIn("--runs 7", out)
+        self.assertIn("UNVERIFIED: under-sampled drop", out)
+
+    def test_native_gate_rejects_baseline_topups_before_pooling_or_acceptance(self):
+        for n in range(4):
+            write_case(self.tmp, f"reg-{n}", ["regression"])
+        scores = {n: [1.0] for n in ("reg-case", "held-case", *(f"reg-{n}" for n in range(4)))}
+        self.assertEqual(self.gate(self.result("codex", scores=scores), "--accept")[0], 0)
+        own = self.tmp / "evals" / "live" / "accepted-codex.json"
+        before = own.read_bytes()
+        baseline = json.loads(before)
+        path = self.result("codex", scores={**scores, "reg-0": [0.0] * 6})
+        code, out = self.gate(path)
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAIL: case", out)
+        result = json.loads(path.read_text(encoding="utf-8"))
+        topup = {"tree": baseline["tree"], "cases": {"reg-0": [{"score": 0.0, "costUsd": 0.0, "turns": 1}] * 2}}
+        for value in (topup, {}, []):
+            path.write_text(json.dumps({**result, "baselineTopUp": value}), encoding="utf-8")
+            code, out = self.gate(path)
+            self.assertEqual(code, 2, out)
+            self.assertIn("native results cannot include baseline top-ups", out)
+        path.write_text(json.dumps({**result, "baselineTopUp": topup}), encoding="utf-8")
+        self.assertEqual(self.gate(path, "--accept")[0], 2)
+        self.assertEqual(own.read_bytes(), before)
+        healthy = self.result("codex", scores=scores)
+        doc = json.loads(healthy.read_text(encoding="utf-8"))
+        healthy.write_text(json.dumps({**doc, "baselineTopUp": None}), encoding="utf-8")
+        self.assertEqual(self.gate(healthy)[0], 0)
+
+    def test_native_changed_fixture_drop_is_not_an_under_sampled_regression(self):
+        for n in range(5):
+            write_case(self.tmp, f"reg-{n}", ["regression"])
+        scores = {n: [1.0] for n in ("reg-case", "held-case", *(f"reg-{n}" for n in range(5)))}
+        self.assertEqual(self.gate(self.result("agy", scores=scores), "--accept")[0], 0)
+        case = self.tmp / eval_live.LIVE / "reg-0" / "case.yaml"
+        case.write_text(case.read_text(encoding="utf-8") + "# changed fixture\n", encoding="utf-8")
+        code, out = self.gate(self.result("agy", scores={**scores, "reg-0": [0.0]}))
+        self.assertEqual(code, 0, out)
+        self.assertIn("new or changed cases, not gated: reg-0", out)
+        self.assertNotIn("under-sampled drop", out)
 
     def test_a_changed_user_setup_cannot_pass(self):
         setup = {"~/.gemini/GEMINI.md": "aaa"}
@@ -703,6 +810,23 @@ class HostGateTests(TempCase):
 
 
 class HostRunTests(TempCase):
+    def test_host_version_requires_one_unambiguous_version_line_from_a_successful_probe(self):
+        for code, stdout, stderr, expected in (
+                (0, "codex-cli 1.2.3\n", "", "codex-cli 1.2.3"),
+                (0, "", "1.2.3\r\n", "1.2.3"),
+                (0, "WARNING: use newer launcher\ncodex-cli 1.2.3-alpha.1+build.9\n", "warning\n",
+                 "codex-cli 1.2.3-alpha.1+build.9"),
+                (0, "WARNING: use newer launcher\n", "1.2.3\n", "1.2.3"),
+                (0, "WARNING: use newer launcher\n", "", "unknown"),
+                (0, "codex-cli 1.2.3\ncodex-cli 1.2.4\n", "", "unknown"),
+                (0, "codex-cli 1.2.3\n", "codex-cli 1.2.4\n", "unknown"),
+                (7, "codex-cli 1.2.3\n", "", "unknown"),
+                (0, "", "", "unknown")):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
+                output = subprocess.CompletedProcess(["native", "--version"], code, stdout, stderr)
+                with mock.patch.object(eval_hosts.subprocess, "run", return_value=output):
+                    self.assertEqual(eval_hosts.version("native"), expected)
+
     def test_refusals_before_any_run(self):
         write_case(self.tmp, "alpha", ["review", "regression"])
         for argv, message in ((("--adaptive",), "claude host only"), (("--ablation", "with-without"), "claude host only")):

@@ -31,7 +31,7 @@ follow only this brief, and read only inside your working root.
 ## Locations
 
 - Target checkout or worktree (your working root): <absolute path>
-- Base revision: <commit>; baseline state: <clean, or the files already changed>
+- Base revision: <immutable commit recorded by the Lead>; baseline state: <clean, or the files already changed>
 
 ## Files you may change
 
@@ -51,7 +51,7 @@ roles/researcher.md, without its web sources>
 
 ## Rules
 
-- Never commit, stage or push.
+- Never commit, stage, push or move HEAD.
 - No network: no web, no package downloads; use local sources only.
 - Change only the files listed above; no other edits, generated files or
   formatting churn.

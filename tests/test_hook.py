@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -981,7 +982,9 @@ class OutputTrimTests(Fixture):
         hook = json.loads(out)["hookSpecificOutput"]
         self.assertEqual(hook["hookEventName"], "PostToolUse")
         result = hook["updatedToolOutput"]
-        saved = self.temp / "tinker-logs" / "toolu_01A.log"
+        files = list(self.temp.glob("tinker-logs-*/stdout-*.log"))
+        self.assertEqual(len(files), 1)
+        saved = files[0]
         self.assertEqual(saved.read_bytes().decode("utf-8"), log)
         self.assertTrue(result["stdout"].startswith("[Tinker trimmed 306 lines"))
         self.assertIn(str(saved), result["stdout"])
@@ -996,7 +999,126 @@ class OutputTrimTests(Fixture):
         result = json.loads(out)["hookSpecificOutput"]["updatedToolOutput"]
         self.assertEqual(result["stdout"], "1 passed\n")
         self.assertTrue(result["stderr"].startswith("[Tinker trimmed"))
-        self.assertTrue((self.temp / "tinker-logs" / "x.stderr.log").is_file())
+        files = list(self.temp.glob("tinker-logs-*/stderr-*.log"))
+        self.assertEqual(len(files), 1)
+        self.assertIn(str(files[0]), result["stderr"])
+        self.assertEqual(files[0].read_bytes().decode("utf-8"), self.long_log())
+
+    def test_raw_logs_use_private_random_names_and_do_not_overwrite(self):
+        # An earlier version used a predictable shared folder and tool-use ID.
+        # Leave a synthetic legacy receipt in place to ensure we never touch it.
+        legacy = self.temp / "tinker-logs" / "toolu_01A.log"
+        legacy.parent.mkdir()
+        legacy.write_text("older receipt\n", encoding="utf-8")
+        seen = set()
+        retained = {}
+        old_umask = os.umask(0o022) if os.name == "posix" else None
+        try:
+            for i in range(2):
+                copies = {"stdout": self.long_log(300 + i), "stderr": self.long_log(303 + i)}
+                code, out, err = self.run_tool("pytest -q", **copies)
+                self.assertEqual((code, err), (0, ""))
+                result = json.loads(out)["hookSpecificOutput"]["updatedToolOutput"]
+                folders = set(self.temp.glob("tinker-logs-*")) - seen
+                self.assertEqual(len(folders), 1)
+                folder = folders.pop()
+                seen.add(folder)
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+                for stream, raw in copies.items():
+                    files = list(folder.glob(f"{stream}-*.log"))
+                    self.assertEqual(len(files), 1)
+                    self.assertIn(str(files[0]), result[stream])
+                    self.assertEqual(files[0].read_bytes().decode("utf-8"), raw)
+                    retained[files[0]] = raw
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+        self.assertEqual(len(seen), 2)
+        for file, raw in retained.items():
+            self.assertEqual(file.read_bytes().decode("utf-8"), raw)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "older receipt\n")
+
+    def test_storage_failure_leaves_original_output_unchanged(self):
+        payload = {"tool_input": {"command": "pytest -q"},
+                   "tool_response": {"stdout": self.long_log(), "stderr": self.long_log()}}
+        out = mock.Mock()
+        out.noop.return_value = 0
+        with mock.patch.object(self.tb.tempfile, "mkdtemp", side_effect=OSError("cannot create directory")):
+            self.assertEqual(self.tb.event_post_tool("claude", payload, out), 0)
+        out.noop.assert_called_once_with()
+        out.updated_output.assert_not_called()
+
+        # If saving the second stream fails, discard only the private files from
+        # this invocation and return the original result, not a partial replacement.
+        original_dir, original_file = tempfile.mkdtemp, tempfile.mkstemp
+        attempts = 0
+
+        def fail_second(**kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                raise OSError("cannot create second file")
+            return original_file(**kwargs)
+
+        out.reset_mock()
+        with mock.patch.object(self.tb.tempfile, "mkdtemp",
+                               side_effect=lambda **kw: original_dir(dir=self.temp, **kw)), \
+                mock.patch.object(self.tb.tempfile, "mkstemp", side_effect=fail_second):
+            self.assertEqual(self.tb.event_post_tool("claude", payload, out), 0)
+        self.assertEqual(attempts, 2)
+        out.noop.assert_called_once_with()
+        out.updated_output.assert_not_called()
+        self.assertFalse(list(self.temp.glob("tinker-logs-*")))
+
+    def test_fdopen_failure_closes_descriptor_and_removes_private_file(self):
+        payload = {"tool_input": {"command": "pytest -q"},
+                   "tool_response": {"stdout": self.long_log(), "stderr": ""}}
+        out = mock.Mock()
+        out.noop.return_value = 0
+        original_dir = tempfile.mkdtemp
+        with mock.patch.object(self.tb.tempfile, "mkdtemp",
+                               side_effect=lambda **kw: original_dir(dir=self.temp, **kw)), \
+                mock.patch.object(self.tb.os, "fdopen", side_effect=OSError("cannot open log")) as fdopen:
+            self.assertEqual(self.tb.event_post_tool("claude", payload, out), 0)
+        out.noop.assert_called_once_with()
+        out.updated_output.assert_not_called()
+        fdopen.assert_called_once()
+        with self.assertRaises(OSError):
+            os.fstat(fdopen.call_args.args[0])
+        self.assertFalse(list(self.temp.glob("tinker-logs-*")))
+
+    def test_partial_write_failure_does_not_replace_output(self):
+        payload = {"tool_input": {"command": "pytest -q"},
+                   "tool_response": {"stdout": self.long_log(), "stderr": ""}}
+        out = mock.Mock()
+        out.noop.return_value = 0
+        original_dir, original_fdopen = tempfile.mkdtemp, os.fdopen
+
+        class BrokenWriter:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.handle.close()
+
+            def write(self, text):
+                self.handle.write(text[:8])
+                raise OSError("disk full")
+
+        with mock.patch.object(self.tb.tempfile, "mkdtemp",
+                               side_effect=lambda **kw: original_dir(dir=self.temp, **kw)), \
+                mock.patch.object(self.tb.os, "fdopen",
+                                  side_effect=lambda *a, **kw: BrokenWriter(original_fdopen(*a, **kw))):
+            self.assertEqual(self.tb.event_post_tool("claude", payload, out), 0)
+        out.noop.assert_called_once_with()
+        out.updated_output.assert_not_called()
+        self.assertFalse(list(self.temp.glob("tinker-logs-*")))
 
     def test_everything_else_passes_untouched(self):
         long = self.long_log()
@@ -1007,7 +1129,7 @@ class OutputTrimTests(Fixture):
             with self.subTest(host=host, command=command):
                 self.assertEqual(self.run_tool(command, stdout=stdout, host=host), (0, "", ""))
         self.assertEqual(self.run_tool("pytest", stdout=long, isImage=True), (0, "", ""))
-        self.assertFalse((self.temp / "tinker-logs").exists())
+        self.assertFalse(list(self.temp.glob("tinker-logs-*")))
         for raw in (b"{broken", b"", b'{"tool_input": "x", "tool_response": []}'):
             with self.subTest(raw=raw):
                 self.assertEqual(self.hook("post-tool", "claude", raw=raw), (0, "", ""))

@@ -1,13 +1,12 @@
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import filter_test_log  # noqa: E402
-from tinker_runtime import trim_stream  # noqa: E402
+from tinker_runtime import PrivateLogStore, trim_stream  # noqa: E402
 
 UNITTEST_LOG = """test_a (tests.test_x.T.test_a) ... ok
 test_b (tests.test_x.T.test_b) ... FAIL
@@ -133,11 +132,12 @@ class FilterTestLogTests(unittest.TestCase):
     def test_trimmed_stream_preserves_colored_summary_not_in_tail_and_full_log(self):
         summary = "\x1b[33m============================ no tests ran in 0.00s ============================\x1b[0m"
         raw = "\n".join([summary] + [f"Passed Suite.Case{i}" for i in range(230)] + ["Ran 230 tests in 2s", "OK"])
-        with tempfile.TemporaryDirectory() as folder:
-            log = Path(folder) / "full.txt"
-            out = trim_stream(raw, log)
-            self.assertIn(summary, out.splitlines())
-            self.assertEqual(raw, log.read_text(encoding="utf-8"))
+        store = PrivateLogStore()
+        self.addCleanup(store.discard)
+        out = trim_stream(raw, "stdout", store)
+        self.assertIn(summary, out.splitlines())
+        self.assertEqual(len(store.files), 1)
+        self.assertEqual(raw, store.files[0].read_text(encoding="utf-8"))
 
     def test_summary_lines_are_kept_past_the_cap(self):
         lines = [f"FAIL: test_{i}" for i in range(80)] + ["Ran 80 tests in 1s", "FAILED (failures=80)"]

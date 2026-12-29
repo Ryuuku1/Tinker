@@ -5,6 +5,12 @@ revision or relevant file/diff fingerprint, exit status and concise result when
 running checks. Keep the raw result in the native session or a local task record
 when continuation needs it; redact secrets before copying output.
 
+Claude's log trimming saves full streams in a randomly named temporary directory
+with private creation permissions on POSIX; the Windows temporary directory's
+access controls depend on the host. If storage fails, keep the original tool
+output. Saved logs can contain raw sensitive data and persist for inspection:
+do not share them unredacted, and remove them when no longer needed.
+
 ## Check receipts and final handoff
 
 For each material check (including a failing baseline or retry), put these fields

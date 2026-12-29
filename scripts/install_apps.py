@@ -627,8 +627,12 @@ class Installer:
                 continue                           # for another installation the folder alone counts, to stay safe
             plugins = (config or {}).get("plugins", {}) if config_status != "unreadable" else None
             choice = plugins.get(name, {}) if isinstance(plugins, dict) else None
-            found[name] = "unknown" if not isinstance(choice, dict) or status == "unreadable" else \
-                not (choice.get("enabled") is False or (manifest or {}).get("disabled"))
+            if (not isinstance(choice, dict) or status == "unreadable"
+                    or ("enabled" in choice and type(choice["enabled"]) is not bool)
+                    or ("disabled" in (manifest or {}) and type(manifest["disabled"]) is not bool)):
+                found[name] = "unknown"
+            else:
+                found[name] = not (choice.get("enabled") is False or (manifest or {}).get("disabled") is True)
         return found
 
     def registration(self, app, other=False):
@@ -729,6 +733,13 @@ class Installer:
             return f"claude plugin marketplace add {bundle}; claude plugin install {self.plugin_id} --scope user{off}"
         return f"codex plugin marketplace add {bundle}; codex plugin add {self.plugin_id}; then trust the hooks in /hooks"
 
+    def antigravity_recovery(self, registration):
+        if registration == "disabled":
+            return f"enable {self.names['folder']} in Antigravity, then re-run the installer with --app antigravity"
+        if registration == "unknown":
+            return "verify Antigravity's plugin settings, then re-run the installer with --app antigravity"
+        return "re-run the installer with --app antigravity to confirm activation"
+
     def switch(self, app):
         """How to make this installation the enabled one in Claude, everywhere or in one project."""
         others = self.beside[app]
@@ -820,6 +831,28 @@ class Installer:
                     apps = [a for a in apps if a not in dependents]
         if not apps:
             return self.finish()
+        # The runtime is shared: every app in this run, and every app already running it, must see the staged
+        # copy deny a tamper payload through its own shell before it replaces the active one. An app outside
+        # this run is tested with the interpreter its installed hooks use.
+        status, previous_config = tinker_runtime.read_state(config)
+        fallback = (previous_config or {}).get("python") if status == "ok" else None
+        active_revisions = {a: e["activated"] for a, e in self.apps.items() if isinstance(e.get("activated"), dict)}
+        # Antigravity discovers local files directly; a render-only bundle may now be enabled.
+        agy_manifest = self.home / ".gemini" / "config" / "plugins" / self.names["folder"] / "plugin.json"
+        agy_recorded = ("antigravity" in self.apps or str(agy_manifest) in self.files or str(agy_manifest) in self.pending)
+        agy_observed = self.plugins("antigravity") if agy_recorded else {}
+        agy_may_run = agy_observed.get(self.names["folder"]) in (True, "unknown")
+        agy_on_disk = self.apps.get("antigravity", {}).get("on_disk")
+        if "antigravity" not in active_revisions and isinstance(agy_on_disk, dict) and agy_observed:
+            active_revisions["antigravity"] = agy_on_disk
+        if agy_may_run and "antigravity" not in apps:
+            known = active_revisions.get("antigravity")
+            previous_python = (known.get("python") or fallback) if isinstance(known, dict) else None
+            if not isinstance(previous_python, str) or not previous_python:
+                self.step("all", "Refused", "an Antigravity plugin can be active, but its installed interpreter is "
+                                            "not recorded; include Antigravity in the reinstall (--app all or "
+                                            "first --app antigravity) before changing the shared runtime")
+                return self.finish(save=False)
         if self.dry:
             self.step("all", "Would write", f"{runtime} (hook runtime, stable path)")
             for name in ("bundle", "antigravity"):
@@ -834,15 +867,9 @@ class Installer:
         except (OSError, ValueError, ImportError) as error:  # tomllib is missing before Python 3.11
             self.step("all", "Failed", f"rendered files did not validate ({error}); nothing was changed")
             return self.finish(cleanup=True)
-        # The runtime is shared: every app in this run, and every app already running it, must see the staged
-        # copy deny a tamper payload through its own shell before it replaces the active one. An app outside
-        # this run is tested with the interpreter its installed hooks use.
-        status, previous_config = tinker_runtime.read_state(config)
-        fallback = (previous_config or {}).get("python") if status == "ok" else None
-        active_apps = {a for a, e in self.apps.items() if isinstance(e.get("activated"), dict)}
         failed = []
-        for app in sorted(set(apps) | active_apps):
-            python = self.python if app in apps else (self.apps[app]["activated"].get("python") or fallback or self.python)
+        for app in sorted(set(apps) | set(active_revisions)):
+            python = self.python if app in apps else (active_revisions[app].get("python") or fallback or self.python)
             try:
                 handler = self.hook_handler(app, staged["runtime"][runtime], python)
             except ValueError as error:
@@ -851,7 +878,7 @@ class Installer:
                 continue
             if not self.self_test(app, handler):
                 failed.append(app)
-        running = [a for a in failed if a in active_apps]
+        running = [a for a in failed if a in active_revisions or (a == "antigravity" and agy_may_run)]
         if running:
             self.step("all", "Refused", f"the staged runtime failed the self-test for {', '.join(running)}, which already "
                                         "run the installed runtime; nothing was activated. Include them in this run "
@@ -888,16 +915,32 @@ class Installer:
             if app == "antigravity":
                 unit = units.get("antigravity", (None, {}))[1]
                 rendered = dict(revision, digest=digest(unit), dir=str(units["antigravity"][0])) if unit else None
-                files_active = registered = "antigravity" in active
+                files_active = "antigravity" in active
+                registration = self.registration(app)
+                registered = files_active and registration == "enabled"
+                previous = entry.get("activated")
+                if files_active:
+                    entry["on_disk"] = rendered
+                elif "on_disk" not in entry and isinstance(previous, dict):
+                    entry["on_disk"] = previous
+                if registration != "enabled":
+                    previous = None
+                if registered:
+                    recovery = None
+                elif not files_active:
+                    recovery = "re-run the installer"
+                else:
+                    recovery = self.antigravity_recovery(registration)
             else:
                 rendered = self.artifacts.get("bundle", {}).get("rendered")
                 files_active = "bundle" in active and (app != "codex" or "agents" in active)
                 registered = files_active and self.register(app)
-            # Registering after a failed activation would load the restored, older files: re-run instead.
-            recovery = None if registered else self.recovery(app) if app != "antigravity" and files_active \
-                else "re-run the installer"
-            entry.update(rendered=rendered, activated=rendered if registered else entry.get("activated"),
-                         registration=self.registration(app), recovery=recovery)
+                registration = self.registration(app)
+                previous = entry.get("activated")
+                # Registering after a failed activation would load the restored, older files: re-run instead.
+                recovery = None if registered else self.recovery(app) if files_active else "re-run the installer"
+            entry.update(rendered=rendered, activated=rendered if registered else previous,
+                         registration=registration, recovery=recovery)
             if app == "codex" and "agents" in active:
                 entry["agents"] = sorted({*map(str, agents), *(p for p in entry.get("agents") or [] if p in kept_agents and p in self.files)})
             if not registered and not any(a == app and action == "Failed" for a, action, _ in self.steps):
@@ -911,6 +954,20 @@ class Installer:
                     "codex": "Restart Codex and trust the Tinker hooks in /hooks (needed after every install); "
                              "skills appear as $<skill>, teammates as @tinker-<role>.",
                     "antigravity": "Restart Antigravity; the rule, skills and tinker-<role> agents load from the plugin."}[app])
+        # A host not being reinstalled can still change its registration outside the installer. Record
+        # the current Antigravity setting without promoting a previously render-only copy to active.
+        agy = self.apps.get("antigravity")
+        if agy is not None and "antigravity" not in apps:
+            previous = agy.get("activated")
+            if "on_disk" not in agy and isinstance(previous, dict):
+                agy["on_disk"] = previous
+            registration = self.registration("antigravity")
+            agy["registration"] = registration
+            if registration != "enabled":
+                agy["activated"] = None
+                agy["recovery"] = self.antigravity_recovery(registration)
+            elif not isinstance(previous, dict):
+                agy["recovery"] = self.antigravity_recovery("enabled")
         settings = {"root": str(self.root), "version": version, "runtime": str(runtime), "python": self.python,
                     "hosts": {app: {"charter_sha256": e["activated"].get("charter_sha256"), "version": e["activated"].get("version")}
                               for app, e in sorted(self.apps.items()) if isinstance(e.get("activated"), dict)}}

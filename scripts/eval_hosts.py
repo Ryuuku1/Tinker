@@ -785,11 +785,26 @@ def user_setup(host):
     return found
 
 
+# Codex reports "codex-cli <version>"; Antigravity reports the version alone.
+HOST_VERSION_LINE = re.compile(r"(?:codex-cli +)?[0-9]+\.[0-9]+\.[0-9]+"
+                               r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+                               r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
+
+
+def known_host_version(value):
+    return isinstance(value, str) and HOST_VERSION_LINE.fullmatch(value) is not None
+
+
 def version(exe):
+    """Read exactly one recognized version from a successful probe, ignoring incidental diagnostics."""
     try:
         proc = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60)
-        return (proc.stdout or proc.stderr).strip().splitlines()[0]
-    except (OSError, subprocess.SubprocessError, IndexError):
+        if proc.returncode:
+            return "unknown"
+        lines = [line for output in (proc.stdout, proc.stderr) for line in map(str.strip, output.splitlines())
+                 if known_host_version(line)]
+        return lines[0] if len(lines) == 1 else "unknown"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return "unknown"
 
 

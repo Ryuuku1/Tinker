@@ -219,7 +219,7 @@ def identity(record, *, result=False):
     require(isinstance(model, str) and model and model.split("@", 1)[0] != "provider-default" and isinstance(judge, str) and judge
             and type(adaptive) is bool and isinstance(setup, dict)
             and all(isinstance(k, str) and isinstance(v, str) for k, v in setup.items())
-            and (host == "claude" or isinstance(version, str) and version.strip() and version.lower() != "unknown"),
+            and (host == "claude" or lv.known_host_version(version)),
             "model, judge, adaptive, setup or host version identity missing")
     return host, model, judge, adaptive, setup, version
 
@@ -282,6 +282,7 @@ def candidate_means(result, files):
     cases = result.get("cases")
     require(isinstance(cases, list) and cases, "candidate has no measured cases")
     native = lv.host_of(result) != "claude"
+    require(not native or result.get("baselineTopUp") is None, "native results cannot include baseline top-ups")
     means = {}
     for case in cases:
         name = case.get("name") if isinstance(case, dict) else None

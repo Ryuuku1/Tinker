@@ -8,8 +8,10 @@ It deletes only:
 - Claude session scratchpads (<temp>/claude/<project>/<session>) whose newest write is --claude-days (7) old. A script
   cannot ask the app which sessions are live, and a session parked on Friday is already four days idle on Monday;
 - graphify's .gfy-replace-bak-* leftovers in the graph caches under <root>/.tinker/graphs, idle a day.
-It never walks into or deletes through a link, keeps a locked folder as in use, and runs one at a time (a lock file
-in the temp folder). It reports without deleting: build output and tool copies under <root>/.tinker/evidence/<task>/
+It skips links and Windows reparse points from each selected root down to managed entries and
+keeps locked folders as in use. Path and activity checks are not atomic with concurrent filesystem changes.
+It runs one at a time (a lock file in the temp folder). It reports without deleting: build output
+and tool copies under <root>/.tinker/evidence/<task>/
 (the task's own end deletes those), and Docker's reclaimable space with ticket-named containers and volumes, because
 the space Docker frees stays inside its disk until Docker is stopped and the disk compacted, which is the user's call.
 --dry-run deletes nothing. Exit 1 only when something failed unexpectedly. Standard library only.
@@ -33,32 +35,84 @@ DAY = 86400
 REPORT_MIN_BYTES = 10 * 1024 * 1024
 
 
+def linked(st):
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def is_link(path):
     """A symlink or, on Windows, any reparse point (a junction is not a symlink to os.path.islink)."""
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    return linked(st)
 
 
-def activity(path, cutoff):
+def managed_stat(base, path, kind=None):
+    """Inspect a regular file or directory through real directories only, beginning at the selected base.
+
+    lstat of the leaf alone cannot detect a linked ancestor. Do not resolve() these paths, which would
+    hide links. The caller chooses the base (system ancestors above that base are outside this check).
+    An absent, unreadable, special or linked component is not a managed entry.
+    """
+    base, path = Path(base), Path(path)
+    try:
+        parts = path.relative_to(base).parts
+    except ValueError:
+        return None
+    if ".." in parts or (not parts and kind == "file"):
+        return None
+    current = base
+    for i, part in enumerate((None, *parts)):
+        if part is not None:
+            current /= part
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return None
+        if linked(st):
+            return None
+        if i < len(parts) or i == 0 or kind == "dir":
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+        elif kind == "file":
+            if not stat.S_ISREG(st.st_mode):
+                return None
+        elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            return None
+    return st
+
+
+def observed(st):
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def activity(path, cutoff, base=None):
     """(newest write, bytes) under path, its own time included, links skipped. Stops at the first write after cutoff:
     then bytes is None, because a recent folder stays whatever its size."""
-    newest = os.lstat(path).st_mtime
+    base = Path(path).parent if base is None else base
+    st = managed_stat(base, path)
+    if st is None:
+        return 0, None
+    newest = st.st_mtime
     if newest >= cutoff:
         return newest, None
-    if not os.path.isdir(path) or is_link(path):
-        return newest, os.lstat(path).st_size
+    if not stat.S_ISDIR(st.st_mode):
+        return newest, st.st_size
     total = 0
-    for folder, dirs, files in os.walk(path, followlinks=False):
+    def unreadable(exc):
+        raise exc  # a partial activity scan cannot prove that the entire directory is idle
+
+    for folder, dirs, files in os.walk(path, followlinks=False, onerror=unreadable):
+        if managed_stat(base, folder, "dir") is None:
+            return newest, None
         dirs[:] = [d for d in dirs if not is_link(os.path.join(folder, d))]
         for name in dirs + files:
             full = os.path.join(folder, name)
             try:
                 st = os.lstat(full)
             except OSError:
-                continue
+                return newest, None
             if st.st_mtime >= cutoff:
                 return st.st_mtime, None
             newest = max(newest, st.st_mtime)
@@ -67,9 +121,15 @@ def activity(path, cutoff):
     return newest, total
 
 
-def folder_bytes(path):
+def folder_bytes(path, base=None):
+    base = path if base is None else base
     total = 0
+    if managed_stat(base, path, "dir") is None:
+        return 0
     for folder, dirs, files in os.walk(path, followlinks=False):
+        if managed_stat(base, folder, "dir") is None:
+            dirs[:] = []
+            continue
         dirs[:] = [d for d in dirs if not is_link(os.path.join(folder, d))]
         for name in files:
             try:
@@ -79,12 +139,25 @@ def folder_bytes(path):
     return total
 
 
-def remove(path):
+def remove(path, base=None):
     """Delete a file or folder without following links (rmtree unlinks a junction or symlink it meets); read-only
     files, such as git objects, are made writable and retried. False when anything is left: it is in use."""
+    def writable(target):
+        st = managed_stat(base, target) if base is not None else os.lstat(target)
+        if st is None or linked(st):
+            raise PermissionError("not retrying through a linked or unavailable path")
+        mode = stat.S_IMODE(st.st_mode) | stat.S_IWRITE
+        if os.chmod in os.supports_follow_symlinks:
+            os.chmod(target, mode, follow_symlinks=False)
+        else:
+            os.chmod(target, mode)
+
     def retry(func, target, _exc):
-        os.chmod(target, stat.S_IWRITE)
+        writable(target)
         func(target)
+
+    if base is not None and managed_stat(base, path) is None:
+        return False
     try:
         if os.path.isdir(path) and not is_link(path):
             shutil.rmtree(path, onexc=retry) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=retry)
@@ -92,10 +165,12 @@ def remove(path):
             try:
                 os.remove(path)
             except PermissionError:
-                os.chmod(path, stat.S_IWRITE)
+                writable(path)
                 os.remove(path)
     except OSError:
         pass
+    if base is not None and managed_stat(base, Path(path).parent, "dir") is None:
+        return False
     return not os.path.lexists(path)
 
 
@@ -134,16 +209,25 @@ class Lock:
     def __init__(self, temp):
         self.path = Path(temp) / "tinker-cleanup.lock"
         self.held = False
+        self.identity = None
 
     def __enter__(self):
         for _ in range(2):
+            if managed_stat(self.path.parent, self.path.parent, "dir") is None:
+                break
             try:
-                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    st = os.fstat(fd)
+                    self.identity = (st.st_dev, st.st_ino)
+                finally:
+                    os.close(fd)
                 self.held = True
                 break
             except FileExistsError:
                 try:
-                    if time.time() - self.path.stat().st_mtime < 3600:
+                    st = managed_stat(self.path.parent, self.path, "file")
+                    if st is None or time.time() - st.st_mtime < 3600:
                         break
                     self.path.unlink()
                 except OSError:
@@ -155,7 +239,9 @@ class Lock:
     def __exit__(self, *_):
         if self.held:
             try:
-                self.path.unlink()
+                st = managed_stat(self.path.parent, self.path, "file")
+                if st is not None and (st.st_dev, st.st_ino) == self.identity:
+                    self.path.unlink()
             except OSError:
                 pass
 
@@ -164,50 +250,64 @@ def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
     now = time.time() if now is None else now
     result = {"removed": [], "in_use": [], "reported": [], "errors": [], "freed": 0}
     candidates = []
-    temp = Path(temp)
-    if temp.is_dir():
+    root, temp = Path(root), Path(temp)
+    if managed_stat(temp, temp, "dir") is not None:
         for entry in temp.iterdir():
-            if TINKER_TEMP.match(entry.name) and not is_link(entry):
-                candidates.append(("Tinker temp", entry, now - tinker_days * DAY, temp))
+            if TINKER_TEMP.match(entry.name) and managed_stat(temp, entry) is not None:
+                candidates.append(("Tinker temp", entry, now - tinker_days * DAY, temp, temp, None))
         claude = temp / "claude"
-        if claude.is_dir() and not is_link(claude):
+        if managed_stat(temp, claude, "dir") is not None:
             for project in claude.iterdir():
-                if project.is_dir() and not is_link(project):
+                if managed_stat(temp, project, "dir") is not None:
                     for session in project.iterdir():
-                        if session.is_dir() and not is_link(session):
-                            candidates.append(("Claude scratchpad", session, now - claude_days * DAY, temp))
-    graphs = Path(root) / ".tinker" / "graphs"
-    if graphs.is_dir():
+                        if managed_stat(temp, session, "dir") is not None:
+                            candidates.append(("Claude scratchpad", session, now - claude_days * DAY, temp, temp, "dir"))
+    graphs = root / ".tinker" / "graphs"
+    if managed_stat(root, graphs, "dir") is not None:
         # graph folders are <scope>/<slug>-<digest>/...; stay above the AST entries, which number in the thousands
         for folder, dirs, files in os.walk(graphs, followlinks=False):
+            if managed_stat(root, folder, "dir") is None:
+                dirs[:] = []
+                continue
             depth = len(Path(folder).relative_to(graphs).parts)
             dirs[:] = [] if depth >= 5 else [d for d in dirs if not is_link(os.path.join(folder, d))]
             for name in files:
-                if name.startswith(".gfy-replace-bak-"):
-                    candidates.append(("Graph leftover", Path(folder) / name, now - DAY, graphs))
-    for kind, path, cutoff, base in candidates:
+                candidate = Path(folder) / name
+                if name.startswith(".gfy-replace-bak-") and managed_stat(root, candidate, "file") is not None:
+                    candidates.append(("Graph leftover", candidate, now - DAY, graphs, root, "file"))
+    for kind, path, cutoff, base, boundary, expected in candidates:
         try:
-            newest, used = activity(path, cutoff)
+            before = managed_stat(boundary, path, expected)
+            if before is None:
+                continue
+            newest, used = activity(path, cutoff, base=boundary)
             if used is None:
                 continue
             shown = path.relative_to(base).as_posix()
-            if dry_run or remove(path):
+            after = managed_stat(boundary, path, expected)
+            if after is None or observed(before) != observed(after) or after.st_mtime >= cutoff:
+                result["in_use"].append(f"{kind} {shown}: path or activity changed")
+                continue
+            if dry_run or remove(path, base=boundary):
                 result["removed"].append((kind, shown, used, time.strftime("%Y-%m-%d", time.localtime(newest))))
                 result["freed"] += used
             else:
                 result["in_use"].append(f"{kind} {shown}: locked or partly removed")
         except OSError as exc:
             result["errors"].append(f"{kind} {path}: {exc}")
-    evidence = Path(root) / ".tinker" / "evidence"
-    if evidence.is_dir():
+    evidence = root / ".tinker" / "evidence"
+    if managed_stat(root, evidence, "dir") is not None:
         try:
             bulky = []
             for folder, dirs, _files in os.walk(evidence, followlinks=False):
+                if managed_stat(root, folder, "dir") is None:
+                    dirs[:] = []
+                    continue
                 depth = len(Path(folder).relative_to(evidence).parts)
                 keep = []
                 for d in dirs:
                     full = Path(folder) / d
-                    if is_link(full):
+                    if managed_stat(root, full, "dir") is None:
                         continue
                     if BUILD_OUTPUT.search(d):
                         bulky.append(full)  # reported whole, so its own bin or obj is not listed again
@@ -215,8 +315,8 @@ def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
                         keep.append(d)
                 dirs[:] = keep
             for path in sorted(bulky):
-                used = folder_bytes(path)
-                if used >= REPORT_MIN_BYTES:
+                used = folder_bytes(path, base=root)
+                if used >= REPORT_MIN_BYTES and managed_stat(root, path, "dir") is not None:
                     result["reported"].append(f"- evidence/{path.relative_to(evidence).as_posix()}: {size(used)} of build "
                                               "output or tools; the task's own end deletes it.")
         except OSError as exc:
@@ -256,6 +356,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.tinker_days < 1 or args.claude_days < 2:
         parser.error("--tinker-days must be at least 1 and --claude-days at least 2")
+    if managed_stat(args.temp, args.temp, "dir") is None:
+        print(f"Refused cleanup: temp root is not an available real directory: {args.temp}", file=sys.stderr)
+        return 1
     print(f"Tinker leftovers sweep{' (dry run)' if args.dry_run else ''}: {args.root}")
     with Lock(args.temp) as lock:
         result = sweep(args.root, args.temp, args.tinker_days, args.claude_days, args.dry_run,

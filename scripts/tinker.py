@@ -1,9 +1,14 @@
 """Local Tinker commands. No model or chat is started."""
 import argparse
+from contextlib import contextmanager
 import datetime
+import errno
+import os
 from pathlib import Path
 import re
+import stat
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -11,6 +16,66 @@ import reload
 import tinker_runtime as runtime
 import update
 import usage_report
+
+
+@contextmanager
+def watch_lock(file, timeout=5.0):
+    """Serialize cooperating watch writers for this installation on a local filesystem."""
+    path = file.with_name(file.name + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # This stable sidecar is never replaced or removed, even after a crash. Never
+    # lock routines.json itself: atomic replacement changes that file's identity.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            raise ValueError("routine lock is not a regular file")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("routine lock is not a regular file")
+        if os.name == "nt":
+            import msvcrt
+
+            def lock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                # The CRT supports locking beyond EOF, so no sentinel byte is needed.
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def unlock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def lock():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def unlock():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                lock()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("routines.json is busy; retry the watch command") from exc
+                time.sleep(min(remaining, 0.05))
+        try:
+            yield
+        finally:
+            unlock()
+    finally:
+        os.close(fd)
 
 
 def instance_for(root):
@@ -108,19 +173,22 @@ def main(argv=None):
             print(runtime.status_text())
             return 0
         file = runtime.state_dir() / "routines.json"
-        status, watches = runtime.read_state(file)
-        if status == "unreadable":
-            raise ValueError("cannot read routines.json")
-        watches = watches or {}
-        if args.remove:
-            if args.name not in watches:
-                raise ValueError("unknown routine")
-            del watches[args.name]
-        else:
+        if not args.remove:
             if not args.app or not args.hours or args.hours < 1 or not Path(args.path).is_dir():
                 raise ValueError("provide --app, positive --hours and an existing directory")
-            watches[args.name] = {"app": args.app, "hours": args.hours, "cwd": str(Path(args.path).resolve())}
-        runtime.write_json(file, watches)
+            watch = {"app": args.app, "hours": args.hours, "cwd": str(Path(args.path).resolve())}
+        with watch_lock(file):
+            status, watches = runtime.read_state(file)
+            if status == "unreadable":
+                raise ValueError("cannot read routines.json")
+            watches = watches or {}
+            if args.remove:
+                if args.name not in watches:
+                    raise ValueError("unknown routine")
+                del watches[args.name]
+            else:
+                watches[args.name] = watch
+            runtime.write_json(file, watches)
         return 0
     except (ValueError, OSError) as exc:
         print(f"tinker: {exc}", file=sys.stderr)

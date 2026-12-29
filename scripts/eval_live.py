@@ -559,6 +559,13 @@ def host_of(record):
     return str(record.get("host") or "claude")
 
 
+def known_host_version(value):
+    """Apply the native runner's version format to saved version identities."""
+    from eval_hosts import known_host_version as recognized  # noqa: PLC0415 (native only)
+
+    return recognized(value)
+
+
 def read_accepted(args, root):
     path = accepted_file(args, root)
     try:
@@ -863,6 +870,22 @@ def uneven_cases(means, accepted):
     return lines
 
 
+def native_short_drops(means, compare, comparable, case_drop, case_min_runs):
+    """Severe, comparable native drops that still need the existing case-collapse sample count."""
+    before = compare.get("cases") or {}
+    threshold = max(COLLAPSE_DROP, case_drop)
+    pending = {}
+    for group, cohort in comparable.items():
+        for name in sorted(cohort):
+            now, baseline = means[name], before[name]
+            drop = baseline["score"] - now["score"]
+            if now["runs"] < case_min_runs and (drop >= threshold or
+                    math.isclose(drop, threshold, rel_tol=0, abs_tol=1e-12)):
+                pending.setdefault(group, []).append(
+                    f"{name} ({baseline['score']:.2f} -> {now['score']:.2f} over {now['runs']} runs)")
+    return pending
+
+
 def gate(args, root):
     result_path = Path(args.result)
     if not result_path.is_file():  # Path("") is the current folder
@@ -883,6 +906,8 @@ def gate(args, root):
         host = host_of(result)
         if host not in ("claude", "codex", "agy"):
             raise EvalError(f"Unknown evaluation host: {host!r}.")
+        if host != "claude" and result.get("baselineTopUp") is not None:
+            raise EvalError("native results cannot include baseline top-ups")
         accepted_path = accepted_file(args, root, host)
         if host != "claude" and accepted_path.resolve() == (Path(root) / LIVE / "accepted.json").resolve():
             raise EvalError(f"a {host} result is never compared with or accepted into the claude baseline "
@@ -939,14 +964,23 @@ def gate(args, root):
         new_model = bool(accepted) and str(accepted.get("model")) != str(model)
         new_judge = bool(accepted) and not new_model and judge_of(accepted) != judge
         new_mode = bool(accepted) and bool(accepted.get("adaptive")) != adaptive
-        new_setup = bool(accepted) and host != "claude" and (accepted.get("userSetup") or {}) != setup
-        fresh = new_model or new_judge or new_mode or new_setup
+        native = host != "claude"
+        version = result.get("hostVersion")
+        base_version = (accepted or {}).get("hostVersion")
+        if native and not known_host_version(version):
+            print("UNVERIFIED: native host version unavailable. Re-run with a CLI whose --version succeeds.")
+            return 1
+        new_setup = bool(accepted) and native and (accepted.get("userSetup") or {}) != setup
+        new_version = bool(accepted) and native and base_version != version
+        fresh = new_model or new_judge or new_mode or new_setup or new_version
         passed = not fresh and bool(summary)
         compare, pooled = (pooled_baseline(accepted, result.get("baselineTopUp")) if accepted and not fresh
                            else (accepted, []))
         paired, notes, collapsed, comparable = (
             paired_sets(means, compare, measured, args.min_paired, args.case_drop, args.case_min_runs)
             if accepted and not fresh else ({}, [], {}, {}))
+        pending = (native_short_drops(means, compare, comparable, args.case_drop, args.case_min_runs)
+                   if native and accepted and not fresh else {})
     except (OSError, ValueError, OverflowError, EvalError) as error:
         print(f"INVALID: {error}")
         return 2
@@ -964,6 +998,8 @@ def gate(args, root):
             verdict = "new mode"
         elif new_setup:
             verdict = "new user setup"
+        elif new_version:
+            verdict = "new host version"
         elif not now:
             verdict = "UNVERIFIED: set absent from current suite"
         elif not base:
@@ -996,6 +1032,8 @@ def gate(args, root):
                     verdict = "FAIL: cost"
                 else:
                     verdict = "pass"
+        if verdict == "pass" and name in pending:
+            verdict = "UNVERIFIED: under-sampled drop"
         passed = passed and verdict == "pass"
         print(f"| {name} | {now['runs'] if now else '-'} | {now['score'] if now else '-'} | "
               f"{base['score'] if base else '-'} | {now['costPerRunUsd'] if now else '-'} "
@@ -1014,6 +1052,10 @@ def gate(args, root):
                          if setup.get(k) != (accepted.get("userSetup") or {}).get(k))
         print(f"The user's own {host} setup changed since the baseline ({', '.join(changed)}): this result cannot "
               "pass the gate; --accept makes it the new baseline.")
+    if new_version:
+        why = (f"host version changed ({base_version} -> {version})" if known_host_version(base_version)
+               else "host version unavailable in the baseline")
+        print(f"Native {why}: this result cannot pass the gate; --accept makes it the new baseline.")
     if not accepted:
         print(f"No baseline at {accepted_path}: review the result, then --accept records the first one.")
     if setup:
@@ -1041,6 +1083,12 @@ def gate(args, root):
     if uneven:
         print("Uneven runs: " + "; ".join(uneven) + ". A mean over fewer runs is the weaker estimate; measure that "
               "side to the same count before trusting a verdict these cases decide.")
+    if pending:
+        for name, lines in pending.items():
+            print(f"UNVERIFIED: under-sampled drop in {name}: {', '.join(lines)}.")
+        print(f"Re-run the complete native suite with --host {host} --runs {args.case_min_runs} "
+              "at the same model, effort and judge before trusting the gate or accepting a baseline.")
+        return 1
     if args.accept:
         cases = {name: {"set": m["set"], "score": round(m["score"], 3), "costPerRunUsd": round(m["costPerRunUsd"], 4),
                         "runs": m["runs"], "case": measured[name]["case"]} for name, m in means.items()}

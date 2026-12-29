@@ -731,6 +731,169 @@ class ActivationTests(InstallCase):
                 self.assertEqual(record["apps"][app]["registration"], "enabled")
                 self.assertEqual(record["apps"][app]["activated"], record["apps"][app]["rendered"])
 
+    @unittest.skipUnless("antigravity" in APPS, "Antigravity needs a path without spaces or ~")
+    def test_antigravity_activation_requires_enabled_registration_after_rendering(self):
+        for name, config, registration in (
+            ("default", None, "enabled"),
+            ("enabled", b'{"plugins":{"tinker":{"enabled":true}}}', "enabled"),
+            ("disabled", b'{"plugins":{"tinker":{"enabled":false}}}', "disabled"),
+            ("unknown", b'{broken', "unknown"),
+        ):
+            with self.subTest(name=name):
+                home = self.home / name
+                settings = home / ".gemini" / "config" / "config.json"
+                if config is not None:
+                    settings.parent.mkdir(parents=True)
+                    settings.write_bytes(config)
+                lines = []
+                installer = install_apps.Installer(home, PYTHON, skip_cli=True, out=lines.append)
+                self.assertEqual(installer.install(["antigravity"]), 0, "\n".join(lines))
+                state = home / ".tinker"
+                record = json.loads((state / "apps.json").read_text(encoding="utf-8"))["apps"]["antigravity"]
+                hosts = json.loads((state / "config.json").read_text(encoding="utf-8"))["hosts"]
+                self.assertEqual(record["registration"], registration)
+                self.assertIsNotNone(record["rendered"])
+                self.assertEqual(record["on_disk"], record["rendered"])
+                self.assertTrue((settings.parent / "plugins" / "tinker" / "plugin.json").is_file())
+                if config is None:
+                    self.assertFalse(settings.exists())
+                else:
+                    self.assertEqual(settings.read_bytes(), config)
+                if registration == "enabled":
+                    self.assertEqual(record["activated"], record["rendered"])
+                    self.assertIn("antigravity", hosts)
+                    self.assertTrue(any("Restart Antigravity" in line for line in lines), lines)
+                    self.assertIsNone(record["recovery"])
+                else:
+                    self.assertIsNone(record["activated"])
+                    self.assertNotIn("antigravity", hosts)
+                    self.assertFalse(any("Restart Antigravity" in line for line in lines), lines)
+                    self.assertTrue(any("Pending" in line for line in lines), lines)
+                    self.assertIn("enable tinker" if registration == "disabled" else "plugin settings", record["recovery"])
+
+    @unittest.skipUnless("antigravity" in APPS, "Antigravity needs a path without spaces or ~")
+    def test_antigravity_reinstall_does_not_report_previously_enabled_plugin_as_active(self):
+        self.assertEqual(self.install(("antigravity",), skip_cli=True), 0)
+        self.assertIsNotNone(self.record()["apps"]["antigravity"]["activated"])
+        settings = self.home / ".gemini" / "config" / "config.json"
+        config = b'{"plugins":{"tinker":{"enabled":false}}}'
+        settings.write_bytes(config)
+        self.lines.clear()
+        self.assertEqual(self.install(("antigravity",), skip_cli=True), 0, "\n".join(self.lines))
+        self.assertEqual(settings.read_bytes(), config)
+        record = self.record()["apps"]["antigravity"]
+        self.assertEqual(record["registration"], "disabled")
+        self.assertIsNone(record["activated"])
+        hosts = json.loads((self.home / ".tinker" / "config.json").read_text(encoding="utf-8"))["hosts"]
+        self.assertNotIn("antigravity", hosts)
+        self.assertFalse(self.steps("Next"))
+
+    @unittest.skipUnless("antigravity" in APPS, "Antigravity needs a path without spaces or ~")
+    def test_rendered_antigravity_plugin_still_gets_shared_runtime_self_test(self):
+        settings = self.home / ".gemini" / "config" / "config.json"
+        settings.parent.mkdir(parents=True)
+        settings.write_bytes(b'{"plugins":{"tinker":{"enabled":false}}}')
+        self.assertEqual(self.install(("antigravity",), skip_cli=True), 0)
+        settings.write_bytes(b'{"plugins":{"tinker":{"enabled":true}}}')
+        with mock.patch.object(install_apps.Installer, "self_test", autospec=True, return_value=True) as test:
+            self.assertEqual(self.install(("claude",), skip_cli=True), 0, "\n".join(self.lines))
+        self.assertEqual({call.args[1] for call in test.call_args_list}, {"claude", "antigravity"})
+
+    @unittest.skipUnless("antigravity" in APPS, "Antigravity needs a path without spaces or ~")
+    def test_other_host_refresh_reconciles_antigravity_without_claiming_unconfirmed_activation(self):
+        enabled = b'{"plugins":{"tinker":{"enabled":true}}}'
+        disabled = b'{"plugins":{"tinker":{"enabled":false}}}'
+        for initial in (enabled, disabled):
+            for name, external in (("enabled", enabled), ("disabled", disabled), ("unknown", b'{broken')):
+                with self.subTest(initial=initial, external=external):
+                    home = self.home / (("enabled" if initial == enabled else "disabled") + "-" + name)
+                    settings = home / ".gemini" / "config" / "config.json"
+                    settings.parent.mkdir(parents=True)
+                    settings.write_bytes(initial)
+                    lines = []
+                    make = lambda: install_apps.Installer(home, PYTHON, skip_cli=True, out=lines.append)
+                    self.assertEqual(make().install(["antigravity"]), 0, "\n".join(lines))
+                    state = home / ".tinker"
+                    read_record = lambda: json.loads((state / "apps.json").read_text(encoding="utf-8"))
+                    old = read_record()["apps"]["antigravity"]
+                    # A previously confirmed revision can predate the separate on-disk field.
+                    if initial == enabled:
+                        manifest = read_record()
+                        manifest["apps"]["antigravity"].pop("on_disk")
+                        (state / "apps.json").write_text(json.dumps(manifest), encoding="utf-8")
+                    settings.write_bytes(external)
+                    with mock.patch.object(install_apps.Installer, "self_test", autospec=True, return_value=True) as test:
+                        self.assertEqual(make().install(["claude"]), 0, "\n".join(lines))
+                    self.assertEqual({call.args[1] for call in test.call_args_list}, {"claude", "antigravity"})
+                    record = read_record()["apps"]["antigravity"]
+                    self.assertEqual(record["registration"], name)
+                    self.assertEqual(record["on_disk"], old["on_disk"])
+                    self.assertEqual(record["rendered"], old["rendered"])
+                    self.assertEqual(settings.read_bytes(), external)
+                    confirmed = initial == enabled and name == "enabled"
+                    self.assertEqual(record["activated"], old["activated"] if confirmed else None)
+                    hosts = json.loads((state / "config.json").read_text(encoding="utf-8"))["hosts"]
+                    self.assertEqual("antigravity" in hosts, confirmed)
+                    if not confirmed:
+                        self.assertIn("--app antigravity", record["recovery"])
+
+    @unittest.skipUnless("antigravity" in APPS, "Antigravity needs a path without spaces or ~")
+    def test_other_host_refresh_refuses_enabled_or_unknown_legacy_antigravity_without_revision(self):
+        enabled = b'{"plugins":{"tinker":{"enabled":true}}}'
+        disabled = b'{"plugins":{"tinker":{"enabled":false}}}'
+        for name, external in (("enabled", enabled), ("unknown", b'{broken'), ("disabled", disabled)):
+            with self.subTest(name=name):
+                home = self.home / name
+                lines = []
+                make = lambda: install_apps.Installer(home, PYTHON, skip_cli=True, out=lines.append)
+                self.assertEqual(make().install(["antigravity"]), 0, "\n".join(lines))
+                state = home / ".tinker"
+                apps = state / "apps.json"
+                record = json.loads(apps.read_text(encoding="utf-8"))
+                version = record["apps"]["antigravity"]["activated"]["version"]
+                record["schema"] = 1
+                record["apps"]["antigravity"] = {"version": version, "registered": False}
+                apps.write_text(json.dumps(record), encoding="utf-8")
+                settings = home / ".gemini" / "config" / "config.json"
+                settings.write_bytes(external)
+                runtime = state / "runtime" / "tinker_runtime.py"
+                config = state / "config.json"
+                before = {p: p.read_bytes() for p in (apps, runtime, config)}
+                with mock.patch.object(install_apps.Installer, "self_test", autospec=True, return_value=True) as test:
+                    result = make().install(["claude"])
+                if name == "disabled":
+                    self.assertEqual(result, 0, "\n".join(lines))
+                    self.assertEqual({call.args[1] for call in test.call_args_list}, {"claude"})
+                    updated = json.loads(apps.read_text(encoding="utf-8"))["apps"]["antigravity"]
+                    self.assertEqual(updated["registration"], "disabled")
+                    self.assertIsNone(updated["activated"])
+                    self.assertIn("--app antigravity", updated["recovery"])
+                else:
+                    self.assertEqual(result, 1, "\n".join(lines))
+                    test.assert_not_called()
+                    self.assertTrue(any("installed interpreter is not recorded" in line for line in lines), lines)
+                    self.assertEqual({p: p.read_bytes() for p in before}, before)
+                self.assertEqual(settings.read_bytes(), external)
+
+    def test_antigravity_explicit_nonboolean_registration_is_unknown(self):
+        settings = self.home / ".gemini" / "config" / "config.json"
+        manifest = settings.parent / "plugins" / "tinker" / "plugin.json"
+        manifest.parent.mkdir(parents=True)
+        for value in (None, "false", 0, 1, {}, []):
+            with self.subTest(value=value):
+                manifest.write_text('{"name":"tinker"}', encoding="utf-8")
+                settings.write_text(json.dumps({"plugins": {"tinker": {"enabled": value}}}), encoding="utf-8")
+                self.assertEqual(self.installer().registration("antigravity"), "unknown")
+                manifest.write_text(json.dumps({"name": "tinker", "disabled": value}), encoding="utf-8")
+                settings.write_text('{"plugins":{"tinker":{"enabled":true}}}', encoding="utf-8")
+                self.assertEqual(self.installer().registration("antigravity"), "unknown")
+        for choice, plugin, expected in (({}, {}, "enabled"), ({"enabled": True}, {"disabled": False}, "enabled"),
+                                         ({"enabled": False}, {}, "disabled"), ({}, {"disabled": True}, "disabled")):
+            with self.subTest(choice=choice, plugin=plugin):
+                settings.write_text(json.dumps({"plugins": {"tinker": choice}}), encoding="utf-8")
+                manifest.write_text(json.dumps({"name": "tinker", **plugin}), encoding="utf-8")
+                self.assertEqual(self.installer().registration("antigravity"), expected)
+
     def test_unreadable_host_settings_refuse_install_and_keep_uninstall_unknown(self):
         settings = self.home / ".claude" / "settings.json"
         settings.parent.mkdir()
@@ -773,7 +936,7 @@ class ActivationTests(InstallCase):
         self.assertIn("checkout changed since install of this app (codex)", context)
 
     def test_an_earlier_manifest_is_read_as_is_and_migrated_only_by_an_install(self):
-        self.install(skip_cli=True)
+        self.install(("claude", "codex"), skip_cli=True)
         state = self.home / ".tinker"
         current = self.record()
         config = {"root": str(ROOT), "version": "0.3.20260101000000", "runtime": str(state / "runtime" / "tinker_runtime.py"),

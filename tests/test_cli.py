@@ -1,15 +1,92 @@
 import contextlib
 import io
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import tinker
+
+
+# Instrument only the disposable subprocess, keeping the real CLI and OS lock.
+# Seeing either a real kernel contention or B's post-read marker removes the
+# scheduling guess from the race reproducer.
+WATCH_CHILD = r"""
+import errno
+import os
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+import tinker
+
+mode, folder = sys.argv[2], Path(sys.argv[3])
+read_state = tinker.runtime.read_state
+
+def observed_read_state(file):
+    result = read_state(file)
+    if Path(file).name == "routines.json":
+        (folder / (mode + "-read")).touch()
+        if mode == "paused":
+            deadline = time.monotonic() + 15
+            while not (folder / "release").exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("test controller did not release paused read")
+                time.sleep(0.01)
+    return result
+
+tinker.runtime.read_state = observed_read_state
+if mode == "contender":
+    # Observe a failed nonblocking kernel call without faking its result.
+    if os.name == "nt":
+        import msvcrt
+        module, name = msvcrt, "locking"
+    else:
+        import fcntl
+        module, name = fcntl, "flock"
+    native = getattr(module, name)
+
+    def observed_lock(*args):
+        try:
+            return native(*args)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                (folder / "contended").touch()
+            raise
+
+    setattr(module, name, observed_lock)
+sys.exit(tinker.main(sys.argv[4:]))
+"""
+
+
+LOCK_HOLDER = r"""
+# A separate process uses the native primitives directly. Intentionally killed
+# without unlocking, to exercise recovery independently of the CLI helper.
+import os
+from pathlib import Path
+import sys
+import time
+
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+if os.name == "nt":
+    import msvcrt
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+Path(sys.argv[2]).touch()
+while True:
+    time.sleep(0.1)
+"""
 
 
 class TerminalTests(unittest.TestCase):
@@ -21,6 +98,147 @@ class TerminalTests(unittest.TestCase):
             self.assertIn("review: no recorded run", tinker.runtime.status_text())
             self.assertEqual(tinker.main([*args, "--remove"]), 0)
             self.assertNotIn("review: no recorded run", tinker.runtime.status_text())
+
+
+    @staticmethod
+    def _watch_env(home):
+        return dict(os.environ, HOME=str(home), USERPROFILE=str(home))
+
+    @staticmethod
+    def _watch_args(name, *extra, instance="personal"):
+        return ["watch", name, "--instance", instance, *extra]
+
+    def _run_watch(self, home, name, *extra, instance="personal"):
+        args = self._watch_args(name, *extra, instance=instance)
+        return subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "tinker.py"), *args],
+                              env=self._watch_env(home), cwd=home, capture_output=True, text=True, timeout=15)
+
+    def _start_watch(self, home, mode, name, *extra):
+        args = self._watch_args(name, *extra)
+        proc = subprocess.Popen([sys.executable, "-B", "-c", WATCH_CHILD, str(ROOT / "scripts"),
+                                 mode, str(home), *args], env=self._watch_env(home), cwd=home,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return proc
+
+    @staticmethod
+    def _reap(proc):
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def _wait_marker(self, folder, proc, *markers):
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            for marker in markers:
+                if (folder / marker).exists():
+                    return marker
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                self.fail(f"child exited before {markers}: {proc.returncode}, {out}, {err}")
+            time.sleep(0.01)
+        self.fail(f"child never signaled {markers}")
+
+    def _assert_success(self, result):
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
+    def test_watch_concurrent_updates_do_not_lose_successful_changes(self):
+        for remove in (False, True):
+            with self.subTest(remove=remove), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                add = ("--app", "codex", "--hours", "48")
+                self._assert_success(self._run_watch(home, "existing", *add))
+                state = home / ".tinker-personal" / "routines.json"
+                paused = contender = None
+                try:
+                    paused = self._start_watch(home, "paused", "first", *add)
+                    self._wait_marker(home, paused, "paused-read")
+                    extras = ("--remove",) if remove else add
+                    contender = self._start_watch(home, "contender",
+                                                  "existing" if remove else "second", *extras)
+                    observed = self._wait_marker(home, contender, "contended", "contender-read")
+                    if observed == "contender-read":
+                        # Unlocked implementations reach B's read while A's stale
+                        # snapshot is held; B writes first, conclusively reproducing
+                        # the original lost update.
+                        out, err = contender.communicate(timeout=10)
+                        self.assertEqual(contender.returncode, 0, (out, err))
+                    (home / "release").touch()
+                    for proc in (paused, contender):
+                        out, err = proc.communicate(timeout=10)
+                        self.assertEqual(proc.returncode, 0, (out, err))
+                    expected = {"first"} if remove else {"existing", "first", "second"}
+                    self.assertEqual(set(json.loads(state.read_text())), expected)
+                    self.assertTrue(state.with_name("routines.json.lock").is_file())
+                finally:
+                    (home / "release").touch()
+                    self._reap(paused)
+                    self._reap(contender)
+
+    def test_watch_busy_then_recovers_after_lock_holder_is_killed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            add = ("--app", "codex", "--hours", "48")
+            self._assert_success(self._run_watch(home, "existing", *add))
+            state = home / ".tinker-personal" / "routines.json"
+            sidecar = state.with_name("routines.json.lock")
+            original = state.read_bytes()
+            holder = subprocess.Popen([sys.executable, "-B", "-c", LOCK_HOLDER,
+                                       str(sidecar), str(home / "held")],
+                                      cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self._wait_marker(home, holder, "held")
+                identity = (sidecar.stat().st_dev, sidecar.stat().st_ino)
+                # Independent installation must not be blocked by this lock.
+                self._assert_success(self._run_watch(home, "other", *add, instance="other"))
+                start = time.monotonic()
+                result = self._run_watch(home, "blocked", *add)
+                self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+                self.assertIn("busy", result.stderr)
+                self.assertLess(time.monotonic() - start, 14)
+                self.assertEqual(state.read_bytes(), original)
+            finally:
+                self._reap(holder)
+            # Windows may release byte locks after a terminated process is reaped,
+            # hence the ordinary bounded retry in watch_lock also covers recovery.
+            self._assert_success(self._run_watch(home, "recovered", *add))
+            self.assertEqual(set(json.loads(state.read_text())), {"existing", "recovered"})
+            info = sidecar.stat()
+            self.assertEqual((info.st_dev, info.st_ino), identity)
+
+    def test_watch_error_releases_lock_without_overwriting_corrupt_state(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(Path, "home", return_value=Path(tmp)), \
+                mock.patch.object(tinker.runtime, "_instance", ""):
+            home = Path(tmp)
+            add = ("--app", "codex", "--hours", "48")
+            args = ["watch", "existing", "--instance", "personal", *add]
+            state = home / ".tinker-personal" / "routines.json"
+            state.parent.mkdir()
+            state.write_bytes(b"not valid JSON")
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(tinker.main(args), 1)
+            self.assertEqual(state.read_bytes(), b"not valid JSON")
+            state.write_text("{}")
+            with mock.patch.object(tinker.runtime, "write_json", side_effect=OSError("test failure")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(tinker.main(args), 1)
+            self.assertEqual(state.read_text(), "{}")
+            self._assert_success(self._run_watch(home, "recovered", *add))
+            self.assertEqual(set(json.loads(state.read_text())), {"recovered"})
+
+    def test_watch_rejects_nonregular_lock_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state = home / ".tinker-personal" / "routines.json"
+            state.parent.mkdir()
+            state.write_text("{}")
+            state.with_name("routines.json.lock").mkdir()
+            result = self._run_watch(home, "blocked", "--app", "codex", "--hours", "48")
+            self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+            self.assertEqual(state.read_text(), "{}")
 
     def test_teach_scopes_example_to_file(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tinker, "ROOT", Path(tmp)):

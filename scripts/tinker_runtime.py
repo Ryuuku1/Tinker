@@ -1650,15 +1650,55 @@ RUNNER_RX = re.compile(
     r"|(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-File\s+\S*(?:test|build)\S*\.ps1)\b")
 
 
-def trim_stream(text, log):
-    """The failures and the last lines of a stream longer than TRIM_LIMIT lines, after saving all of it to `log`;
+class PrivateLogStore:
+    """One lazy, randomly named directory per tool result; never overwrite existing logs."""
+
+    def __init__(self):
+        self.folder = None
+        self.files = []
+
+    def save(self, stream, text):
+        # mkdtemp/mkstemp use restrictive creation modes (0700/0600 on POSIX).
+        # On Windows these use the host's temporary-directory security defaults.
+        if self.folder is None:
+            self.folder = Path(tempfile.mkdtemp(prefix="tinker-logs-"))
+        fd, name = tempfile.mkstemp(prefix=f"{stream}-", suffix=".log", dir=self.folder)
+        log = Path(name)
+        self.files.append(log)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with handle:
+            handle.write(text)
+        return log
+
+    def discard(self):
+        # Only clean up files we created during this tool result; do not recursively
+        # traverse the temporary directory or remove any previous evidence.
+        for log in self.files:
+            try:
+                log.unlink()
+            except OSError:
+                pass
+        if self.folder is not None:
+            try:
+                self.folder.rmdir()
+            except OSError:
+                pass
+
+
+def trim_stream(text, stream, store):
+    """The failures and the last lines of a long stream, after saving all of it.
     None when the stream is short enough to pass unchanged."""
     lines = re.split(r"\r?\n", text.rstrip("\r\n"))
     if len(lines) <= TRIM_LIMIT:
         return None
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "w", encoding="utf-8", errors="replace", newline="") as handle:
-        handle.write(text)
+    log = store.save(stream, text)
     return "\n".join([f"[Tinker trimmed {len(lines)} lines to the failures and the last {TRIM_TAIL} lines; the full "
                       f"output is {log}]", summarize(lines, TRIM_FAILURES, tail=0), "...", *lines[-TRIM_TAIL:]])
 
@@ -1812,14 +1852,18 @@ def event_post_tool(host, payload, out):
     if (host != "claude" or not isinstance(command, str) or not RUNNER_RX.search(command)
             or not isinstance(response, dict) or response.get("isImage")):
         return out.noop()
-    name = re.sub(r"[^A-Za-z0-9_-]", "", str(payload.get("tool_use_id") or ""))[:80] or os.urandom(8).hex()
-    folder = Path(tempfile.gettempdir()) / "tinker-logs"
+    store = PrivateLogStore()
     streams, changed = {}, False
-    for stream, suffix in (("stdout", ""), ("stderr", ".stderr")):
-        text = response.get(stream) if isinstance(response.get(stream), str) else ""
-        trimmed = trim_stream(text, folder / f"{name}{suffix}.log")
-        streams[stream] = text if trimmed is None else trimmed
-        changed = changed or trimmed is not None
+    try:
+        for stream in ("stdout", "stderr"):
+            text = response.get(stream) if isinstance(response.get(stream), str) else ""
+            trimmed = trim_stream(text, stream, store)
+            streams[stream] = text if trimmed is None else trimmed
+            changed = changed or trimmed is not None
+    except Exception:
+        # Never replace any stream unless all raw output we trimmed was saved.
+        store.discard()
+        return out.noop()
     if not changed:
         return out.noop()
     # The Bash output shape the hooks reference documents; Claude ignores a value that does not match the tool's

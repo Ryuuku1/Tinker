@@ -96,6 +96,20 @@ MSYS_NO_PATHCONV=1 codex exec --ignore-user-config -s workspace-write \
 
 ## Run
 
+For every Lead Git invocation below (base resolution, worktree creation, identity,
+inventory, staging, diff, export and application), use the explicit checkout in
+a native process with repository-context overrides removed from that process's
+environment only. Remove the names from `git rev-parse --local-env-vars`, including
+`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE` and
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_REPLACE_REF_BASE`; also remove
+`GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`, `GIT_NAMESPACE`,
+`GIT_EXTERNAL_DIFF` and `GIT_DIFF_OPTS`. Match names
+case-insensitively on Windows. Set `GIT_NO_REPLACE_OBJECTS=1` and use
+`-c core.fsmonitor=false` for identity, inventory, staging and diff commands. Do not
+change the user's environment or Git configuration. If the host cannot establish
+that command context, do the work in the Lead without accepting a worker result.
+
 1. When `codex --version` differs from the version the smoke tests in
    [providers evidence](../docs/providers.md#evidence-status) ran on, before the first
    run in that chat:
@@ -108,28 +122,57 @@ MSYS_NO_PATHCONV=1 codex exec --ignore-user-config -s workspace-write \
      [success and failure](#success-and-failure) and
      [before accepting](#before-accepting) apply to it, and its tokens are reported
      like any run.
-2. Write the brief with the file tool from the [worker brief](../templates/worker-brief.md)
-   to `<run>-brief.md`. Never write brief, log or answer into the target repository.
-3. Implement only: create the worktree from the base
-   (`git -C <repo> worktree add <worktree> -b <branch> origin/<base>`) and restore its
-   dependencies.
-4. Before dispatch, record the run in the checkpoint's helpers line (the actual
-   worker contributions): `codex exec`, mode, working root, brief path, with the log
-   and answer beside it. For implement this is the writing grant.
-5. Start the command with `run_in_background`. Find its process by the unique `-o`
-   path as written in the command, never by image name alone, and record the PID:
+2. Reserve a fresh, unused `<run>` prefix for each invocation, including retries.
+   Never write brief, log or answer into the target repository.
+3. Implement only: verify `git -C <repo> rev-parse --show-toplevel` resolves to the
+   intended checkout root and record its common Git directory using
+   `git -C <repo> rev-parse --path-format=absolute --git-common-dir`. Resolve the
+   intended base ref once with
+   `git -C <repo> rev-parse --verify "origin/<base-ref>^{commit}"`. Require exit
+   zero and record the resulting immutable commit as `<base-oid>`. Create the
+   worktree with `git -C <repo> worktree add <worktree> -b <branch> <base-oid>`
+   and restore its dependencies. Before dispatch, require its reported top-level
+   to resolve to the intended `<worktree>` path, its common Git directory to match
+   the recorded repository's, HEAD to equal `<base-oid>`, and its index and
+   non-ignored working tree to be clean. Record that verified root and absolute
+   Git metadata directory; never record an unexpected root as the baseline.
+4. Write the brief with the file tool from the [worker brief](../templates/worker-brief.md)
+   to `<run>-brief.md`. Before dispatch, record the run in the checkpoint's helpers
+   line (the actual worker contributions): `codex exec`, mode, working root, brief
+   path, with the log and answer beside it. For implement include the recorded root,
+   Git directory, common Git directory and `<base-oid>`; this is the writing grant. The brief's base is
+   that commit, not a ref looked up again later.
+5. Use `run_in_background` only if the host exposes the actual worker process
+   completion and exit status and supported timeout controls; otherwise use a native
+   foreground execution with timeout support or a native process handle that
+   provides that status and timeout control. If the
+   host supports neither, do the work in the Lead. On Windows, identify a
+   background Codex process by the unique `-o` path, never by image name alone:
    `Get-CimInstance Win32_Process -Filter "Name = 'codex.exe'" | Where-Object { $_.CommandLine -like '*<run>.md*' }`.
-6. Limits: 10 minutes for study and plan, 20 for implement. At the limit run
-   `taskkill /PID <pid> /T /F` on that PID only, then confirm
+   This identifies a process but does not establish its exit status.
+6. Limits: 10 minutes for study and plan, 20 for implement. Use only a host's
+   supported native timeout/process controls on the identified invocation and
+   confirm its termination before transferring ownership. In the Windows
+   background path, `taskkill /PID <pid> /T /F` targets that PID only; confirm
    `Get-CimInstance Win32_Process -Filter "ProcessId = <pid> OR ParentProcessId = <pid>"`
-   prints nothing. Other `codex` processes belong to the user. A timeout is not a
-   result: redo it once with a narrower brief, or do the work in the Lead.
+   prints nothing. Do not assume those Windows commands exist on other platforms.
+   Other CLI processes belong to the user. A timeout is not a result: redo it once
+   with a narrower brief, or do the work in the Lead.
 
 ## Success and failure
 
-A run succeeded only when `<run>.jsonl` contains `turn.completed`, no `turn.failed`,
-and `<run>.md` is not empty. Never trust an exit code; `item.completed` items of type
-`error` are warnings, and stderr may carry other tools' errors.
+For every host, acceptance requires a finished invocation with an observed native
+exit status of `0`, no timeout, and its own fresh provider event/result artifacts
+and complete handoff. Keep the actual process status with the run's evidence
+([Evidence](evidence.md)); never infer it from a PID disappearing, a successful
+background launch, a later command or a completion marker. Nonzero, unknown or
+unavailable exit status or missing/unparseable required artifacts are not a
+successful run. Exit zero alone is insufficient.
+
+For Codex, parse the run's JSON lines: also require a `turn.completed` event, no
+`turn.failed` event and a nonempty `<run>.md`. `item.completed` items of type
+`error` are warnings, and stderr may carry other tools' errors. If the necessary
+native evidence is unavailable, do the work in the Lead.
 
 - `turn.failed` with a usage-limit message ("You've hit your usage limit ... try
   again at <time>") or a model error: stop, report the text and reset time, and do the
@@ -155,18 +198,40 @@ so research that needs the web stays with the [Researcher](../roles/researcher.m
 ## Before accepting
 
 - The success test passed and the process is gone.
-- The handoff's Outcome says done. The success test also passes a blocked run
-  (measured), so blocked or partial is not a result: read why, then redo once with a
-  fixed brief or command, or do the work in the Lead.
-- `git -C <worktree> rev-list --count <base>..HEAD` prints 0, and
-  `git -C <worktree> status --porcelain` lists only files the brief allowed.
-- Read the whole diff (`git -C <worktree> add -A`, then
-  `git -C <worktree> diff --cached <base>`): no secrets, no generated churn,
-  lockfile or line-ending rewrite, no weakened test.
+- The handoff's Outcome says done. Provider completion markers can accompany
+  a blocked handoff (measured), so blocked or partial is not a result: read why,
+  then redo once with a fixed brief or command, or do the work in the Lead.
+- Implement only, before the Lead stages anything: check the recorded worktree
+  identity with `git -C <worktree> rev-parse --show-toplevel` and
+  `git -C <worktree> rev-parse --absolute-git-dir`, and
+  `git -C <worktree> rev-parse --path-format=absolute --git-common-dir`;
+  all must match the recorded identities. Require
+  `git -C <worktree> rev-parse --verify "HEAD^{commit}"` to equal the recorded
+  `<base-oid>` exactly. Do not rely on an ancestry/count check: an ancestor is
+  not the dispatch commit. Use the actual worktree and index, not inherited Git
+  overrides. Require successful commands and reject mismatches or unknown identity.
+- Require
+  `git -C <worktree> diff --cached --quiet --no-ext-diff --no-textconv --no-color --no-relative --ignore-submodules=none HEAD --`
+  to exit zero before the Lead stages anything. A staged change, unmerged index
+  or failed check is not an acceptable worker result. Inspect the complete
+  non-ignored inventory with
+  `git -C <worktree> status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none`.
+  Only brief-allowed paths may be changed; include deletions, both rename paths,
+  and every untracked path. Check `git -C <worktree> ls-files -v -z` for index
+  entries marked skip-worktree (`S`) or assume-unchanged (lowercase); if present,
+  reject the incomplete inventory, rather than clearing flags to accept it. Reject
+  unverifiable or unreviewable submodule changes.
+- Stage only after those checks pass (`git -C <worktree> add -A`). Require
+  `git -C <worktree> diff --cached --name-status -z --no-renames --no-ext-diff --no-textconv --no-color --no-relative --ignore-submodules=none <base-oid> --`
+  to list only brief-allowed paths, including both endpoints of any rename. Read
+  the whole diff
+  (`git -C <worktree> diff --cached --no-ext-diff --no-textconv --no-color --no-relative --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ <base-oid> --`):
+  no secrets, no generated churn, lockfile or line-ending rewrite, no weakened test. If scope
+  or source identity cannot be verified, do not export the patch.
 - Rerun the repository's gate yourself, apply results one at a time
-  (`git diff --cached --binary` into `<Tinker root>/.tinker/patches/<slug>.patch`,
-  then `git -C <checkout> apply`), and rerun the gate on the combined change. Commit
-  only when the user asks.
+  (`git -C <worktree> diff --cached --binary --no-ext-diff --no-textconv --no-color --no-relative --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ <base-oid> --` into
+  `<Tinker root>/.tinker/patches/<slug>.patch`, then `git -C <checkout> apply`),
+  and rerun the gate on the combined change. Commit only when the user asks.
 - Study and plan: check each cited `path:line` before using a claim.
 - The final message states what Codex did, what the Lead verified, and each run's
   tokens from the `usage` of `turn.completed`.
@@ -220,11 +285,14 @@ cd <target checkout> && claude -p --tools "" --permission-mode dontAsk \
 For study or plan, require citations to the included paths and check them locally.
 For implementation, give it an isolated worktree as above and ask for a unified
 diff in its answer. The Lead checks every path and hunk, applies only the scoped
-diff after `git apply --check` in that worktree and runs the gate. The worker
+diff after `git -C <worktree> apply --check` in that worktree and runs the gate. The worker
 cannot run commands or edit the checkout. Use the same time limits as Codex.
-Require exit zero, a JSON result with `is_error=false` and a complete handoff in
-`result`. Report input and output tokens from `usage` when present. A denied,
-truncated or failed response never counts as completed work.
+Require the [native exit and evidence checks](#success-and-failure), a JSON result
+with `is_error=false` and a complete handoff in `result`. For implementation,
+verify the worktree identity, HEAD and clean index before applying the patch, then
+the scoped inventory of the Lead-applied change ([before accepting](#before-accepting)).
+Report input and output tokens from `usage` when present. A denied, truncated or
+failed response never counts as completed work.
 
 ## Antigravity
 
@@ -257,11 +325,11 @@ The deny rules state intent but guard nothing: in `agy` 1.5.17 `command(git add)
 `command(git commit)` fired in no run, with or without the sandbox. The guard is the
 sandbox in a linked worktree: it hid the main checkout's Git folder in the user
 profile (measured) and, per the CLI's docs, makes one elsewhere read-only. So
-implement runs only in a linked worktree, and since the guard is unproven outside the
-user profile, the Lead checks after every implement run, before its own `add -A`,
-that `git -C <worktree> rev-list --count <base>..HEAD` prints 0 and
-`git -C <worktree> diff --cached --quiet` exits 0. A commit or a staged change fails
-the run: report it and do the work in the Lead.
+implement runs only in a linked worktree. Since the guard is unproven outside the
+user profile, apply the exact worktree identity, immutable HEAD, clean index and
+complete scope checks in [before accepting](#before-accepting) after every
+implement run, before the Lead's own `add -A`. A changed HEAD or a staged change
+fails the run: report it and do the work in the Lead.
 
 ```sh
 cd <target checkout> && MSYS_NO_PATHCONV=1 agy -p "$(cat <run>-brief.md)" \
@@ -289,9 +357,11 @@ cd <worktree> && MSYS_NO_PATHCONV=1 agy -p "$(cat <run>-brief.md)" \
   writes. A runtime without the 2026-11-25 gate fix refuses every worker command
   (`agy` reads its `{}` answer as a deny), so the Lead runs the gate.
 - `--disable-slash-commands` keeps a brief line that starts with `/` from running a
-  command or skill. `--print-timeout` carries the limits; the `taskkill` step stays
-  the backstop. `--log-file` holds the CLI log and the unique path for the PID:
+  command or skill. `--print-timeout` carries the limits; use the supported native
+  timeout and process controls described above. On Windows a background PID
+  can be identified by the log path:
   `Get-CimInstance Win32_Process -Filter "Name = 'agy.exe'" | Where-Object { $_.CommandLine -like '*<run>.log*' }`.
+  This lookup is not exit-status evidence.
 - Never pass `--dangerously-skip-permissions` (even when stderr suggests it),
   `--mode auto` (its automatic review can run commands outside the sandbox),
   `--add-dir`, `-c` or `--continue` (they resume in `agy`), `--conversation`,
@@ -302,21 +372,26 @@ cd <worktree> && MSYS_NO_PATHCONV=1 agy -p "$(cat <run>-brief.md)" \
   `agy --help` and `agy models` against the commands, then run the study check with
   the pinned model and effort.
 
-A run succeeded only when the `init` event in `<run>.jsonl` names the pinned model,
-the `result` event has status `SUCCESS`, its `response` ends with the handoff, and
-`<run>.log` has no "soft-denying". Status
-and exit code prove nothing: a call that needed an approval headless mode cannot give
-was soft-denied and the CLI cancelled the run there, still with `SUCCESS` and exit 0,
-an empty or partial response, and only sometimes a notice in `<run>.err`.
+Require the [native exit and evidence checks](#success-and-failure). Also require
+the parsed `init` event in `<run>.jsonl` to name the pinned model, the `result`
+event to have status `SUCCESS`, its `response` to end with the handoff, and
+`<run>.log` to have no "soft-denying". Status and exit zero alone are insufficient:
+a call that needed an approval headless mode cannot give was soft-denied and the CLI
+cancelled the run there, still with `SUCCESS` and exit 0, an empty or partial
+response, and only sometimes a notice in `<run>.err`.
 
 - A soft-deny (`user denied permission` in a `step_update` in state `ERROR`) means
   the brief sent the worker outside its working root or its mode: fix the brief.
 - `tool call denied by pre-tool hook` on `run_command` is Tinker's hook (an empty
   reason is the older runtime's refusal); the handoff reports it and the Lead reruns
-  the gate. An Outcome of partial whose only gap is a
-  hook-refused gate or status listing counts as done once the Lead's gate rerun
-  passes; any other gap is the "Before accepting" case. Other `ERROR` steps are the
-  worker's own.
+  the gate. An Outcome of partial whose only gap is a hook-refused gate or
+  status listing can contribute to a Lead-completed implementation only when the
+  common native exit, artifact, process completion, worktree identity and scope
+  checks and the host-specific completion checks above all pass, and the Lead
+  verifies the inventory and reruns the gate
+  successfully. Keep the worker's Outcome partial; this is not an independently
+  successful worker check. Any other gap is the "Before accepting" case. Other
+  `ERROR` steps are the worker's own.
 - Status `ERROR`, a usage limit or a model error: report the text and do the work in
   the Lead; never retry in a loop. Feedback is a fresh run that inlines the previous
   `response`, never a resumed conversation.

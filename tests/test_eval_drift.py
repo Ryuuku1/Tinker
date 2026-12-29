@@ -211,6 +211,16 @@ class DriftTests(unittest.TestCase):
         with self.assertRaises(d.Unverified):
             d.candidate_means(base, files)
 
+    def test_native_candidate_cannot_claim_unsupported_baseline_topups(self):
+        files = tree()
+        candidate = {**result(files), "host": "agy"}
+        run = candidate["cases"][0]["arms"]["with"][0]
+        run.update(exitStatus=0, timedOut=False, workspaceVerified=True, workspaceEvidenceVersion=1)
+        self.assertIn("protected", d.candidate_means(candidate, files))
+        self.assertIn("protected", d.candidate_means({**candidate, "baselineTopUp": None}, files))
+        with self.assertRaisesRegex(d.Unverified, "native results cannot include baseline top-ups"):
+            d.candidate_means({**candidate, "baselineTopUp": {}}, files)
+
     def test_audit_reads_both_raw_baselines_without_mutating_them_or_pooling_topups(self):
         previous, current = tree(), tree(extra=True)
         accepted = baseline(previous, legacy=True)
