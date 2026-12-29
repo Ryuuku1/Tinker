@@ -363,6 +363,400 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(host["workflows"], [])
         self.assertEqual(host["usage_quality"]["unverified_fork_threads"], 1)
 
+    def claude_host(self, days=7):
+        return usage_report.build_report(days, self.claude, self.codex)["hosts"][0]
+
+    def assert_response_usage(self, host, requests, output, cost, cache_requests=None, cache_cost=None):
+        rows = host["workflows"]
+        self.assertEqual(sum(row["requests"] for row in rows), requests)
+        self.assertEqual(sum(row["output"] for row in rows), output)
+        self.assertAlmostEqual(sum(row["est_usd"] for row in rows), cost)
+        cache = host["cache"]["main"]
+        self.assertEqual(cache["requests"], requests if cache_requests is None else cache_requests)
+        self.assertAlmostEqual(cache["est_usd"], cost if cache_cost is None else cache_cost)
+
+    def test_claude_streaming_snapshots_select_one_observed_receipt_independent_of_order(self):
+        for outputs in ((1, 1000), (1000, 1), (0, 1000)):
+            with self.subTest(outputs=outputs):
+                entries = [assistant("m1", "r1", timestamp=at(), output_tokens=n,
+                                     input_tokens=100 if n else 0) for n in outputs]
+                self.write(self.project / "s.jsonl", entries)
+                self.assert_response_usage(self.claude_host(), 1, 1000, 0.0102)
+
+    def test_claude_later_advisor_iterations_included_once_in_both_views(self):
+        early = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)
+        late = with_advisor(assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000),
+                            input_tokens=1000, output_tokens=100, model="claude-opus-5")
+        self.write(self.project / "s.jsonl", [early, late, late])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0162, cache_cost=0.0102)
+        advisor = host["cache"]["advisor"]
+        self.assertEqual((advisor["calls"], advisor["main"], advisor["input"], advisor["output"]),
+                         (1, 1, 1000, 100))
+        self.assertAlmostEqual(advisor["est_usd"], 0.006)
+
+    def test_claude_resumed_files_use_shared_receipt_and_distinct_responses(self):
+        first = self.write(self.project / "z.jsonl", [
+            user("<command-name>/tinker-investigate</command-name>"),
+            assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "a.jsonl", [user("<command-name>/tinker-review</command-name>"),
+                                             assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000),
+                                             assistant("n", "s", timestamp=at(2), input_tokens=100, output_tokens=1000)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 2, 2000, 0.0204)
+        self.assertEqual({row["workflow"]: row["requests"] for row in host["workflows"]},
+                         {"investigate": 1, "review": 1})
+
+    def test_claude_resumed_request_time_is_earliest_observed_across_files(self):
+        first = self.write(self.project / "z.jsonl", [
+            assistant("m", "r", timestamp=at(days_ago=20), input_tokens=100, output_tokens=1)])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "a.jsonl", [
+            assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1000)])
+        self.assert_response_usage(self.claude_host(), 1, 1000, 0.0102, 0, 0.0)
+
+    def test_claude_incompatible_snapshots_omit_whole_response_not_column_maxima(self):
+        early = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=10)
+        variants = [
+            assistant("m", "r", timestamp=at(1), input_tokens=50, output_tokens=1000),
+            assistant("m", "r", timestamp=at(1), model="claude-opus-5", input_tokens=100, output_tokens=1000),
+            assistant("m", "conflicting-rid", timestamp=at(1), input_tokens=100, output_tokens=1000),
+        ]
+        for later in variants:
+            with self.subTest(later=later["requestId"], model=later["message"]["model"]):
+                self.write(self.project / "s.jsonl", [early, later])
+                host = self.claude_host()
+                self.assert_response_usage(host, 0, 0, 0.0)
+                self.assertEqual(host["usage_quality"]["ambiguous_responses"], 1)
+                self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_later_dominant_receipt_can_reconcile_incomparable_earlier_observations(self):
+        entries = [assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1),
+                   assistant("m", "r", timestamp=at(1), input_tokens=50, output_tokens=1000),
+                   assistant("m", "r", timestamp=at(2), input_tokens=100, output_tokens=1000)]
+        self.write(self.project / "s.jsonl", entries)
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_invalid_snapshot_does_not_inflate_valid_observation(self):
+        early = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)
+        variants = [{"input_tokens": False}, {"input_tokens": -1}, {"output_tokens": float("nan")},
+                    {"input_tokens": 1 << 63}, {"cache_read_input_tokens": "7"},
+                    {"cache_creation_input_tokens": 5, "cache_creation": {"ephemeral_1h_input_tokens": 6}},
+                    {"iterations": [{"type": "advisor_message", "input_tokens": 100}]},
+                    {"cache_creation": []}]
+        for invalid in variants:
+            with self.subTest(invalid=invalid):
+                self.write(self.project / "s.jsonl", [early, assistant("m", "r", timestamp=at(1),
+                           **({"input_tokens": 100, "output_tokens": 1000} | invalid))])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1, 0.0002)
+                self.assertEqual(host["usage_quality"]["invalid_snapshots"]
+                                 + host["usage_quality"]["malformed_records"], 1)
+                self.assertTrue(host["usage_quality"]["partial"])
+                self.assertIn("Partial observed coverage", usage_report.render({"days": 7,
+                              "prices_as_of": usage_report.PRICES_AS_OF, "hosts": [host]}))
+
+    def test_claude_advisor_omission_in_later_large_snapshot_is_ambiguous(self):
+        advised = with_advisor(assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1000))
+        later = assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=2000)
+        self.write(self.project / "s.jsonl", [advised, later])
+        host = self.claude_host()
+        self.assert_response_usage(host, 0, 0, 0.0)
+        self.assertEqual(host["cache"]["advisor"]["calls"], 0)
+        self.assertEqual(host["usage_quality"]["ambiguous_responses"], 1)
+
+    def test_claude_request_aliases_do_not_merge_distinct_explicit_message_ids(self):
+        first = assistant(None, "r", timestamp=at(), input_tokens=100, output_tokens=1)
+        second = assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000)
+        third = assistant("n", "r", timestamp=at(2), input_tokens=100, output_tokens=1000)
+        path = self.project / "s.jsonl"
+        self.write(path, [first, second])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102)
+        self.assertFalse(host["usage_quality"]["partial"])
+        self.write(path, [first, second, third])
+        host = self.claude_host()
+        self.assert_response_usage(host, 2, 2000, 0.0204)
+        self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 1)
+
+    def test_claude_unidentified_and_missing_request_times_diagnosed_without_ids_or_content(self):
+        self.write(self.project / "s.jsonl", [
+            assistant(None, None, timestamp=at(), input_tokens=100, output_tokens=1000),
+            assistant("SECRET-MESSAGE-ID", "SECRET-REQUEST-ID", input_tokens=100, output_tokens=1000,
+                      content=[{"type": "text", "text": "PRIVATE-TRANSCRIPT-TEXT"}])])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+        self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 1)
+        self.assertEqual(host["usage_quality"]["unverified_request_times"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+        serialized = json.dumps(host)
+        for private in ("SECRET-MESSAGE-ID", "SECRET-REQUEST-ID", "PRIVATE-TRANSCRIPT-TEXT"):
+            self.assertNotIn(private, serialized)
+
+    def test_claude_cache_expiry_uses_previous_ttl_not_new_write(self):
+        for first_ttl, second_ttl, count in ((60, 5, 0), (5, 60, 1), (None, 5, 0)):
+            def entry(mid, when, ttl):
+                split = ({"ephemeral_1h_input_tokens": 10000} if ttl == 60 else
+                         {"ephemeral_5m_input_tokens": 10000} if ttl == 5 else
+                         {"ephemeral_1h_input_tokens": 5000, "ephemeral_5m_input_tokens": 5000})
+                return assistant(mid, mid, timestamp=at(when), input_tokens=0, output_tokens=10,
+                                 cache_creation_input_tokens=10000, cache_creation=split)
+            with self.subTest(previous=first_ttl, current=second_ttl):
+                self.write(self.project / "s.jsonl", [entry("a", 0, first_ttl), entry("b", 10, second_ttl)])
+                self.assertEqual(self.claude_host()["cache"]["main"]["expired_rebuilds"]["count"], count)
+
+    def test_claude_known_cache_split_must_not_regress_or_be_replaced_by_unknown(self):
+        first = assistant("m", "r", timestamp=at(), input_tokens=10, output_tokens=1,
+                          cache_creation_input_tokens=100, cache_creation={"ephemeral_1h_input_tokens": 100})
+        for usage in ({"cache_creation_input_tokens": 200},
+                      {"cache_creation_input_tokens": 200, "cache_creation": {
+                          "ephemeral_1h_input_tokens": 99, "ephemeral_5m_input_tokens": 101}}):
+            with self.subTest(usage=usage):
+                self.write(self.project / "s.jsonl", [first, assistant("m", "r", timestamp=at(1),
+                           input_tokens=10, output_tokens=1000, **usage)])
+                host = self.claude_host()
+                self.assert_response_usage(host, 0, 0, 0.0)
+                self.assertEqual(host["usage_quality"]["ambiguous_responses"], 1)
+
+    def test_claude_shared_resolution_reads_each_eligible_file_once(self):
+        path = self.write(self.project / "s.jsonl", [assistant("m", "r", timestamp=at())])
+        from unittest.mock import patch
+        with patch.object(usage_report, "read_jsonl", wraps=usage_report.read_jsonl) as read:
+            self.claude_host()
+        self.assertEqual([call.args[0] for call in read.call_args_list], [path])
+
+    def test_claude_tool_identifiers_across_copied_observations_count_once(self):
+        def tool(name):
+            return {"type": "tool_use", "name": "Read", "id": name, "input": {}}
+        first = self.write(self.project / "z.jsonl", [
+            assistant("m", "r", timestamp=at(), output_tokens=1, content=[tool("one")])])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "a.jsonl", [
+            assistant("m", "r", timestamp=at(1), output_tokens=1000, content=[tool("one"), tool("two")])])
+        host = self.claude_host()
+        self.assertEqual(host["cache"]["main"]["tool_calls_per_request"], 2.0)
+        self.assertEqual(host["cache"]["main"]["tool_call_shares"]["more"], 1.0)
+
+    def test_claude_untimed_naive_or_invalid_dates_are_not_guessed(self):
+        for timestamp in ("2026-01-01", "2026-01-01T10:00:00", "not-a-date"):
+            with self.subTest(timestamp=timestamp):
+                self.write(self.project / "s.jsonl", [
+                    assistant("m", "r", timestamp=timestamp, input_tokens=100, output_tokens=1000)])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+                self.assertEqual(host["usage_quality"]["unverified_request_times"], 1)
+
+    def test_claude_expired_cache_without_a_new_write_is_not_a_rebuild(self):
+        first = assistant("m", "r", timestamp=at(), cache_creation_input_tokens=10000,
+                          cache_creation={"ephemeral_5m_input_tokens": 10000})
+        next_request = assistant("n", "s", timestamp=at(10), input_tokens=10000)
+        self.write(self.project / "s.jsonl", [first, next_request])
+        self.assertEqual(self.claude_host()["cache"]["main"]["expired_rebuilds"]["count"], 0)
+
+    def test_claude_cache_gap_uses_global_latest_observed_end_across_copies(self):
+        def written(mid, minute, output):
+            return assistant(mid, mid, timestamp=at(minute), input_tokens=100, output_tokens=output,
+                             cache_creation_input_tokens=10000,
+                             cache_creation={"ephemeral_5m_input_tokens": 10000})
+        first = self.write(self.project / "a.jsonl", [written("m", 0, 1), written("n", 10, 100)])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "b.jsonl", [written("m", 9, 100)])
+        cache = self.claude_host()["cache"]["main"]
+        self.assertEqual(cache["requests"], 2)
+        self.assertEqual(cache["expired_rebuilds"]["count"], 0)
+
+    def test_claude_any_unverifiable_timestamp_omits_response_only_from_cache_view(self):
+        early = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)
+        for value in (None, "not-a-date", "2026-01-01T10:00:00",
+                      (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()):
+            with self.subTest(timestamp=value):
+                late = assistant("m", "r", timestamp=value, input_tokens=100, output_tokens=1000)
+                self.write(self.project / "s.jsonl", [early, late])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+                self.assertEqual(host["usage_quality"]["unverified_request_times"], 1)
+                self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_future_only_request_is_not_in_last_days_cache_view(self):
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        self.write(self.project / "s.jsonl", [assistant("m", "r", timestamp=future,
+                                                       input_tokens=100, output_tokens=1000)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+        self.assertEqual(host["usage_quality"]["unverified_request_times"], 1)
+
+    def test_claude_conflicting_main_helper_attribution_omits_cache_only(self):
+        for timestamp in (None, at()):
+            with self.subTest(timestamp=timestamp):
+                first = self.write(self.project / "a.jsonl", [
+                    assistant("m", "r", timestamp=timestamp, input_tokens=100, output_tokens=1)])
+                os.utime(first, (time.time() - 60,) * 2)
+                copied = assistant("m", "r", timestamp=at(9), input_tokens=100, output_tokens=1000)
+                copied["isSidechain"] = True
+                self.write(self.project / "b.jsonl", [copied])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+                self.assertEqual(host["cache"]["helpers"]["requests"], 0)
+                self.assertEqual(host["usage_quality"]["ambiguous_cache_attribution"], 1)
+                self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_conflicting_helper_agent_ids_omit_cache_attribution(self):
+        a = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)
+        b = assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000)
+        a.update(isSidechain=True, agentId="agent-a")
+        b.update(isSidechain=True, agentId="agent-b")
+        self.write(self.project / "s.jsonl", [a, b])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 0)
+        self.assertEqual(host["usage_quality"]["ambiguous_cache_attribution"], 1)
+
+    def test_claude_anonymous_tool_blocks_are_observed_lower_bound_across_snapshots(self):
+        # The same anonymous block may acquire an ID in a later snapshot.
+        def entry(n, content):
+            return assistant("m", "r", timestamp=at(n), output_tokens=n, content=content)
+        anon = {"type": "tool_use", "name": "Read", "input": {}}
+        named = {**anon, "id": "tool-1"}
+        self.write(self.project / "s.jsonl", [entry(1, [anon]), entry(2, [anon]), entry(2, [anon]),
+                                            entry(3, [named]), entry(4, [named, anon])])
+        host = self.claude_host()
+        self.assertEqual(host["cache"]["main"]["tool_calls_per_request"], 2.0)
+        self.assertEqual(host["usage_quality"]["unidentified_tool_responses"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_incomplete_history_does_not_infer_expiry_across_gap(self):
+        def written(mid, minute):
+            return assistant(mid, mid, timestamp=at(minute), cache_creation_input_tokens=10000,
+                             cache_creation={"ephemeral_5m_input_tokens": 10000})
+        self.write(self.project / "s.jsonl", [written("m", 0),
+                                            assistant("unverified-gap", "r-gap", timestamp="bad-date"),
+                                            written("n", 15)])
+        host = self.claude_host()
+        self.assertEqual(host["cache"]["main"]["requests"], 2)
+        self.assertEqual(host["cache"]["main"]["expired_rebuilds"]["count"], 0)
+        self.assertEqual(host["cache"]["main"]["first_request_by_folder"], [])
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_raw_json_duplicate_keys_nonfinite_invalid_utf8_and_nonobjects_are_omitted(self):
+        path = self.write(self.project / "s.jsonl", [
+            assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1)])
+        late = json.dumps(assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000))
+        duplicate = late.replace('"output_tokens": 1000', '"output_tokens": 5, "output_tokens": 1000000000')
+        overflow = late.replace('"output_tokens": 1000', '"output_tokens": 1e9999')
+        not_a_number = late.replace('"output_tokens": 1000', '"output_tokens": NaN')
+        broken_utf8 = late.replace('"output_tokens": 1000', '"output_tokens": 1000000000').encode().replace(
+            b'"claude-sonnet-4"', b'"claude-sonnet-4\xff"')
+        with path.open("ab") as handle:
+            for row in (duplicate.encode(), overflow.encode(), not_a_number.encode(), broken_utf8, b"[]"):
+                handle.write(row + b"\n")
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1, 0.0002)
+        self.assertEqual(host["usage_quality"]["malformed_records"], 5)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_malformed_json_never_becomes_valid_cumulative_observation(self):
+        path = self.codex_snapshot("bad-json", "root", [self.counters(100)])
+        original = path.read_text()
+        # The valid initial observation does not establish a complete copied trajectory
+        # when this file also contains a malformed counter record.
+        counter = original.splitlines()[-1].replace('"output_tokens": 0', '"output_tokens": 1, "output_tokens": 0')
+        self.assertIn('"output_tokens": 1, "output_tokens": 0', counter)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(counter + "\n")
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+
+    def test_claude_model_change_prevents_cross_model_expiry_inference(self):
+        def written(mid, minute, model):
+            return assistant(mid, mid, timestamp=at(minute), model=model, cache_creation_input_tokens=10000,
+                             cache_creation={"ephemeral_5m_input_tokens": 10000})
+        self.write(self.project / "s.jsonl", [
+            written("m", 0, "claude-sonnet-4"), written("n", 10, "claude-opus-5")])
+        self.assertEqual(self.claude_host()["cache"]["main"]["expired_rebuilds"]["count"], 0)
+
+    def test_claude_nonboolean_sidechain_is_not_coerced_to_helper(self):
+        for value in ("false", "true", 1, None):
+            with self.subTest(value=value):
+                row = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1000)
+                row["isSidechain"] = value
+                self.write(self.project / "s.jsonl", [row])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+                self.assertEqual(host["cache"]["helpers"]["requests"], 0)
+                self.assertEqual(host["usage_quality"]["ambiguous_cache_attribution"], 1)
+
+    def test_claude_response_metadata_without_usage_still_reveals_unverifiable_time(self):
+        first = assistant("m", "r", timestamp=at(), input_tokens=100, output_tokens=1000)
+        later = assistant("m", "r", timestamp="bad-date")
+        del later["message"]["usage"]
+        self.write(self.project / "s.jsonl", [first, later])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102, 0, 0.0)
+        self.assertEqual(host["usage_quality"]["unverified_request_times"], 1)
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+
+    def test_claude_cache_cutoff_uses_frozen_ledger_clock(self):
+        from unittest.mock import patch
+        now = BASE.timestamp() + 86400
+        path = self.write(self.project / "s.jsonl", [assistant("m", "r", timestamp=at())])
+        with patch.object(usage_report.time, "time", return_value=now):
+            ledger = usage_report.claude_ledger([path], self.claude)
+        with patch.object(usage_report.time, "time", return_value=now + 1):
+            cache = usage_report.cache_lines(self.claude, 1, ledger)
+        self.assertEqual(cache["main"]["requests"], 1)
+
+    def test_claude_standalone_cache_fallback_preserves_helper_directory_classification(self):
+        self.write(self.project / "s" / "subagents" / "nested" / "agent.jsonl", [
+            assistant("m", "r", timestamp=at())])
+        cache = usage_report.cache_lines(self.claude, 7)
+        self.assertEqual(cache["main"]["requests"], 0)
+        self.assertEqual(cache["helpers"]["requests"], 1)
+        self.assertEqual(cache, self.claude_host()["cache"])
+
+    def test_claude_helper_only_cache_render_does_not_claim_no_requests(self):
+        self.write(self.project / "s" / "subagents" / "agent.jsonl", [
+            with_advisor(assistant("m", "r", timestamp=at()))])
+        cache = self.claude_host()["cache"]
+        for detail in (False, True):
+            rendered = "\n".join(usage_report.render_cache(cache, detail))
+            self.assertNotIn("no requests in the window", rendered)
+            self.assertIn("1 helper requests", rendered)
+            self.assertIn("advisor: 1 calls", rendered)
+
+    def test_claude_request_only_local_observations_can_reconcile(self):
+        self.write(self.project / "s.jsonl", [
+            assistant(None, "r", timestamp=at(), input_tokens=100, output_tokens=1),
+            assistant(None, "r", timestamp=at(1), input_tokens=100, output_tokens=1000)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_request_only_id_across_independent_files_is_ambiguous(self):
+        first = self.write(self.project / "a.jsonl", [
+            assistant(None, "shared", timestamp=at(), input_tokens=100, output_tokens=1)])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "b.jsonl", [
+            assistant(None, "shared", timestamp=at(1), input_tokens=100, output_tokens=1000)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 0, 0, 0.0)
+        self.assertEqual(host["usage_quality"]["ambiguous_responses"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_request_only_alias_across_independent_file_is_not_proven(self):
+        first = self.write(self.project / "a.jsonl", [
+            assistant(None, "shared", timestamp=at(), input_tokens=100, output_tokens=1000)])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "b.jsonl", [
+            assistant("m", "shared", timestamp=at(1), input_tokens=100, output_tokens=1)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1, 0.0002)
+        self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
     def test_json_output_shape(self):
         self.write(self.project / "s1.jsonl", [assistant("m1", "r1")])
         out = io.StringIO()

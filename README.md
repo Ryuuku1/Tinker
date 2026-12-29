@@ -294,16 +294,34 @@ is four days idle by Monday) and graph backups after 1. It never follows a link,
 locked folders, and only reports evidence build output and Docker space; attended and
 unattended runs treat it the same way. `usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
-show tokens only, and Antigravity is not measured. Codex counts each compatible
+show tokens only, and Antigravity is not measured. Claude workflow and cache views share
+one observed compatible usage receipt per response identity across eligible files,
+including resumed copies and cumulative streaming observations. Unidentifiable or
+incompatible responses are omitted. Request-only observations are reconciled within
+a file, not across unrelated files without explicit message identity. Invalid or
+untimed observations are flagged
+with count-only quality diagnostics (JSON: `usage_quality`); a valid observed snapshot
+is not necessarily the final billable one. Workflow coverage is by file modification
+time; copies are attributed to the oldest eligible file by modification time, an
+attribution heuristic rather than verified request origin. Cache coverage uses the
+earliest and latest observed request timestamps across copies, excluding a response
+from cache metrics when any of its timestamps is missing, malformed or future, or
+its main/helper attribution is inconsistent. Tool-call counts and shares use observed
+lower-bound counts (anonymous tool blocks are not summed across repeated snapshots).
+Malformed JSON, duplicate keys, invalid UTF-8 and nonfinite numbers are rejected;
+unreadable eligible files are flagged. Missing records cannot be inventoried.
+Codex counts each compatible
 cumulative thread trajectory once, sums distinct workers under their root session,
 and separates gross input into ordinary, cache-read and cache-write tokens. Ambiguous
 copies, invalid records or declared inherited forks are omitted and flagged as partial;
 observed counter changes are not verified billable requests or complete provider spend.
 Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,
-rebuilds after it expired, compactions, a new chat's first request per folder, the
-helpers' share and the advisor's calls (main and helper, priced at the advisor's own
-model); `--cache-detail` adds the rest.
+likely expired-cache rebuilds (a heuristic using the previous observed pure TTL),
+compactions and a new chat's first request per folder. History-dependent estimates
+are omitted for incomplete histories; expiry and compaction do not span model changes.
+The cache lines also report the helpers' share and advisor calls (main and helper,
+priced at the advisor's own model); `--cache-detail` adds the rest.
 
 ## Use it
 

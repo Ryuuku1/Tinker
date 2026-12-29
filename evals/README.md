@@ -311,3 +311,35 @@ answer steps), the prompt's `/tinker:tinker` command (plain text outside Claude 
 and the user's setup.
 `tests/test_eval_hosts.py` covers parsing, grading, the judge and the gate with recorded
 runs in `tests/fixtures/eval_hosts/` and a fake judge, with no model calls.
+
+### Immutable-anchor drift advisory
+
+Repeated small changes can stay within a rolling tolerance yet accumulate a material
+loss relative to an earlier accepted point. The separate read-only advisory compares
+raw per-case means against both the rolling accepted record and an explicitly chosen
+Git commit containing an accepted record:
+
+```sh
+python scripts/eval_drift.py --anchor-commit FULL_COMMIT --result path/to/result.json
+```
+
+For legacy records containing abbreviated measured commit IDs, provide the full
+verified commit using `--anchor-measured-commit` or `--rolling-measured-commit`.
+Missing objects, dirty or unmatched measured snapshots, incompatible model/effort,
+judge, adaptive mode or setup, and missing or changed protected fixtures give
+`UNVERIFIED` (exit 2). The written anchor is never advanced automatically.
+The protected cohort is frozen at the specified anchor commit; historical measured
+fixtures already changed there and cases not yet measured there are listed separately,
+never dropped based on candidate outcomes. New rolling or candidate cases cannot mask
+a decline in the protected cohort.
+
+`DRIFT` (exit 1) flags a raw score decline greater than 0.02, a Claude cost increase
+greater than 10%, or a case decline of at least 0.5 over six or more current runs.
+Native host cost is not compared. Unequal run counts are reported; these tolerances
+are descriptive, not statistical confidence bounds. Historical accepted scores and costs
+may have been rounded; the advisory compares recorded per-case values rather than
+reconstructing unavailable raw historical runs. The report identifies the measured
+commits and hashes of the record bytes used. `NO_ALERT` (exit 0) means no
+such alert in these records, not a release gate pass or verified provider billing.
+The advisory does not authenticate result JSON, run models, pool top-ups, update
+baselines, or alter evaluation policy.
