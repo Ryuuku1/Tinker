@@ -2,9 +2,10 @@
 
     python scripts/filter_test_log.py <log file>        or        <command> | python scripts/filter_test_log.py
 
-Passing tests, skipped-test lines and compiler warnings are dropped; failure blocks are kept up to --max-lines; summary
-lines (totals, failure counts) are always kept, even past the cap, and the output ends with what was trimmed, as the
-evidence policy requires. Standard library only; deterministic, so the same log always gives the same summary.
+Individual passing and skipped tests and compiler warnings are dropped; failure blocks are kept up to --max-lines.
+Recognized runner summaries (including skip totals, empty runs and aggregate failures) are kept verbatim past the cap.
+Retain the native runner exit status and full log separately: this filter only summarizes text, not test execution.
+The output states what was trimmed. Standard library only; the same log always gives the same summary.
 In Claude, the runtime's post-tool hook applies the same filter to long test, build and lint output.
 """
 import argparse

@@ -34,6 +34,26 @@ class TerminalTests(unittest.TestCase):
                 self.assertIn("+second", out.getvalue())
                 self.assertNotIn("+first", out.getvalue())
 
+    def test_teach_scopes_example_to_deleted_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tinker, "ROOT", Path(tmp)):
+            path = Path(tmp)
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            (path / "first").write_text("first\n")
+            nested = path / "nested"
+            nested.mkdir()
+            target = nested / "second"
+            target.write_text("second\n")
+            subprocess.run(["git", "-C", tmp, "add", "."], check=True)
+            subprocess.run(["git", "-C", tmp, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "initial"], check=True)
+            (path / "first").write_text("first change\n")
+            target.unlink()
+            nested.rmdir()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(tinker.main(["teach", str(target)]), 0)
+                self.assertIn("-second", out.getvalue())
+                self.assertNotIn("first change", out.getvalue())
+
     def test_dispatch_preserves_exit_and_arguments(self):
         for args, module, expected in [
                 (["update", "check"], tinker.update, ["--check"]),

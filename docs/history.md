@@ -7,6 +7,37 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-29: audit evaluation integrity, cleanup and evidence
+
+A round of independent investigations reproduced failures that ordinary green
+summaries had masked: a focused result could pass the full gate; fixture changes
+could share a YAML-only identity; invalid native status and nonfinite scores could
+enter the comparison. The gate now binds results to the measured snapshot and
+case/scaffold inventory, rejects incomplete or invalid results and compares only
+verified comparable cases. A covered, unchanged historical small set can still
+be evaluated without letting a new standalone case dilute its result. Historical
+accepted measurements are not rewritten to imply a fresh live test.
+
+The review benchmark gains a matched clean ledger control alongside the planted
+bug, so a plausible false positive can be distinguished from actual defect
+recognition. The native log filter retains failures, skips, zero-test totals and
+aborted-run evidence across different test-runner formats. Checkout discovery no
+longer accepts an empty `.git` marker or a broken Git pointer as a repository.
+Reload's cleanup proof is conservative about unique merge changes, exact touched
+paths, PR target and reachable merge identity, and branch/worktree refreshes.
+
+A small paired, synthetic coding-agent exercise found that both a plain agent
+and a Tinker-guided agent repaired the same bug and passed all 13 independent
+contract assertions. In that one exercise, the Tinker-guided handoff recorded
+more complete check receipts and added one more boundary test. It was a manual
+charter-guided exercise using separate agents with the same model/effort, not a
+native Tinker-plugin run or a statistical comparison. Native model evals were
+blocked by the execution environment; actual live gates are not verified and
+accepted behavioral baselines remain unchanged. The local Graphify experiment
+also showed why a narrow source search stays the default: a reusable graph is
+valuable only when it helps discover structural context; local output bytes and
+elapsed process times are not provider token usage or end-to-end agent speed.
+
 ## 2026-12-29: suggest reusable graph context and harden native evidence
 
 Graphify remains optional. At task start, repeated cross-component navigation in

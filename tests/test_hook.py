@@ -29,6 +29,12 @@ def load_module():
     return module
 
 
+def git_metadata(directory, head=b"ref: refs/heads/main\n"):
+    (directory / "objects").mkdir(parents=True)
+    (directory / "refs").mkdir()
+    (directory / "HEAD").write_bytes(head)
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
@@ -39,7 +45,7 @@ class Fixture(unittest.TestCase):
         (self.root / ".tinker" / "tasks").mkdir(parents=True)
         (self.root / "roles").mkdir()
         (self.root / "roles" / "reviewer.md").write_text("---\ndescription: r\naccess: read\n---\n", encoding="utf-8")
-        (self.repo / ".git").mkdir(parents=True)
+        git_metadata(self.repo / ".git")
         self.set_branch("feature")
         state = self.home / ".tinker"
         (state / "plugin").mkdir(parents=True)
@@ -278,6 +284,54 @@ class ClassifierTests(Fixture):
         self.assertIn("git.pushProtected", self.labels("git push -u origin HEAD"))
         self.assertIn("git.pushProtected", self.labels("git push origin"))
 
+    def test_reftable_placeholder_never_certifies_an_implicit_push(self):
+        # Git stores this invalid ref as a placeholder when HEAD lives in a
+        # reftable. The textual hook cannot infer the actual branch from it.
+        self.set_branch(".invalid")
+        self.assertIsNone(self.tb.current_branch(self.repo))
+        for command in ("git push", "git push origin", "git push -u origin HEAD"):
+            self.assertIn("git.pushProtected", self.labels(command))
+        for command in ("git push origin feature", "git push origin HEAD:feature"):
+            self.assertNotIn("git.pushProtected", self.labels(command))
+        self.assertIn("git.pushProtected", self.labels("git push origin HEAD:main"))
+
+    def test_real_reftable_and_worktree_conservatively_gate_implicit_push(self):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+        repo = self.tmp / "table"
+        init = subprocess.run(["git", "init", "-q", "--initial-branch=main", "--ref-format=reftable", str(repo)],
+                              capture_output=True, env=env)
+        if init.returncode and any(marker in init.stderr.lower() for marker in (b"unknown option", b"unknown ref storage")):
+            self.skipTest("installed Git does not support reftable")
+        self.assertEqual(init.returncode, 0, init.stderr.decode(errors="replace"))
+        if (repo / ".git" / "HEAD").read_bytes().strip() != b"ref: refs/heads/.invalid":
+            self.skipTest("installed Git reftable uses a different HEAD representation")
+
+        def git(cwd, *args):
+            return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, env=env).stdout.strip()
+
+        self.assertEqual(git(repo, "symbolic-ref", "--quiet", "HEAD"), b"refs/heads/main")
+        git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial",
+            "--allow-empty")
+        linked = self.tmp / "table worktree"
+        git(repo, "worktree", "add", "-qb", "feature", str(linked))
+        self.assertEqual(git(linked, "symbolic-ref", "--quiet", "HEAD"), b"refs/heads/feature")
+
+        # Inherited location/config overrides must not substitute a different
+        # repository for this filesystem-only check or run any subprocess.
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.repo / ".git"), "GIT_WORK_TREE": str(self.repo),
+                                         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.pager",
+                                         "GIT_CONFIG_VALUE_0": "not-a-real-executable"}), \
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("hook must not invoke Git")):
+            for checkout in (repo, linked):
+                with self.subTest(checkout=checkout.name):
+                    self.assertIsNotNone(self.tb.git_location(checkout))
+                    self.assertEqual(self.tb.primary_checkout(checkout), repo)
+                    self.assertIsNone(self.tb.current_branch(checkout))
+                    self.assertIn("git.pushProtected", self.labels("git push", base=checkout))
+                    self.assertIn("git.pushProtected", self.labels("git push origin HEAD", base=checkout))
+                    self.assertNotIn("git.pushProtected", self.labels("git push origin feature", base=checkout))
+
     def test_unattended_adds_commit_push_and_local_cleanup(self):
         self.assertEqual(self.labels("git commit -m wip"), set())
         self.assertIn("git.commit", self.labels("git commit -m wip", unattended=True))
@@ -425,8 +479,7 @@ class ClassifierTests(Fixture):
         # macOS's default APFS, like Windows, opens ~/.TINKER/Runtime as ~/.tinker/runtime.
         variant = str(self.home / ".TINKER" / "Runtime" / "tinker_runtime.py")
         mixed = self.tmp / "Mixed"  # a repository whose path keeps its case after the comparison
-        (mixed / ".git").mkdir(parents=True)
-        (mixed / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        git_metadata(mixed / ".git")
         with mock.patch.object(self.tb, "FOLD_CASE", True):
             labels, tamper = self.tb.classify_paths([variant], "", str(self.repo))
             self.assertTrue(tamper, labels)
@@ -1224,10 +1277,141 @@ class PayloadContractTests(Fixture):
         self.assertIn("git.pushProtected", self.tb.classify_call(call, False)[0])
 
 
+class GitLocationTests(Fixture):
+    def test_unborn_branch_subdirectory_and_detached_head(self):
+        subdir = self.repo / "source"
+        subdir.mkdir()
+        self.assertEqual(self.tb.git_location(subdir), (self.repo, self.repo / ".git"))
+        self.assertEqual(self.tb.current_branch(subdir), "feature")
+        for width in (40, 64):
+            with self.subTest(width=width):
+                (self.repo / ".git" / "HEAD").write_bytes(b"a" * width + b"\n")
+                self.assertEqual(self.tb.git_location(subdir), (self.repo, self.repo / ".git"))
+                self.assertIsNone(self.tb.current_branch(subdir))
+
+    def test_incomplete_markers_and_non_directory_starts(self):
+        plain = self.tmp / "plain"
+        gitdir = plain / ".git"
+        gitdir.mkdir(parents=True)
+        self.assertIsNone(self.tb.git_location(plain))
+        (gitdir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        self.assertIsNone(self.tb.git_location(plain))
+        (gitdir / "objects").mkdir()
+        (gitdir / "refs").mkdir()
+        (gitdir / "HEAD").write_bytes(b"not-a-head\xff\n")
+        self.assertIsNone(self.tb.git_location(plain))
+
+        source = self.repo / "source.py"
+        source.touch()
+        self.assertIsNone(self.tb.git_location(source))
+        self.assertIsNone(self.tb.git_location(self.repo / "missing"))
+
+    def test_git_administration_directories_are_not_project_checkouts(self):
+        # A separate Git directory may even be placed within another checkout.
+        # A start inside its metadata must not resolve to that containing repo.
+        external = self.repo / "external metadata"
+        git_metadata(external)
+        for directory in (self.repo / ".git", self.repo / ".git" / "objects", external, external / "objects"):
+            with self.subTest(directory=directory.name):
+                self.assertIsNone(self.tb.git_location(directory))
+                self.assertEqual(self.tb.repository_lines(self.root, directory), [])
+                with self.assertRaisesRegex(ValueError, "not an absolute path inside a Git checkout"):
+                    self.tb.schedule_plan("reviewer", str(directory), "0 7 * * 1-5", "Review changes", "codex")
+        # Commands can still operate on refs directly from an admin path:
+        # don't let the context restriction weaken protected-push classification.
+        self.set_branch("main")
+        self.assertIn("git.pushProtected", self.labels("git push", base=self.repo / ".git" / "objects"))
+        self.set_branch("feature")
+        self.assertIn("git.pushProtected", self.labels("git push", base=external / "objects"))
+        # A normal checkout can happen to contain files shaped like bare Git
+        # metadata; its own explicit .git marker takes precedence.
+        git_metadata(self.repo)
+        self.assertEqual(self.tb.git_location(self.repo), (self.repo, self.repo / ".git"))
+        self.assertEqual(self.tb.current_branch(self.repo), "feature")
+
+    def test_empty_git_subdirectory_uses_containing_checkout(self):
+        nested = self.repo / "nested"
+        (nested / ".git").mkdir(parents=True)
+        self.assertEqual(self.tb.git_location(nested), (self.repo, self.repo / ".git"))
+        self.assertEqual(self.tb.current_branch(nested), "feature")
+
+    def test_broken_gitfile_does_not_fall_back_to_containing_checkout(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "empty").mkdir()
+        for payload in (b"not a gitfile\n", b"gitdir: missing\n", b"gitdir: empty\n",
+                        b"gitdir: \n", b"gitdir: missing\x00\n"):
+            with self.subTest(payload=payload):
+                (nested / ".git").write_bytes(payload)
+                self.assertIsNone(self.tb.git_location(nested))
+                self.assertIsNone(self.tb.current_branch(nested))
+
+    def test_linked_worktree_uses_the_common_repository_storage(self):
+        admin = self.repo / ".git" / "worktrees" / "linked"
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/linked\n", encoding="utf-8")
+        (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        linked = self.tmp / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text("gitdir: ../product/.git/worktrees/linked\r\n", encoding="utf-8", newline="")
+        self.assertEqual(self.tb.git_location(linked), (linked, admin))
+        self.assertEqual(self.tb.primary_checkout(linked), self.repo)
+        self.assertEqual(self.tb.current_branch(linked), "linked")
+        (admin / "commondir").write_text("nonexistent\n", encoding="utf-8")
+        self.assertIsNone(self.tb.git_location(linked))
+
+    def test_submodule_and_separate_git_dir_resolve_to_their_own_checkout(self):
+        nested = self.repo / "my module"
+        nested.mkdir()
+        admin = self.repo / ".git" / "modules" / nested.name
+        git_metadata(admin)
+        (nested / ".git").write_text("gitdir: ../.git/modules/my module\n", encoding="utf-8")
+        self.assertEqual(self.tb.git_location(nested), (nested, admin))
+        self.assertEqual(self.tb.primary_checkout(nested), nested)
+
+        standalone = self.tmp / "standalone"
+        standalone.mkdir()
+        other_admin = self.tmp / "metadata folder"
+        git_metadata(other_admin)
+        (standalone / ".git").write_text(f"gitdir: {other_admin}\n", encoding="utf-8")
+        self.assertEqual(self.tb.git_location(standalone), (standalone, other_admin))
+        self.assertEqual(self.tb.primary_checkout(standalone), standalone)
+
+        # A linked worktree attached to external metadata identifies the common
+        # Git directory, but that directory is not the primary checkout path.
+        linked_admin = other_admin / "worktrees" / "linked"
+        linked_admin.mkdir(parents=True)
+        (linked_admin / "HEAD").write_text("ref: refs/heads/linked\n", encoding="utf-8")
+        (linked_admin / "commondir").write_text("../..\n", encoding="utf-8")
+        linked = self.tmp / "separate linked"
+        linked.mkdir()
+        (linked / ".git").write_text(f"gitdir: {linked_admin}\n", encoding="utf-8")
+        self.assertEqual(self.tb.git_location(linked), (linked, linked_admin))
+        self.assertEqual(self.tb.current_branch(linked), "linked")
+        self.assertIsNone(self.tb.primary_checkout(linked))
+        self.assertEqual(self.tb.repository_lines(self.root, linked), [])
+
+
 class CommandTests(Fixture):
     def cli(self, *argv):
         result = subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), *argv], capture_output=True, env=self.env, timeout=30)
         return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+    def test_schedule_rejects_an_empty_git_marker(self):
+        project = self.tmp / "plain" / "project"
+        project.mkdir(parents=True)
+        (project.parent / ".git").mkdir()
+        code, _, err = self.cli("schedule-plan", "--app", "codex", "--role", "reviewer", "--repo", str(project),
+                                "--cron", "0 7 * * 1-5", "--task", "Review today's changes")
+        self.assertEqual(code, 1)
+        self.assertIn("not an absolute path inside a Git checkout", err)
+
+    def test_invalid_repo_does_not_supply_session_context(self):
+        plain = self.tmp / "plain"
+        (plain / ".git").mkdir(parents=True)
+        code, out, err = self.hook("session-start", "codex", {"session_id": "c1", "cwd": str(plain), "source": "startup"})
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("Knowledge folder for this repository", out)
 
     def test_status_lists_chats_approvals_and_checkpoints(self):
         self.hook("session-start", "claude", {"session_id": "s1", "cwd": str(self.repo), "source": "startup"})

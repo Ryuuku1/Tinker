@@ -39,8 +39,11 @@ python scripts/eval_live.py gate --result evals/live/results/<runId>.json [--acc
                                  [--min-paired N] [--case-drop F] [--case-min-runs N]
 ```
 
-`run` copies the checkout's tracked and untracked-but-not-ignored files once into
-`<temp>/tinker_eval_<runId>/tinker` (never `.tinker/` or other ignored files), renders
+`run` copies the checkout's tracked and untracked-but-not-ignored ordinary files once
+into `<temp>/tinker_eval_<runId>/tinker` (never `.tinker/` or other ignored files).
+Symbolic links and junctions are refused, not followed. Start a run from a stable,
+trusted checkout; this copy is not a filesystem sandbox or an atomic capture of a
+concurrently changing tree. It renders
 the Claude plugin bundle from that copy without hooks, and runs the cases there, so
 edits made during a run never reach it; the run folder stays behind as the record of
 what was measured. Defaults: `--model claude-haiku-5-5` at the model's own effort, 4 runs
@@ -92,7 +95,7 @@ real regression still fails three times. Both sides of the comparison end with t
 number of runs for every case that fell short on either.
 
 Every run, with `--adaptive` or without, then checks each case against a baseline
-measured the same way (model and effort, judge, adaptive mode) whose `case.yaml` is
+measured the same way (model and effort, judge, adaptive mode) whose fixture is
 unchanged: a case whose mean fell 0.67 or more below the baseline's (`--collapse-drop`;
 0 turns it off) runs again from the same snapshot until it has six runs, plugin arm only,
 and the result lists it under `collapse.rechecked`. One case collapsing moves a set of
@@ -102,12 +105,16 @@ by 0.67, so the re-runs are rare.
 
 `gate` scores the plugin arm per set against `evals/live/accepted.json`: each case's
 mean score and mean cost per run, averaged over the set's cases (a case run three times
-weighs what a case run once does). It passes (exit 0) when each set's score is at least
-the accepted one minus 0.02 and its cost per run at most 10% higher
-(`--score-tolerance`, `--cost-tolerance`); otherwise it fails (exit 1).
+weighs what a case run once does). A verdict needs the complete current case inventory
+and the exact checkout snapshot measured by `run`. Focused, stale, and older results
+without run-time provenance are `UNVERIFIED` (exit 1), not passes. In an unchanged small
+set, an aggregate passes when the score is at least the accepted one minus 0.02 and cost
+per run is at most 10% higher (`--score-tolerance`, `--cost-tolerance`). Exit 0 means the
+gate did not detect a regression in the comparable cohort, not that the new behavior is
+statistically proven equivalent.
 - **Paired cases:** when a set shares at least five cases with the baseline
   (`--min-paired`; five, not eight, since the gate moved to Haiku, whose noisier runs
-  failed a 7-case set on means twice where pairing found no drop) whose `case.yaml` is
+  failed a 7-case set on means twice where pairing found no drop) whose fixtures are
   unchanged, the verdict compares those cases one
   by one instead: it fails on score only when the 95% upper bound of the mean change is
   below zero and the mean change is below minus half the score tolerance, and on cost
@@ -120,11 +127,20 @@ the accepted one minus 0.02 and its cost per run at most 10% higher
   more runs (`--case-drop`, `--case-min-runs`) fails its set by itself (`FAIL: case`),
   named with both means and its run count, paired or not. With fewer runs it stays a
   listed drop, so one unlucky run still passes.
-- **New or changed cases:** a case missing from the baseline, or whose `case.yaml` hash
-  differs from the one recorded, is listed and left out of the paired verdict: its old
-  mean measured another prompt or grader.
-- **Errored runs:** a result with errored or unstarted runs is invalid (exit 2) and
-  cannot be accepted.
+- **Fixture identity and coverage:** the `fixture-v2:` hash includes the case's files
+  (including `case.yaml` and the scaffold), plus the shared fixture helpers. New or
+  changed cases are listed with standalone scores, not counted as baseline comparisons.
+  Below the paired threshold, a set uses only the complete unchanged baseline cohort;
+  if any member of that cohort is missing, changed or unknown, the verdict is
+  `UNVERIFIED`. The older YAML-only baseline hashes are recovered in memory when the
+  baseline's recorded tree fingerprint matches an available Git archive and its YAML
+  hash agrees. With shallow history, fetch the recorded baseline commit from the
+  repository if needed; otherwise coverage remains unverified. Missing hashes do not pair.
+- **Invalid evidence:** a result with errored or unstarted runs, a failed process or
+  timeout, or malformed scores or costs is invalid (exit 2) and cannot be accepted.
+  A launched adaptive, baseline or collapse rerun must exit successfully and return
+  all its requested valid runs. Failed reruns stay in `auxiliaryAttempts` with their
+  actual process status; their reported spend is retained, but scores are not merged.
 - **Another model, judge or mode:** a result from another model, another judge or
   another adaptive mode than the baseline never passes, since each moves scores without
   any edit. It can only be accepted, which replaces the baseline. A baseline that names
@@ -136,11 +152,12 @@ the accepted one minus 0.02 and its cost per run at most 10% higher
   different number of times on each, such as one whose baseline commit was not found.
   Its mean over fewer runs is the weaker estimate, so measure it to the same count
   before trusting a verdict it decides.
-- **Accepting:** `--accept` records model, judge, adaptive mode, commit, the measured
-  tree's fingerprint, the per-set and per-case score, cost per run and run count, and
-  each case's `case.yaml` hash. It keeps
-  the sets and cases the result did not cover. Commit `accepted.json` with the change it
-  measured, so the commit that holds it also holds the measured tree.
+- **Accepting:** `--accept` requires the full current suite and the successful run's
+  own snapshot metadata. It replaces the baseline with coherent per-set and per-case
+  scores, costs and counts, versioned fixture identities, model, judge, mode, source
+  commit and tree fingerprint. It cannot mix results from a focused run into the old
+  baseline. Commit `accepted.json` with the change it measured, so the commit that
+  holds it also holds the measured tree.
 
 Without a baseline, `gate` reports `no baseline` and only `--accept` succeeds. The first
 baseline is the user's call, from a full, reviewed run (`run --adaptive` with no
@@ -221,8 +238,9 @@ host-specific completion evidence is present:
   `SUCCESS`.
 
 Anything else or a grader that cannot decide is an error, and the gate reads the
-result as INVALID. No model judge is called for a failed or timed-out run. Older
-run folders have no `process.json`; their exit status is not independently known.
+result as INVALID. In that case the native `run` wrapper exits nonzero and keeps the
+receipt; no model judge is called for a failed or timed-out run. Older run folders have
+no `process.json`; their exit status is not independently known and cannot gate a release.
 
 Grading is local, after the run:
 
@@ -241,13 +259,15 @@ Grading is local, after the run:
   script's prompt, so it is not the same judge.
 - **Codex restrictions:** Codex restricts tools by sandbox mode, not by a tool list.
   A case's allowed tools do not bind it: it has a shell, and it can read the graders in
-  the snapshot's `evals/`.
+  the snapshot's `evals/`. The public `heldout` label means fixtures reserved for
+  comparison, not a blinded test against unpublished cases.
 
 The gate compares a result only with the same host's baseline,
 `evals/live/accepted-<host>.json`. It refuses `accepted.json` and any baseline from
-another host. Since every cost is 0, the cost verdict cannot fail; the gate says so, and
-the tokens are what to compare. The first baseline on each host is the user's call,
-like the Claude one.
+another host. These hosts do not report agent cost, so cost is not gated; compare the
+reported agent tokens instead. The gate separately reports the cost returned by the
+optional Claude judge. The first baseline on each host is the user's call, like the
+Claude one.
 
 Neither host runs isolated. No switch drops the user's own setup without moving the CLI's
 home, which holds its sign-in, so a run measures the snapshot together with that setup:

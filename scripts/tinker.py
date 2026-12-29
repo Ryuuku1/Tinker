@@ -22,7 +22,10 @@ def instance_for(root):
 
 def teach(args, instance):
     target = Path(args.path).resolve()
-    location = runtime.git_location(target)
+    # Repository discovery expects an existing directory. An explicitly selected
+    # file (or a deleted file/directory) is still a valid Git diff pathspec.
+    start = target if target.is_dir() else next((parent for parent in target.parents if parent.is_dir()), target)
+    location = runtime.git_location(start)
     if not location:
         raise ValueError("teach needs a Git checkout")
     path = location[0]

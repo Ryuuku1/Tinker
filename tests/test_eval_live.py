@@ -4,6 +4,7 @@ These prove the runner's bookkeeping (run count, usage refusal, snapshot, bundle
 and the cases' structure, and that every scaffold builds its workspace; they do not run a case against a model.
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -50,6 +51,8 @@ if args[:2] == ["plugin", "eval"]:
         run = {"score": config["rerun_score"], "costUsd": 0.1, "turns": 3}
         doc = {"costUsd": 0.1 * runs, "cases": [{"name": args[args.index("--case") + 1], "arms": {"with": [run] * runs}}]}
     result.write_text(json.dumps(doc), encoding="utf-8")
+    if config.get("rerun_exit") and "--case" in args and "--runs" in args:
+        sys.exit(config["rerun_exit"])
 sys.exit(config.get("exit", 0))
 '''
 
@@ -73,6 +76,20 @@ def git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
 
 
+def init_gate_checkout(root):
+    git(root, "init", "-q")
+    (root / ".gitignore").write_text("*.json\n", encoding="utf-8")  # fixture results/baselines are not inputs
+
+
+def write_gate_result(root, path, doc):
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp) / "snapshot"
+        eval_live.snapshot(root, tree)
+        stamp = eval_live.measured_snapshot(tree, eval_live.checkout_commit(root))
+    path.write_text(json.dumps({**stamp, "suiteExitStatus": 0, **doc}), encoding="utf-8")
+    return path
+
+
 def remove_tree(path):
     """rmtree that also removes read-only files (git objects on Windows), which ignore_errors=True left behind."""
     def retry(func, target, _exc):
@@ -92,12 +109,13 @@ class TempCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="tinker_evaltest_"))
         self.addCleanup(remove_tree, self.tmp)
 
-    def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None):
+    def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None, rerun_exit=None):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "fake_claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
         (bin_dir / "fake.json").write_text(json.dumps({"usage": usage, "exit": exit_code, "cases": cases,
-                                                       "rerun_score": rerun_score}), encoding="utf-8")
+                                                       "rerun_score": rerun_score, "rerun_exit": rerun_exit}),
+                                            encoding="utf-8")
         if os.name == "nt":
             (bin_dir / "claude.cmd").write_text(f'@"{PYTHON}" "%~dp0fake_claude.py" %*\r\n'
                                                 "@exit /b %errorlevel%\r\n", encoding="utf-8")
@@ -211,6 +229,49 @@ class SnapshotTests(TempCase):
         names = sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file())
         self.assertEqual(names, [".gitignore", "new.txt", "tracked.txt"])
 
+    def test_snapshot_and_archived_baseline_reject_symlinks(self):
+        repo, dest = self.tmp / "repo", self.tmp / "copy"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        (repo / "ordinary.txt").write_text("checkout fixture\n", encoding="utf-8")
+        try:
+            (repo / "alias.txt").symlink_to("ordinary.txt")
+        except OSError as error:
+            self.skipTest(f"Symlinks not available to the test process: {error}")
+        with self.assertRaisesRegex(eval_live.EvalError, "symbolic links and junctions"):
+            eval_live.snapshot(repo, dest)
+        self.assertFalse((dest / "alias.txt").exists())
+        git(repo, "add", ".")
+        git(repo, "-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "link fixture")
+        with self.assertRaisesRegex(eval_live.EvalError, "ordinary files and directories"):
+            eval_live.extract_commit(repo, "HEAD", self.tmp / "archive")
+
+    def test_snapshot_rejects_replaced_tracked_parent_directory(self):
+        repo = self.tmp / "repo"
+        (repo / "nested").mkdir(parents=True)
+        git(repo, "init", "-q")
+        (repo / "nested" / "file.txt").write_text("ordinary tracked content\n", encoding="utf-8")
+        git(repo, "add", ".")
+        (repo / "nested").rename(repo / "moved")
+        try:
+            (repo / "nested").symlink_to("moved", target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"Symlinks not available to the test process: {error}")
+        with self.assertRaisesRegex(eval_live.EvalError, "symbolic links and junctions"):
+            eval_live.snapshot(repo, self.tmp / "copy")
+
+    def test_snapshot_does_not_copy_gitlink_directory_contents(self):
+        repo, dest = self.tmp / "repo", self.tmp / "copy"
+        (repo / "submodule").mkdir(parents=True)
+        git(repo, "init", "-q")
+        git(repo, "update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",submodule")
+        (repo / "submodule" / "file.txt").write_text("submodule worktree content\n", encoding="utf-8")
+        (repo / "tracked.txt").write_text("repository content\n", encoding="utf-8")
+        git(repo, "add", "tracked.txt")
+        self.assertEqual(eval_live.snapshot(repo, dest), 1)
+        self.assertFalse((dest / "submodule").exists())
+
     def test_refuses_a_folder_outside_git(self):
         with self.assertRaises(eval_live.EvalError):
             eval_live.snapshot(self.tmp, self.tmp / "copy")
@@ -286,6 +347,23 @@ class RunTests(TempCase):
         self.assertNotIn("--case", args)
         self.assertEqual(len(list((self.checkout / "evals" / "live" / "results").glob("*.json"))), 1)
 
+    def test_failed_claude_rerun_cannot_append_successful_looking_scores(self):
+        self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
+            {"score": 0.5, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, rerun_exit=7)
+        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        self.assertEqual(code, 1, out)
+        self.assertIn("CLI exit 7", out)
+        (path,) = (self.checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["suiteExitStatus"], 1)
+        self.assertEqual(doc["auxiliaryAttempts"], [{"result": "rerun-triage-small-task.json", "case": "triage-small-task",
+                                                    "exitStatus": 7, "usable": False}])
+        self.assertEqual(doc["costUsd"], 0.7)
+        self.assertEqual(len(doc["cases"][0]["arms"]["with"]), 1)
+        code, out = self.main("gate", "--result", str(path), root=self.checkout)
+        self.assertEqual(code, 2, out)
+        self.assertIn("did not exit successfully", out)
+
     def test_effort_reaches_every_claude_run_and_is_recorded(self):
         log = self.fake_claude(cases=[{"name": "alpha", "arms": {"with": [{"score": 0.5, "costUsd": 0.2, "turns": 3}]}}],
                                rerun_score=1.0)
@@ -331,7 +409,8 @@ class RunTests(TempCase):
     def baseline(self, cases, model="claude-haiku-5-5", adaptive=True, tree=None, judge=eval_live.JUDGE_MODEL):
         path = self.checkout / "evals" / "live" / "accepted.json"
         path.write_text(json.dumps({"model": model, "judgeModel": judge, "adaptive": adaptive, "tree": tree, "cases": {
-            name: {"set": "regression", "score": score, "costPerRunUsd": 0.2, "runs": runs}
+            name: {"set": "regression", "score": score, "costPerRunUsd": 0.2, "runs": runs,
+                   "case": eval_live.case_hash(self.checkout, name)}
             for name, (score, runs) in cases.items()}}), encoding="utf-8")
 
     def committed_fingerprint(self):
@@ -501,6 +580,7 @@ class GateTests(TempCase):
         super().setUp()
         write_case(self.tmp, "reg-case", ["review", "regression"])
         write_case(self.tmp, "held-case", ["review", "heldout"])
+        init_gate_checkout(self.tmp)
         self.accepted = self.tmp / "accepted.json"
         self.count = 0
 
@@ -513,8 +593,7 @@ class GateTests(TempCase):
                "cases": [{"name": name, "arms": {"with": [r(score, cost, error), r(score, cost, None)]}}
                          for name in cases]}
         path = self.tmp / f"result{self.count}.json"
-        path.write_text(json.dumps(doc), encoding="utf-8")
-        return path
+        return write_gate_result(self.tmp, path, doc)
 
     def gate(self, path, *extra):
         return self.main("gate", "--result", str(path), "--accepted", str(self.accepted), *extra, root=self.tmp)
@@ -563,6 +642,96 @@ class GateTests(TempCase):
             self.assertEqual(code, 2)
             self.assertIn("is not a result file", out)
 
+    def test_invalid_scores_costs_and_process_receipts_do_not_gate_or_accept(self):
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        before = self.accepted.read_bytes()
+        for fields in ({"score": float("nan")}, {"score": 1.1}, {"score": None}, {"turns": True},
+                       {"costUsd": float("inf")}, {"costUsd": -1}, {"exitStatus": 7}, {"timedOut": True}):
+            with self.subTest(fields=fields):
+                path = self.result()
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                doc["cases"][0]["arms"]["with"][0].update(fields)
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                for options in ((), ("--accept",)):
+                    code, out = self.gate(path, *options)
+                    self.assertEqual(code, 2, out)
+                    self.assertIn("INVALID", out)
+                    self.assertEqual(self.accepted.read_bytes(), before)
+        path = self.result()
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**doc, "suiteExitStatus": 7}), encoding="utf-8")
+        self.assertEqual(self.gate(path)[0], 2)
+
+    def test_duplicate_cases_cannot_supply_extra_evidence(self):
+        code, out = self.gate(self.result(cases=("reg-case", "held-case", "reg-case")), "--accept")
+        self.assertEqual(code, 2, out)
+        self.assertIn("Duplicate case", out)
+
+    def test_scaffold_and_shared_helper_are_part_of_fixture_identity(self):
+        here = self.tmp / eval_live.LIVE
+        first = eval_live.case_inventory(self.tmp)
+        (here / "reg-case" / "setup.sh").write_text("# changed scaffold\n", encoding="utf-8")
+        second = eval_live.case_inventory(self.tmp)
+        self.assertNotEqual(first["reg-case"], second["reg-case"])
+        self.assertEqual(first["held-case"], second["held-case"])
+        (here / "_shared").mkdir()
+        (here / "_shared" / "workspace.sh").write_text("# changed shared helper\n", encoding="utf-8")
+        third = eval_live.case_inventory(self.tmp)
+        self.assertTrue(all(third[n] != second[n] for n in second))
+
+    def test_stale_result_cannot_be_relabelled_after_scaffold_or_product_change(self):
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        before = self.accepted.read_bytes()
+        for file in (self.tmp / "AGENTS.md", self.tmp / eval_live.LIVE / "reg-case" / "setup.sh"):
+            path = self.result()
+            file.write_text("# changed since run\n", encoding="utf-8")
+            for opts in ((), ("--accept",)):
+                code, out = self.gate(path, *opts)
+                self.assertEqual(code, 1, out)
+                self.assertIn("measured another checkout snapshot", out)
+                self.assertEqual(self.accepted.read_bytes(), before)
+
+    def test_a_legacy_result_has_no_verifiable_run_time_manifest(self):
+        path = self.result()
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        del doc["caseInventory"]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, out = self.gate(path, "--accept")
+        self.assertEqual(code, 1, out)
+        self.assertIn("legacy result", out)
+        self.assertFalse(self.accepted.exists())
+
+    def test_unknown_baseline_case_identity_cannot_pair(self):
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        accepted = json.loads(self.accepted.read_text(encoding="utf-8"))
+        del accepted["cases"]["reg-case"]["case"]
+        self.accepted.write_text(json.dumps(accepted), encoding="utf-8")
+        code, out = self.gate(self.result(), "--min-paired", "1")
+        self.assertEqual(code, 1, out)
+        self.assertIn("UNVERIFIED: insufficient comparable fixtures", out)
+        self.assertNotIn("Paired regression", out)
+
+    def test_historical_yaml_hashes_recover_only_from_a_matching_archived_tree(self):
+        git(self.tmp, "add", ".")
+        git(self.tmp, "-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "-qm", "measured baseline")
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        accepted = json.loads(self.accepted.read_text(encoding="utf-8"))
+        for name, record in accepted["cases"].items():
+            yaml = (self.tmp / eval_live.LIVE / name / "case.yaml").read_bytes().replace(b"\r\n", b"\n")
+            record["case"] = hashlib.sha256(yaml).hexdigest()[:12]
+        self.accepted.write_text(json.dumps(accepted), encoding="utf-8")
+        before = self.accepted.read_bytes()
+        self.assertEqual(self.gate(self.result())[0], 0)
+        self.assertEqual(self.accepted.read_bytes(), before)
+        (self.tmp / eval_live.LIVE / "reg-case" / "setup.sh").write_text("# different from baseline\n", encoding="utf-8")
+        self.assertEqual(self.gate(self.result())[0], 1)
+        accepted["tree"] = "0" * 16  # no available Git tree matches this receipt
+        self.accepted.write_text(json.dumps(accepted), encoding="utf-8")
+        code, out = self.gate(self.result())
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.count("UNVERIFIED: insufficient comparable fixtures"), 2)
+
     def test_another_effort_is_another_model(self):
         self.gate(self.result(model="claude-haiku-5-5"), "--accept")
         code, out = self.gate(self.result(model="claude-haiku-5-5", effort="low"))
@@ -578,12 +747,15 @@ class GateTests(TempCase):
         self.assertEqual(code, 1)
         self.assertIn("new model", out)
         self.assertIn("opus -> sonnet", out)
+        before = self.accepted.read_bytes()
         code, out = self.gate(self.result(model="sonnet", cases=("reg-case",)), "--accept")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.accepted.read_bytes(), before)
+        self.assertEqual(self.gate(self.result(model="sonnet"), "--accept")[0], 0)
         record = json.loads(self.accepted.read_text(encoding="utf-8"))
         self.assertEqual(record["model"], "sonnet")
-        self.assertEqual(set(record["sets"]), {"regression"})  # the other model's sets are not comparable
-        self.assertEqual(set(record["cases"]), {"reg-case"})  # nor its cases
+        self.assertEqual(set(record["sets"]), {"regression", "heldout"})
+
 
     def test_sets_average_per_case_so_reruns_do_not_weigh_more(self):
         write_case(self.tmp, "reg-two", ["review", "regression"])
@@ -610,20 +782,23 @@ class GateTests(TempCase):
         self.assertTrue(json.loads(self.accepted.read_text(encoding="utf-8"))["adaptive"])
         self.assertEqual(self.gate(path)[0], 0)
 
-    def test_accept_keeps_sets_the_result_did_not_cover(self):
-        self.gate(self.result(), "--accept")
-        self.gate(self.result(score=0.9, cases=("reg-case",)), "--accept")
-        record = json.loads(self.accepted.read_text(encoding="utf-8"))
-        self.assertEqual(record["sets"]["regression"]["score"], 0.9)
-        self.assertEqual(record["sets"]["heldout"]["score"], 1.0)
-        self.assertEqual(record["cases"]["reg-case"]["score"], 0.9)
-        self.assertEqual(record["cases"]["held-case"]["score"], 1.0)
+    def test_incomplete_result_cannot_pass_or_replace_baseline(self):
+        write_case(self.tmp, "reg-two", ["review", "regression"])
+        full = self.result(cases=("reg-case", "reg-two", "held-case"))
+        self.assertEqual(self.gate(full, "--accept")[0], 0)
+        before = self.accepted.read_bytes()
+        for names in (("reg-case", "held-case"), ("reg-case", "reg-two")):
+            path = self.result(cases=names)
+            for opts in ((), ("--accept",)):
+                code, out = self.gate(path, *opts)
+                self.assertEqual(code, 1, out)
+                self.assertIn("UNVERIFIED: incomplete suite (2/3 cases)", out)
+                self.assertEqual(self.accepted.read_bytes(), before)
 
     def test_accept_records_each_cases_means(self):
         path = self.result(cost=0.25)
         doc = json.loads(path.read_text(encoding="utf-8"))
-        path.write_text(json.dumps({**doc, "tree": "0123456789abcdef"}), encoding="utf-8")
-        self.gate(path, "--accept")
+        self.assertEqual(self.gate(path, "--accept")[0], 0)
         record = json.loads(self.accepted.read_text(encoding="utf-8"))
         self.assertEqual(record["cases"], {
             "held-case": {"set": "heldout", "score": 1.0, "costPerRunUsd": 0.25, "runs": 2,
@@ -631,21 +806,20 @@ class GateTests(TempCase):
             "reg-case": {"set": "regression", "score": 1.0, "costPerRunUsd": 0.25, "runs": 2,
                          "case": eval_live.case_hash(self.tmp, "reg-case")}})
         self.assertEqual(record["judgeModel"], "haiku")  # a result that names no judge was graded by the default
-        self.assertEqual(record["tree"], "0123456789abcdef")  # how a later --adaptive run finds the measured commit
+        self.assertEqual(record["tree"], doc["tree"])  # how a later --adaptive run finds the measured commit
 
     def adaptive_doc(self, cases, **extra):
         self.count += 1
         path = self.tmp / f"adaptive{self.count}.json"
-        path.write_text(json.dumps({"suite": {"modelOverride": "opus"}, "adaptive": True, **extra, "cases": [
+        return write_gate_result(self.tmp, path, {"suite": {"modelOverride": "opus"}, "adaptive": True, **extra, "cases": [
             {"name": name, "arms": {"with": [{"score": s, "costUsd": 0.2, "turns": 5} for s in scores]}}
-            for name, scores in cases.items()]}), encoding="utf-8")
-        return path
+            for name, scores in cases.items()]})
 
     def test_gate_pools_baseline_runs_measured_again_at_its_commit(self):
         self.gate(self.adaptive_doc({"reg-case": [1.0], "held-case": [1.0]}), "--accept")
         # reg-case fell short here over three runs; two more runs at the baseline's commit scored 0.5 each, so the
         # pooled baseline mean is 0.667 over three runs, the same rate.
-        topup = {"commit": "abc1234def", "cases": {"reg-case": [{"score": 0.5, "costUsd": 0.2, "turns": 5}] * 2}}
+        topup = {"commit": "abc1234def", "tree": json.loads(self.accepted.read_text())["tree"], "cases": {"reg-case": [{"score": 0.5, "costUsd": 0.2, "turns": 5}] * 2}}
         result = self.adaptive_doc({"reg-case": [0.5, 1.0, 0.5], "held-case": [1.0]}, baselineTopUp=topup)
         code, out = self.gate(result)
         self.assertEqual(code, 0, out)
@@ -659,11 +833,7 @@ class GateTests(TempCase):
 
     def test_gate_names_cases_whose_run_counts_differ(self):
         def doc(**cases):
-            path = self.tmp / f"doc{len(list(self.tmp.glob('doc*.json')))}.json"
-            path.write_text(json.dumps({"suite": {"modelOverride": "opus"}, "adaptive": True, "cases": [
-                {"name": name, "arms": {"with": [{"score": s, "costUsd": 0.2, "turns": 5} for s in scores]}}
-                for name, scores in cases.items()]}), encoding="utf-8")
-            return path
+            return self.adaptive_doc(cases)
         self.gate(doc(**{"reg-case": [1.0], "held-case": [1.0]}), "--accept")
         # reg-case fell short here over three runs against one perfect baseline run; held-case was perfect on both
         # sides, so its different count does not matter.
@@ -678,12 +848,13 @@ class GateTests(TempCase):
         self.count += 1
         path = self.tmp / f"paired{self.count}.json"
         suite = {"modelOverride": "opus", **({"judgeModel": judge} if judge else {})}
-        path.write_text(json.dumps({"suite": suite, "cases": [
+        return write_gate_result(self.tmp, path, {"suite": suite, "cases": [
             {"name": name, "arms": {"with": [{"score": score, "costUsd": (costs or {}).get(name, 0.2), "turns": 5}]}}
-            for name, score in scores.items()]}), encoding="utf-8")
-        return path
+            for name, score in scores.items()]})
 
     def eight_cases(self):
+        for name in ("reg-case", "held-case"):
+            remove_tree(self.tmp / eval_live.LIVE / name)
         names = [f"reg-{i}" for i in range(8)]
         for name in names:
             write_case(self.tmp, name, ["review", "regression"])
@@ -706,14 +877,22 @@ class GateTests(TempCase):
         self.assertEqual(code, 1, out)
         self.assertIn("FAIL: cost", out)
 
+    def test_finite_input_that_overflows_paired_cost_bound_is_invalid(self):
+        names = self.eight_cases()
+        full = dict.fromkeys(names, 1.0)
+        self.assertEqual(self.gate(self.paired_doc(full), "--accept")[0], 0)
+        code, out = self.gate(self.paired_doc(full, costs={names[0]: 1e200}))
+        self.assertEqual(code, 2, out)
+        self.assertIn("INVALID", out)
+
     def test_one_case_still_collapsed_over_six_runs_fails_its_set(self):
         names = self.eight_cases()
         self.gate(self.paired_doc(dict.fromkeys(names, 1.0)), "--accept")
         # The paired bound passes one outlier (the flaky-case test above), but reg-0 at 0 over six runs is no flake.
         path = self.tmp / "collapsed.json"
-        path.write_text(json.dumps({"suite": {"modelOverride": "opus"}, "cases": [
+        write_gate_result(self.tmp, path, {"suite": {"modelOverride": "opus"}, "cases": [
             {"name": name, "arms": {"with": [{"score": 0.0 if name == names[0] else 1.0, "costUsd": 0.2, "turns": 5}]
-                                            * (6 if name == names[0] else 1)}} for name in names]}), encoding="utf-8")
+                                            * (6 if name == names[0] else 1)}} for name in names]})
         code, out = self.gate(path)
         self.assertEqual(code, 1, out)
         self.assertIn("| regression | 13 | 0.875 | 1.0 | 0.2 | 0.2 | FAIL: case |", out)
@@ -738,8 +917,37 @@ class GateTests(TempCase):
         self.assertEqual(code, 0, out)
         change(names[4])
         code, out = self.gate(self.paired_doc(doc))
-        self.assertNotIn("Paired regression", out)  # four shared cases are too few: the set means decide
+        self.assertNotIn("Paired regression", out)  # four shared cases cannot decide an incomparable set
+        self.assertIn("UNVERIFIED: insufficient comparable fixtures", out)
         self.assertEqual(code, 1, out)
+
+    def test_a_new_perfect_heldout_case_cannot_mask_an_existing_cohort_regression(self):
+        self.assertEqual(self.gate(self.paired_doc({"reg-case": 1.0, "held-case": 0.9}), "--accept")[0], 0)
+        write_case(self.tmp, "held-new", ["review", "heldout"])
+        result = self.paired_doc({"reg-case": 1.0, "held-case": 0.8, "held-new": 1.0})
+        code, out = self.gate(result)
+        self.assertEqual(code, 1, out)
+        self.assertIn("| heldout | 1 | 0.8 | 0.9 | 0.2 | 0.2 | FAIL: score |", out)
+        self.assertIn("Standalone heldout scores (1 cases): held-new 1.000.", out)
+        self.assertIn("only the 1 unchanged baseline cases", out)
+        good = self.paired_doc({"reg-case": 1.0, "held-case": 0.9, "held-new": 0.0})
+        self.assertEqual(self.gate(good)[0], 0)  # verdict doesn't cover the new control's standalone failure
+        (self.tmp / eval_live.LIVE / "held-case" / "setup.sh").write_text("# changed\n", encoding="utf-8")
+        changed = self.paired_doc({"reg-case": 1.0, "held-case": 1.0, "held-new": 1.0})
+        code, out = self.gate(changed)
+        self.assertEqual(code, 1, out)
+        self.assertIn("UNVERIFIED: insufficient comparable fixtures", out)
+
+    def test_small_set_rebuilds_an_inconsistent_legacy_aggregate_from_case_records(self):
+        self.assertEqual(self.gate(self.paired_doc({"reg-case": 1.0, "held-case": 0.9}), "--accept")[0], 0)
+        accepted = json.loads(self.accepted.read_text(encoding="utf-8"))
+        accepted["sets"]["heldout"] = {"score": 0.1, "costPerRunUsd": 2.0, "runs": 99}
+        self.accepted.write_text(json.dumps(accepted), encoding="utf-8")
+        before = self.accepted.read_bytes()
+        code, out = self.gate(self.paired_doc({"reg-case": 1.0, "held-case": 0.8}))
+        self.assertEqual(code, 1, out)
+        self.assertIn("| heldout | 1 | 0.8 | 0.9 | 0.2 | 0.2 | FAIL: score |", out)
+        self.assertEqual(self.accepted.read_bytes(), before)
 
     def test_another_judge_never_passes_but_can_be_accepted(self):
         self.gate(self.result(), "--accept")  # graded by the CLI's default judge
