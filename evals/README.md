@@ -49,8 +49,11 @@ edits made during a run never reach it; the run folder stays behind as the recor
 what was measured. Defaults: `--model claude-haiku-5-5` at the model's own effort, 4 runs
 at once, one run per case unless the case sets `runs:`, `--ablation none` (`with-without` adds a no-plugin arm and
 doubles the runs). It prints the result path and copies the JSON to the ignored
-`evals/live/results/<runId>.json`. Its exit code is `claude plugin eval`'s (1 when a
-case scores below 1.0). `llm` graders are judged by one pinned model, `--judge-model`
+`evals/live/results/<runId>.json`. `run` returns the measurement wrapper's status,
+not a perfect-score or acceptance verdict. Even exit 0 can preserve a valid imperfect
+measurement, an explicitly errored attempt or a run with skipped paid graders. Use the
+separate `gate` to check the retained result's validity and baseline comparison.
+`llm` graders are judged by one pinned model, `--judge-model`
 (default `claude-haiku-5-5`, an exact id: the CLI's `haiku` alias moves with each
 release, and a new judge scores the same answers differently). The result records it as
 `suite.judgeModel`.
