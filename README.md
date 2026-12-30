@@ -305,9 +305,15 @@ not the directory. Do not remove or rename the directory (or its Windows lease) 
 resolve contention. A regular legacy marker is never reclaimed by time or by the
 script. If it is verified abandoned, an operator may remove only that old file
 after confirming all older sweeps have stopped. The POSIX directory's permissions
-respect the umask; Windows uses the current account's local temp permissions. An
-inaccessible or unsupported lock is refused, not bypassed with another path. Do
-not select another temp root to run concurrent cleanup against the same targets.
+respect the umask; Windows uses the current account's local temp permissions.
+Cleanup is supported only on a local filesystem with reliable native lock
+semantics. The operator must keep the default temp root or `--temp` on such a
+filesystem; network-mounted or shared filesystems (including NFS and SMB) are
+not supported. Tinker does not automatically detect filesystem types or verify
+that a successful locking call actually excludes other processes. If the OS
+reports an error other than recognized lock contention, cleanup refuses to
+proceed rather than falling back to another lock path. Do not select another
+temp root to run concurrent cleanup against the same targets.
 `--dry-run` never creates the guard or lease; a preview without one is advisory
 and is not serialized with another sweep.
 
