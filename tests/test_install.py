@@ -1285,6 +1285,75 @@ class ActivationTests(InstallCase):
         self.assertTrue(any("tinker_runtime.py" in line for line in self.steps("Refused")), "\n".join(self.lines))
 
 
+class LegacyInstallStatusTests(InstallCase):
+    """Read-only legacy status attributes a single recorded digest to its matching activated app."""
+
+    def test_legacy_status_and_session_context_use_the_selected_installations_app_versions(self):
+        rt = install_apps.tinker_runtime
+        root = self.tmp / "checkout"
+        root.mkdir()
+        (root / "AGENTS.md").write_text("# Lead\n", encoding="utf-8")
+        version = "0.3.2"
+        digest = rt.charter_digest(root)
+        settings = {"root": str(root), "version": version, "charter_sha256": digest}
+        matching = {"version": version, "registered": True}
+        older = {"version": "0.3.1", "registered": True}
+        inactive = {"version": version, "registered": False}
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        for instance, apps, current, unknown in (
+            ("", {"claude": matching, "codex": older, "antigravity": inactive}, ("claude",), ("codex", "antigravity")),
+            ("personal", {"claude": older, "antigravity": matching}, ("antigravity",), ("claude", "codex")),
+            ("orphan", None, (), ("claude", "codex", "antigravity")),
+        ):
+            with self.subTest(instance=instance):
+                folder = self.home / rt.instance_names(instance)["home"]
+                folder.mkdir()
+                config_file, apps_file = folder / "config.json", folder / "apps.json"
+                config_file.write_text(json.dumps(settings), encoding="utf-8")
+                if apps is not None:
+                    apps_file.write_text(json.dumps({"apps": apps, "files": {}}), encoding="utf-8")
+                before = config_file.read_bytes(), apps_file.read_bytes() if apps_file.exists() else None
+                result = subprocess.run([PYTHON, "-I", "-S", str(ROOT / "scripts/tinker_runtime.py"),
+                                         "status", "--instance", instance], env=env, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for host in rt.HOSTS:
+                    detail = ("current" if host in current else "not activated by the installer for the current checkout"
+                              if host in (apps or {}) else "not installed")
+                    self.assertIn(f"- {host}: {detail}", result.stdout)
+                with mock.patch.object(rt, "state_dir", return_value=folder), \
+                     mock.patch.object(rt, "repository_lines", return_value=[]), \
+                     mock.patch.object(rt, "update_lines", return_value=[]), \
+                     mock.patch.object(rt, "pending_requests", return_value=[]):
+                    for host in current:
+                        context = rt.session_context(host, {"session": "fixture", "cwd": root})
+                        self.assertNotIn("installer has no record of activating", context)
+                        self.assertNotIn("checkout changed since install", context)
+                    for host in unknown:
+                        context = rt.session_context(host, {"session": "fixture", "cwd": root})
+                        self.assertIn(f"installer has no record of activating the current Tinker in this app ({host})",
+                                      context)
+                self.assertEqual((config_file.read_bytes(), apps_file.read_bytes() if apps_file.exists() else None),
+                                 before)
+
+    def test_legacy_missing_version_or_activation_is_unknown_and_modern_host_map_is_unchanged(self):
+        rt = install_apps.tinker_runtime
+        digest = rt.charter_digest(ROOT)
+        matching = {"version": "0.3.2", "registered": True}
+        settings = {"version": "0.3.2", "charter_sha256": digest}
+        self.assertEqual(rt.install_state(settings, "claude", ROOT, matching), "current")
+        self.assertEqual(rt.install_state(dict(settings, charter_sha256="0" * 64), "claude", ROOT, matching), "stale")
+        for record in (None, {}, {"version": "0.3.1", "registered": True},
+                       {"version": "0.3.2", "registered": False}, {"registered": True}):
+            self.assertEqual(rt.install_state(settings, "claude", ROOT, record), "unknown")
+        self.assertEqual(rt.install_state({"charter_sha256": digest}, "claude", ROOT, matching), "unknown")
+        modern = {"hosts": {"claude": {"charter_sha256": digest}, "codex": {"charter_sha256": "0" * 64}}}
+        self.assertEqual(rt.install_state(modern, "claude", ROOT), "current")
+        self.assertEqual(rt.install_state(modern, "codex", ROOT, matching), "stale")
+        self.assertEqual(rt.install_state(modern, "antigravity", ROOT, matching), "unknown")
+        self.assertIsNone(rt.install_state({}, "claude", ROOT))
+
+
 class InstanceTests(InstallCase):
     """--instance beside another Tinker installation that owns ~/.tinker and has tinker@tinker-local enabled."""
 

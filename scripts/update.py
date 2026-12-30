@@ -114,13 +114,18 @@ def installations(home, root):
             # apps.json owns membership; config host digests can be stale after
             # an uninstall or absent for an app rendered but not activated.
             apps = [h for h in tinker_runtime.HOSTS if isinstance(records["apps"].get(h), dict)]
-            found.append({"instance": instance, "folder": folder, "config": cfg, "apps": apps})
+            # Keep each selected instance's actual entries for legacy version attribution.
+            found.append({"instance": instance, "folder": folder, "config": cfg, "apps": apps,
+                          "app_records": {h: records["apps"][h] for h in apps}})
     return found
 
 
 def stale_apps(found, root):
-    """The installation's apps whose installed copy is not this checkout's charter."""
-    return [app for app in found["apps"] if tinker_runtime.install_state(found["config"], app, root) != "current"]
+    """Previously recorded apps whose installed copy is not confirmed current."""
+    records = found.get("app_records")
+    records = records if isinstance(records, dict) else {}
+    return [app for app in found["apps"]
+            if tinker_runtime.install_state(found["config"], app, root, records.get(app)) != "current"]
 
 
 def installer_runs(found, apps, home, root):

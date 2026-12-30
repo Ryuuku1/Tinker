@@ -141,6 +141,51 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual([c[c.index("--app") + 1] for c in self.runs], ["codex"])
 
+    def test_legacy_no_pull_retries_only_recorded_unverified_apps_from_each_installation(self):
+        digest = tinker_runtime.charter_digest(self.root)
+        version = "0.3.2"
+        matching = {"version": version, "registered": True}
+        older = {"version": "0.3.1", "registered": True}
+        inactive = {"version": version, "registered": False}
+        legacy = {"root": str(self.root), "version": version, "charter_sha256": digest, "python": sys.executable}
+        snapshots = {}
+        for instance, apps in (
+            ("", {"claude": matching, "codex": older, "antigravity": inactive}),
+            ("personal", {"claude": older, "antigravity": matching}),
+        ):
+            folder = self.install(instance=instance, apps=tuple(apps), digest=digest)
+            (folder / "config.json").write_text(json.dumps(legacy), encoding="utf-8")
+            (folder / "apps.json").write_text(json.dumps({"apps": apps, "files": {}}), encoding="utf-8")
+            for path in (folder / "config.json", folder / "apps.json"):
+                snapshots[path] = path.read_bytes()
+        orphan = self.install(instance="orphan", digest=digest)
+        (orphan / "config.json").write_text(json.dumps(legacy), encoding="utf-8")
+        (orphan / "apps.json").unlink()
+        self.install(instance="foreign", shape="theirs", digest=digest)
+        self.install(instance="modern", apps=("claude", "codex"), digest=digest)
+        # --home may not be the runtime's home, nor its currently selected instance.
+        with mock.patch.object(tinker_runtime, "state_dir", side_effect=AssertionError("use the selected installation's records")):
+            installations = {found["instance"]: found for found in update.installations(self.home, self.root)}
+            self.assertEqual(set(installations), {"", "personal", "modern"})
+            self.assertEqual(update.stale_apps(installations[""], self.root), ["codex", "antigravity"])
+            self.assertEqual(update.stale_apps(installations["personal"], self.root), ["claude"])
+            self.assertEqual(update.stale_apps(installations["modern"], self.root), [])
+            for records in ({}, None, "malformed"):
+                found = dict(installations[""], app_records=records)
+                self.assertEqual(update.stale_apps(found, self.root), ["claude", "codex", "antigravity"])
+            self.assertEqual(update.stale_apps(dict(installations["modern"], app_records=None), self.root), [])
+            code, out = self.update(dry_run=True, packages=False)
+        self.assertEqual(code, 0, out)
+        planned = [line.strip() for line in out.splitlines() if "would reinstall " in line]
+        self.assertEqual(len(planned), 3, out)
+        self.assertEqual({line.rsplit("--app ", 1)[-1] for line in planned if "default installation:" in line},
+                         {"codex", "antigravity"}, out)
+        self.assertTrue(any("would reinstall --instance personal:" in line and line.endswith("--app claude")
+                            for line in planned), out)
+        self.assertEqual(self.runs, [])
+        self.assertFalse((orphan / "apps.json").exists())
+        self.assertEqual({path: path.read_bytes() for path in snapshots}, snapshots)
+
     def test_mixed_activated_and_rendered_apps_are_retried(self):
         folder = self.install(apps=("claude", "codex"), digest=tinker_runtime.charter_digest(self.root))
         config = json.loads((folder / "config.json").read_text(encoding="utf-8"))

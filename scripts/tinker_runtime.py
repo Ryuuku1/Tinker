@@ -1546,19 +1546,24 @@ APPROVAL_NOTES = {
 }
 
 
-def install_state(cfg, host, root):
+def install_state(cfg, host, root, app_record=None):
     """'current', 'stale' or 'unknown' for this app's installed copy, from the installer's per-app record;
-    None in project mode. An update of one app never makes another app current."""
+    None in project mode. An update of one app never makes another app current.
+    Legacy digests require the app record from that same installation."""
     hosts = cfg.get("hosts")
     if isinstance(hosts, dict):
         entry = hosts.get(host)
         recorded = entry.get("charter_sha256") if isinstance(entry, dict) else None
         if not recorded:
             return "unknown"
-    else:  # an earlier installer recorded one digest for every app
+    else:  # legacy config kept only the digest of the most recently recorded version
         recorded = cfg.get("charter_sha256")
         if not recorded:
             return None
+        version = cfg.get("version")
+        if (not isinstance(version, str) or not version or not isinstance(app_record, dict)
+                or app_record.get("version") != version or app_record.get("registered") is not True):
+            return "unknown"  # the previous installer's digest cannot be attributed to this app
     try:
         return "current" if charter_digest(root) == recorded else "stale"
     except OSError:
@@ -1581,7 +1586,12 @@ def session_context(host, call):
             lines.append(text.strip())
         except OSError:
             lines.append("The installed charter copy is missing; re-run the Tinker installer.")
-    installed = install_state(cfg, host, root) if root else None
+    app_record = None
+    if root and not isinstance(cfg.get("hosts"), dict) and cfg.get("charter_sha256"):
+        status, records = read_state(state_dir() / "apps.json")
+        if status == "ok" and not foreign_records(records):
+            app_record = records["apps"].get(host)
+    installed = install_state(cfg, host, root, app_record) if root else None
     if installed == "stale":
         lines.append(f"Note: the Tinker checkout changed since install of this app ({host}); the user can re-run "
                      "the installer to adopt it.")
@@ -2029,15 +2039,17 @@ def install_lines(cfg, root):
     """Each app's installed copy as the installer recorded it; one app's update never marks another current."""
     if not cfg.get("version"):
         return []
-    apps = (read_json(state_dir() / "apps.json") or {}).get("apps")
+    records = read_json(state_dir() / "apps.json") or {}
+    apps = records.get("apps")
     apps = apps if isinstance(apps, dict) else {}
+    owned = not foreign_records(records)
     lines = ["Apps (the installer's records, not a live check):"]
     for host in HOSTS:
         entry = apps.get(host)
         if not isinstance(entry, dict):
             lines.append(f"- {host}: not installed")
             continue
-        state = install_state(cfg, host, root) if root else "unknown"
+        state = install_state(cfg, host, root, entry if owned else None) if root else "unknown"
         detail = {"current": "current", "stale": "stale: the checkout changed since this app was installed"}.get(
             state, "not activated by the installer for the current checkout")
         detail += f"; registration {one_line(entry.get('registration') or 'unknown', 20)}"

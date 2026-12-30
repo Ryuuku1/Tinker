@@ -1124,11 +1124,16 @@ class LifecycleTests(Fixture):
     def test_checkout_drift_is_reported(self):
         (self.root / "AGENTS.md").write_text("# Lead\n", encoding="utf-8")
         config = self.home / ".tinker" / "config.json"
-        config.write_text(json.dumps({"root": str(self.root), "charter_sha256": "0" * 64}), encoding="utf-8")
+        version = "0.3.2"
+        (config.parent / "apps.json").write_text(json.dumps({"apps": {
+            "claude": {"version": version, "registered": True}}, "files": {}}), encoding="utf-8")
+        settings = {"root": str(self.root), "version": version, "charter_sha256": "0" * 64}
+        config.write_text(json.dumps(settings), encoding="utf-8")
         self.assertIn("checkout changed since install", self.start())
         (self.root / "scripts").mkdir()
         (self.root / "scripts" / "tinker_runtime.py").write_text("# gate v1\n", encoding="utf-8")
-        config.write_text(json.dumps({"root": str(self.root), "charter_sha256": self.tb.charter_digest(self.root)}), encoding="utf-8")
+        settings["charter_sha256"] = self.tb.charter_digest(self.root)
+        config.write_text(json.dumps(settings), encoding="utf-8")
         self.assertNotIn("checkout changed", self.start(session="s3"))
         (self.root / "scripts" / "tinker_runtime.py").write_text("# gate v2\n", encoding="utf-8")
         self.assertIn("checkout changed since install", self.start(session="s4"))
