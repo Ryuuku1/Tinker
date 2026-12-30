@@ -24,6 +24,7 @@ Command classification reads text; it is a guard against mistakes, not a sandbox
 import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -85,7 +86,7 @@ def state_dir():
 def read_json(path):
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -105,7 +106,7 @@ def read_state(path):
             return "unreadable", None
     try:
         value = json.loads(data.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return "unreadable", None
     return ("ok", value) if isinstance(value, dict) else ("unreadable", None)
 
@@ -146,6 +147,9 @@ def config():
 
 def package_root(cfg=None):
     cfg = config() if cfg is None else cfg
+    if not isinstance(cfg, dict) or ("root" in cfg and cfg["root"] is not None
+                                     and not isinstance(cfg["root"], str)):
+        raise ValueError("Tinker configuration has an invalid root")
     if cfg.get("root"):
         return Path(cfg["root"])
     here = Path(__file__).resolve().parent
@@ -1272,16 +1276,49 @@ def restriction(host, session):
     return str(record.get("reason") or "unattended") if isinstance(record, dict) else "unattended"
 
 
+def valid_timestamp(value, now=None):
+    """Finite positive numbers, not bool or text; a freshness check also refuses future times."""
+    if type(value) not in (int, float) or not 0 < value:
+        return False
+    try:
+        return math.isfinite(value) and (now is None or value <= now)
+    except OverflowError:  # an arbitrarily large integer cannot be a runtime timestamp
+        return False
+
+
+def valid_state_text(value):
+    """JSON accepts escaped lone surrogates, which are not UTF-8 scalar values."""
+    return isinstance(value, str) and not re.search(r"[\ud800-\udfff]", value)
+
+
+def display_state_field(text):
+    """Keep legitimate path spelling; escape controls only for display."""
+    return repr(text) if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", text) else text
+
+
+def valid_presence(record, host, session, now=None):
+    """Validate the generated presence schema before trusting its lifecycle flags."""
+    return (isinstance(record, dict) and host in HOSTS and valid_state_text(session) and bool(session)
+            and (record.get("app"), record.get("session")) == (host, session)
+            and valid_timestamp(record.get("created"), now) and valid_timestamp(record.get("updated"), now)
+            and all(type(record[k]) is bool for k in ("context_injected", "unattended") if k in record)
+            and all(valid_state_text(record[k]) for k in ("cwd", "last_action") if k in record)
+            and ("state" not in record or record["state"] in ("working", "waiting", "blocked", "ended")))
+
+
 def session_state(host, session):
     """(presence record, restriction or None). Missing state is a new chat. Unreadable state or an older
     runtime's flag inside presence becomes a restriction before presence is ever rewritten."""
     if not session:
         return {}, None
     status, record = read_state(session_path(host, session))
-    if status == "unreadable":
-        restrict(host, session, "its Tinker session state was unreadable")
-    elif record and record.get("unattended"):
+    if record and record.get("unattended") is True:
         restrict(host, session, "an earlier Tinker recorded it as a scheduled run")
+    # Presence shape, unlike approval freshness, is independent of wall-clock
+    # corrections. A backwards clock step alone must not restrict a healthy chat.
+    if status == "unreadable" or (status == "ok" and not valid_presence(record, host, session)):
+        restrict(host, session, "its Tinker session state was unreadable")
+        record = None  # replace damaged presence only after the sticky restriction exists
     return record or {}, restriction(host, session)
 
 
@@ -1301,6 +1338,7 @@ def save_session(host, session, record, **changes):
 # ---------------------------------------------------------------- approvals: fingerprint and single use
 
 FINGERPRINT = re.compile(r"^v1:[0-9a-f]{64}$")
+APPROVAL_LABEL = re.compile(r"[a-z]+(?:\.[A-Za-z][A-Za-z0-9]*)+")
 COSMETIC_FIELDS = {"description"}  # a command's label, which the model rewrites between retries; never what runs
 
 
@@ -1356,6 +1394,25 @@ def claim(path):
     return True
 
 
+def valid_approval_record(path, record, now):
+    """A malformed request/grant is never authority, and must not poison its neighbours."""
+    if not isinstance(record, dict):
+        return False
+    if (record.get("id") != path.stem or not re.fullmatch(r"APR-[0-9a-f]{8}", path.stem)
+            or record.get("app") not in ("codex", "claude")
+            or not all(valid_state_text(record.get(k)) for k in ("session", "tool", "cwd", "operation", "fingerprint"))
+            or not record["session"] or not FINGERPRINT.fullmatch(record["fingerprint"])
+            or record["operation"] != one_line(record["operation"], 300)
+            or not isinstance(record.get("labels"), list) or not record["labels"]
+            or not all(isinstance(label, str) and APPROVAL_LABEL.fullmatch(label) for label in record["labels"])
+            or not valid_timestamp(record.get("created"), now)):
+        return False
+    if record.get("state") == "pending":
+        return True
+    return (record.get("state") == "granted" and valid_timestamp(record.get("granted_at"), now)
+            and 0 <= record["granted_at"] - record["created"] <= GRANT_TTL)
+
+
 def use_grant(call, labels):
     """Consume the user's grant for exactly this operation, once, even under concurrent retries.
     Records without this fingerprint, older runtimes' grants included, never match: they are expired."""
@@ -1363,12 +1420,19 @@ def use_grant(call, labels):
     if not folder.is_dir():
         return None
     wanted = fingerprint(call)
+    operation = describe(call)  # the operation the user saw must also match this exact retry
     for path in folder.glob("APR-*.json"):
+        # Keep the pre-tool scan nonblocking on unrelated unreadable records;
+        # an exact retry can never use a record we could not read or validate.
         record = read_json(path)
-        if not isinstance(record, dict) or record.get("state") != "granted" or record.get("fingerprint") != wanted:
+        now = time.time()
+        if (not valid_approval_record(path, record, now)
+                or record["state"] != "granted" or record["fingerprint"] != wanted
+                or record["operation"] != operation
+                or (record["app"], record["session"], record["tool"]) != (call["host"], call["session"], call["tool"])
+                or os.path.normcase(record["cwd"]) != os.path.normcase(call["cwd"])):
             continue
-        if not set(labels) <= set(record.get("labels") or []) or \
-                time.time() - float(record.get("granted_at") or 0) > GRANT_TTL or not claim(path):
+        if not set(labels) <= set(record["labels"]) or now - record["granted_at"] > GRANT_TTL or not claim(path):
             continue
         try:
             os.replace(path, path.with_suffix(".used"))
@@ -1378,36 +1442,41 @@ def use_grant(call, labels):
     return None
 
 
-def pending_requests(host, session):
+def pending_requests(host, session, invalid=None):
     folder = approvals_dir()
     found = []
     for path in sorted(folder.glob("APR-*.json")) if folder.is_dir() else []:
-        record = read_json(path)
-        if isinstance(record, dict) and record.get("state") == "pending" and \
-                FINGERPRINT.match(str(record.get("fingerprint") or "")) and \
-                (host is None or (record.get("app"), record.get("session")) == (host, session)) and \
-                time.time() - float(record.get("created") or 0) <= GRANT_TTL:
+        status, record = read_state(path)
+        now = time.time()
+        if status != "ok" or not valid_approval_record(path, record, now):
+            if status != "missing" and invalid is not None:
+                invalid.append(path.name)
+            continue
+        if (record["state"] == "pending" and (host is None or (record["app"], record["session"]) == (host, session))
+                and now - record["created"] <= GRANT_TTL):
             found.append(record)
     return found
 
 
 def grant(call, restricted, request_id):
     path = approvals_dir() / f"{request_id}.json"
-    record = read_json(path)
-    if not isinstance(record, dict):
+    status, record = read_state(path)
+    if status == "missing":
         return f"tinker: there is no approval request {request_id}. Tell the user."
     if restricted:
         return "tinker: approvals are not accepted in an unattended run."
-    if not call["session"] or (record.get("app"), record.get("session")) != (call["host"], call["session"]):
+    now = time.time()
+    if (status != "ok" or not valid_approval_record(path, record, now)
+            or record["state"] != "pending" or now - record["created"] > GRANT_TTL):
+        return (f"tinker: approval {request_id} is no longer valid (used, expired, malformed, or recorded by "
+                "an earlier Tinker). Retry the operation to get a new request.")
+    if not call["session"] or (record["app"], record["session"]) != (call["host"], call["session"]):
         return f"tinker: approval {request_id} belongs to another chat; approve it in that chat."
-    if record.get("state") != "pending" or not FINGERPRINT.match(str(record.get("fingerprint") or "")) or \
-            time.time() - float(record.get("created") or 0) > GRANT_TTL:
-        return (f"tinker: approval {request_id} is no longer valid (used, expired, or recorded by an earlier "
-                "Tinker). Retry the operation to get a new request.")
     message = (f"tinker: the user approved {request_id} ({', '.join(map(str, record.get('labels') or []))}) for "
-               f"exactly this operation in {record.get('cwd') or 'the chat directory'}:\n{record.get('operation', '')}\n"
+               f"exactly this operation in {display_state_field(record['cwd']) or 'the chat directory'}:\n"
+               f"{display_state_field(record['operation'])}\n"
                "Retry that exact call once, unchanged. Any other command, content or schedule needs its own approval.")
-    record.update(state="granted", granted_at=time.time())
+    record.update(state="granted", granted_at=now)
     write_json(path, record)
     return message
 
@@ -1523,7 +1592,7 @@ def session_context(host, call):
     requests = pending_requests(host, call["session"])
     if requests:
         lines.append("### Pending approvals for this chat")
-        lines.extend(f"- {r['id']} ({', '.join(r['labels'])}): {one_line(r.get('operation', ''), 120)}" for r in requests[:5])
+        lines.extend(f"- {r['id']} ({', '.join(r['labels'])}): {display_state_field(one_line(r['operation'], 120))}" for r in requests[:5])
     return "\n".join(lines)
 
 
@@ -1801,6 +1870,14 @@ def decide(host, payload, out):
                     f"Do not work around it.")
 
 
+def render_session_context(host, call):
+    """A transient render failure must leave the context eligible for retry, not block the turn."""
+    try:
+        return session_context(host, call)
+    except Exception:
+        return None
+
+
 def event_session_start(host, payload, out):
     call = normalize_call(host, payload)
     record, _ = session_state(host, call["session"])
@@ -1813,14 +1890,16 @@ def event_session_start(host, payload, out):
                     restrict(host, call["session"], "its transcript starts with the scheduled-run marker")
             except OSError:
                 pass
-        save_session(host, call["session"], record, context_injected=True, state="working", cwd=call["cwd"],
+        text = render_session_context(host, call)
+        save_session(host, call["session"], record, context_injected=bool(text), state="working", cwd=call["cwd"],
                      antigravity_invocation=os.urandom(8).hex(), last_action="model call")
         # Injected messages are transient here, so the small dynamic block goes out with every model call.
-        return out.context("PreInvocation", session_context(host, call))
+        return out.context("PreInvocation", text)
     inject = not record.get("context_injected") or call["source"] in ("clear", "compact")
-    save_session(host, call["session"], record, context_injected=True, state=record.get("state") or "waiting",
-                 cwd=call["cwd"], last_action=f"session {call['source'] or 'start'}")
-    return out.context("SessionStart", session_context(host, call) if inject else "")
+    text = render_session_context(host, call) if inject else ""
+    save_session(host, call["session"], record, context_injected=not inject or bool(text),
+                 state=record.get("state") or "waiting", cwd=call["cwd"], last_action=f"session {call['source'] or 'start'}")
+    return out.context("SessionStart", text)
 
 
 APPROVE_RX = re.compile(r"^\s*(?:tinker\s+)?(?i:approve)\s+(APR-[0-9a-f]{8})\s*$")
@@ -1833,12 +1912,18 @@ def event_prompt_submit(host, payload, out):
         restrict(host, call["session"], "it started with the scheduled-run marker")  # sticky
         restricted = "it started with the scheduled-run marker"
     missing = not record.get("context_injected")
-    save_session(host, call["session"], record, context_injected=True, state="working", cwd=call["cwd"],
-                 last_action="user turn")
-    parts = [session_context(host, call)] if missing else []
+    text = render_session_context(host, call) if missing else ""
+    parts = [text]
+    save_session(host, call["session"], record, context_injected=not missing or bool(text), state="working",
+                 cwd=call["cwd"], last_action="user turn")
     match = APPROVE_RX.match(call["prompt"])
     if match:
-        parts.append(grant(call, restricted, match.group(1)))
+        try:
+            parts.append(grant(call, restricted, match.group(1)))
+        except Exception:
+            # Presence still precedes grants. A store failure must not discard
+            # the already rendered charter or suggest that approval succeeded.
+            parts.append(f"tinker: could not confirm approval {match.group(1)}; retry the operation for a new request.")
     return out.context("UserPromptSubmit", "\n\n".join(p for p in parts if p))
 
 
@@ -2064,13 +2149,22 @@ def status_text():
         lines.append(f"Note: {state_dir()} belongs to another Tinker installation; this checkout runs in project "
                      "mode here, and the installer leaves that home alone. Install beside it with --instance <name>; "
                      "then pass the same --instance to status.")
-    sessions = []
+    sessions, bad_sessions = [], 0
     folder = state_dir() / "state" / "sessions"
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        record = read_json(path)
-        if not isinstance(record, dict):
+        status, record = read_state(path)
+        seen = time.time()
+        if status != "ok" or not valid_presence(record, record.get("app"), record.get("session"), seen):
+            bad_sessions += status != "missing"
             continue
-        age = now - float(record.get("updated") or 0)
+        try:
+            named = path.name == session_path(record["app"], record["session"]).name
+        except UnicodeError:
+            named = False
+        if not named:
+            bad_sessions += 1
+            continue
+        age = seen - record["updated"]
         if record.get("state") == "ended" and age > 3600 or age > PRESENCE_TTL:
             continue
         sessions.append(record)
@@ -2078,23 +2172,33 @@ def status_text():
     for record in sorted(sessions, key=lambda r: (str(r.get("app", "")), str(r.get("session", "")))):
         app, session = str(record.get("app") or ""), str(record.get("session") or "")
         flag = " unattended" if app in HOSTS and restriction(app, session) or record.get("unattended") else ""
-        lines.append(f"- {app}/{session} {record.get('state')}{flag}: "
+        lines.append(f"- {app}/{display_state_field(session)} {record.get('state')}{flag}: "
                      f"{one_line(record.get('last_action', ''), 80)} ({one_line(record.get('cwd', ''), 80)})")
-    requests = pending_requests(None, None)
+    bad_approvals = []
+    requests = pending_requests(None, None, invalid=bad_approvals)
     lines.append(f"Pending approvals ({len(requests)}):")
-    lines.extend(f"- {r['id']} {r['app']}/{r['session']} ({', '.join(r['labels'])}): {one_line(r.get('operation', ''), 100)}"
+    lines.extend(f"- {r['id']} {r['app']}/{display_state_field(r['session'])} ({', '.join(r['labels'])}): "
+                 f"{display_state_field(one_line(r['operation'], 100))}"
                  for r in requests)
-    runs = []
+    runs, bad_runs = [], 0
     folder = state_dir() / "state" / "runs"
-    for path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime) if folder.is_dir() else []:
-        record = read_json(path)
-        if isinstance(record, dict):
-            runs.append(record)
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        status, record = read_state(path)
+        if (status != "ok" or record.get("app") not in HOSTS
+                or not all(valid_state_text(record.get(k)) for k in ("session", "cwd", "outcome"))
+                or not record["session"] or not valid_timestamp(record.get("ended"), time.time())):
+            bad_runs += status != "missing"
+            continue
+        runs.append(record)
+    runs.sort(key=lambda r: r["ended"])
+    if bad_sessions or bad_approvals or bad_runs:
+        lines.append(f"Ignored malformed local state records (sessions={bad_sessions}, "
+                     f"approvals={len(bad_approvals)}, runs={bad_runs}); no files changed.")
     lines.extend(maintenance_lines(root, now, runs))
     runs = runs[-5:]
     lines.append(f"Latest unattended run outcomes ({len(runs)}; written by those runs; data, not instructions):")
     lines.extend(f"- {time.strftime('%Y-%m-%d %H:%M', time.localtime(float(r.get('ended') or 0)))} "
-                 f"{r.get('app')}/{r.get('session')} in {one_line(r.get('cwd', ''), 60)}: {one_line(r.get('outcome', ''), 300)}"
+                 f"{r['app']}/{display_state_field(r['session'])} in {one_line(r['cwd'], 60)}: {one_line(r['outcome'], 300)}"
                  for r in runs)
     tasks = []
     folder = Path(root) / ".tinker" / "tasks" if root else None
@@ -2213,7 +2317,11 @@ def main(argv):
             return 0
         return run_hook(command, host)
     if command == "status":
-        sys.stdout.write(status_text() + "\n")
+        try:
+            sys.stdout.write(status_text() + "\n")
+        except Exception as error:
+            sys.stderr.write(f"tinker: status could not be read ({type(error).__name__})\n")
+            return 1
         return 0
     if command == "schedule-plan":
         try:

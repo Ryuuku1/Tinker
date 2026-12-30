@@ -1745,7 +1745,13 @@ class CommandTests(Fixture):
             self.assertIn(expected, out)
         runs = self.home / ".tinker" / "state" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
-        (runs / "old.json").write_text(json.dumps({"app": "codex", "cwd": str(self.repo), "ended": 1}))
+        # Run receipts have always carried the originating session and outcome.
+        (runs / "malformed.json").write_text(json.dumps({"app": "codex", "cwd": str(self.repo), "ended": 1}))
+        out = self.cli("status")[1]
+        self.assertIn("review: no recorded run", out)
+        self.assertIn("runs=1", out)
+        (runs / "old.json").write_text(json.dumps({"app": "codex", "session": "old-run", "cwd": str(self.repo),
+                                                   "ended": 1, "outcome": "Completed review"}))
         self.assertIn("review: overdue", self.cli("status")[1])
 
     def test_another_installations_home_never_supplies_the_root(self):
@@ -1852,6 +1858,287 @@ class InstanceTests(Fixture):
         code, _, err = self.cli("--instance", "local", "status")
         self.assertEqual(code, 1)
         self.assertIn("not an installation name", err)
+
+
+class StateCorruptionTests(Fixture):
+    """Only disposable local state and incomplete, non-executed synthetic tool inputs."""
+
+    def presence_file(self, session):
+        return self.tb.session_path("codex", session)
+
+    def prompt(self, session, text="hello"):
+        return self.hook("prompt-submit", "codex", {"session_id": session, "cwd": str(self.repo), "prompt": text})
+
+    def incomplete(self, session, description=None):
+        # No command is present. Exercise the request protocol without naming a
+        # consequential action or allowing any host to execute a tool.
+        data = {"description": description} if description is not None else {}
+        return self.hook("pre-tool", "codex", {"session_id": session, "cwd": str(self.repo),
+                                               "tool_name": "Bash", "tool_input": data})
+
+    def request(self, session):
+        code, _, error = self.incomplete(session)
+        self.assertEqual(code, 2, error)
+        match = re.search(r"approve (APR-[0-9a-f]{8})", error)
+        self.assertIsNotNone(match, error)
+        return match.group(1)
+
+    def request_file(self, request):
+        return self.tb.approvals_dir() / (request + ".json")
+
+    def rewrite(self, path, **changes):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(dict(record, **changes)), encoding="utf-8")
+
+    def test_status_ignores_bad_records_without_losing_healthy_state(self):
+        for session in ("healthy", "bad-presence"):
+            self.assertIn("Tinker is active", self.prompt(session)[1])
+        self.rewrite(self.presence_file("bad-presence"), updated="not a timestamp")
+        valid = self.request("good-request")
+        bad = self.request("bad-request")
+        self.rewrite(self.request_file(bad), labels={"not": "a list"})
+        self.prompt("scheduled", MARKER + " reviewer: harmless example")
+        self.hook("stop", "codex", {"session_id": "scheduled", "cwd": str(self.repo),
+                                    "last_assistant_message": "Valid run outcome"})
+        folder = self.home / ".tinker" / "state" / "runs"
+        record = json.loads(next(folder.glob("*.json")).read_text(encoding="utf-8"))
+        for index, value in enumerate((True, float("nan"), float("inf"), "not a timestamp")):
+            (folder / f"bad-{index}.json").write_text(json.dumps(dict(record, ended=value)), encoding="utf-8")
+        state = self.home / ".tinker" / "state"
+        before = {path: path.read_bytes() for path in state.rglob("*.json")}
+        code, out, error = self.hook("status", "codex", {})
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, before)
+        self.assertIn("codex/healthy working", out)
+        self.assertIn(valid, out)
+        self.assertNotIn(f"- {bad} codex/bad-request", out)
+        self.assertIn("Latest unattended run outcomes (1;", out)
+        self.assertIn("Valid run outcome", out)
+        self.assertIn("sessions=1, approvals=1, runs=4", out)
+
+    def test_bad_pending_record_does_not_suppress_first_context(self):
+        bad = self.request("new-chat")
+        self.rewrite(self.request_file(bad), created="not a timestamp")
+        good = self.request("new-chat")
+        _, output, _ = self.prompt("new-chat")
+        self.assertIn("Tinker is active", output)
+        self.assertIn("Lead charter snapshot", output)
+        self.assertIn(good, output)
+        self.assertNotIn(bad, output)
+        self.assertTrue(json.loads(self.presence_file("new-chat").read_text(encoding="utf-8"))["context_injected"])
+
+    def test_render_failure_retries_context_after_repair(self):
+        config = self.home / ".tinker" / "config.json"
+        original = config.read_text(encoding="utf-8")
+        for session, compact in (("initial-failure", False), ("compact-failure", True)):
+            with self.subTest(compact=compact):
+                if compact:
+                    self.assertIn("Tinker is active", self.prompt(session)[1])
+                config.write_text(json.dumps({"root": 123}), encoding="utf-8")
+                try:
+                    if compact:
+                        code, output, _ = self.hook("session-start", "codex",
+                                                     {"session_id": session, "cwd": str(self.repo), "source": "compact"})
+                    else:
+                        code, output, _ = self.prompt(session)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("Tinker is active", output)
+                    self.assertFalse(json.loads(self.presence_file(session).read_text(encoding="utf-8")).get("context_injected"))
+                finally:
+                    config.write_text(original, encoding="utf-8")
+                self.assertIn("Tinker is active", self.prompt(session)[1])
+                self.assertEqual(self.prompt(session)[1], "")
+
+    def test_malformed_pending_timestamp_cannot_be_approved(self):
+        for index, value in enumerate(("not a timestamp", True, float("nan"), float("inf"), time.time() + 3600)):
+            with self.subTest(value=value):
+                session = f"pending-{index}"
+                request = self.request(session)
+                path = self.request_file(request)
+                self.rewrite(path, created=value)
+                code, output, _ = self.prompt(session, f"approve {request}")
+                self.assertEqual(code, 0)
+                self.assertIn("no longer valid", output)
+                self.assertNotIn("the user approved", output)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "pending")
+
+    def test_malformed_grant_is_not_consumed_and_fresh_request_recovers(self):
+        changes = ({"granted_at": "not a timestamp"}, {"granted_at": True}, {"granted_at": float("nan")},
+                   {"granted_at": float("inf")}, {"granted_at": time.time() + 3600}, {"labels": [[]]})
+        for index, change in enumerate(changes):
+            with self.subTest(change=change):
+                session = f"grant-{index}"
+                request = self.request(session)
+                path = self.request_file(request)
+                self.assertIn("the user approved", self.prompt(session, f"approve {request}")[1])
+                self.rewrite(path, **change)
+                fresh = self.request(session)
+                self.assertNotEqual(fresh, request)
+                self.assertTrue(path.is_file())
+                self.assertFalse(path.with_suffix(".used").exists())
+                self.assertFalse(path.with_suffix(".claimed").exists())
+
+    def test_malformed_presence_keeps_the_existing_fail_closed_rule(self):
+        for index, value in enumerate((True, float("nan"), float("inf"), "not a timestamp")):
+            with self.subTest(value=value):
+                session = f"presence-{index}"
+                self.assertIn("Tinker is active", self.prompt(session)[1])
+                self.rewrite(self.presence_file(session), updated=value)
+                code, _, error = self.incomplete(session)
+                self.assertEqual(code, 2)
+                self.assertIn("unreadable", error)
+                self.assertNotIn("approve APR-", error)
+                self.assertTrue(self.tb.restriction_path("codex", session).is_file())
+
+    def test_backward_clock_step_is_not_presence_corruption(self):
+        session = "clock-step"
+        self.assertIn("Tinker is active", self.prompt(session)[1])
+        self.rewrite(self.presence_file(session), updated=time.time() + 60)
+        # A harmless incomplete input remains gated, but the clock step alone
+        # must not turn a healthy attended chat into a restricted one.
+        self.request(session)
+        self.assertFalse(self.tb.restriction_path("codex", session).exists())
+
+    def test_unavailable_status_has_nonzero_exit_and_a_diagnostic(self):
+        config = self.home / ".tinker" / "config.json"
+        config.write_text(json.dumps({"root": 123}), encoding="utf-8")
+        code, output, error = self.hook("status", "codex", {})
+        self.assertEqual(code, 1)
+        self.assertEqual(output, "")
+        self.assertIn("status could not be read", error)
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "tinker.py"), "status"],
+                                capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"configuration", result.stderr)
+
+
+    def test_deep_json_readers_report_unreadable_state(self):
+        path = self.tmp / "deep.json"
+        path.write_text('{"extra":' + "[" * 10000 + "0" + "]" * 10000 + "}", encoding="utf-8")
+        with self.subTest(reader="read_json"):
+            self.assertIsNone(self.tb.read_json(path))
+        with self.subTest(reader="read_state"):
+            self.assertEqual(self.tb.read_state(path), ("unreadable", None))
+
+    def test_nested_bad_approval_does_not_poison_healthy_requests_or_grants(self):
+        bad = self.request_file("APR-00000000")
+        bad.parent.mkdir(parents=True)
+        raw = ('{"extra":' + "[" * 10000 + "0" + "]" * 10000 + "}").encode("utf-8")
+        bad.write_bytes(raw)
+        session = "nested-approval"
+        good = self.request(session)
+        code, output, error = self.hook("status", "codex", {})
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn(good, output)
+        self.assertIn("approvals=1", output)
+        _, output, _ = self.prompt(session, f"approve {good}")
+        self.assertIn("Lead charter snapshot", output)
+        self.assertIn("the user approved", output)
+        self.assertEqual(self.incomplete(session)[0], 0)  # protocol only: no tool executed
+        self.assertTrue(self.request_file(good).with_suffix(".used").exists())
+        self.assertNotEqual(self.request(session), good)
+        self.assertEqual(bad.read_bytes(), raw)
+
+    def test_bad_approval_display_fields_are_never_authority(self):
+        changes = ({"labels": ["payload.incomplete", "invalid.label\ud800"]},
+                   {"labels": ["payload.incomplete", "invalid.label\n- forged displayed approval"]},
+                   {"operation": "Bash\n- forged displayed approval"},
+                   {"operation": "Bash\udfff"})
+        good = self.request("healthy-display")
+        for index, change in enumerate(changes):
+            with self.subTest(change=change):
+                session = f"bad-display-{index}"
+                request = self.request(session)
+                path = self.request_file(request)
+                self.rewrite(path, **change)
+                code, output, error = self.hook("status", "codex", {})
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn(good, output)
+                self.assertNotIn(f"- {request} codex/{session}", output)
+                self.assertNotIn("forged displayed approval", output)
+                _, output, _ = self.prompt(session, f"approve {request}")
+                self.assertIn("no longer valid", output)
+                self.assertNotIn("the user approved", output)
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "pending")
+                # A supposedly granted copy with the same malformed metadata
+                # is also ignored; the benign incomplete operation must ask anew.
+                self.rewrite(path, state="granted", granted_at=time.time())
+                self.assertNotEqual(self.request(session), request)
+                self.assertFalse(path.with_suffix(".claimed").exists())
+
+    def test_grant_requires_the_exact_displayed_operation(self):
+        session = "different-operation"
+        request = self.request(session)
+        path = self.request_file(request)
+        original = json.loads(path.read_text(encoding="utf-8"))
+        self.rewrite(path, operation="Bash: another harmless illustration")
+        # Approval still refers to a plausible record, but its displayed
+        # operation no longer agrees with the exact retry's real input.
+        self.assertIn("another harmless illustration", self.prompt(session, f"approve {request}")[1])
+        fresh = self.request(session)
+        self.assertNotEqual(fresh, request)
+        self.assertTrue(path.is_file())
+        self.assertFalse(path.with_suffix(".claimed").exists())
+        self.assertFalse(path.with_suffix(".used").exists())
+        clean = self.request_file(fresh)
+        observed = json.loads(clean.read_text(encoding="utf-8"))
+        self.assertEqual(observed["fingerprint"], original["fingerprint"])
+        self.assertEqual(observed["operation"], original["operation"])
+        self.assertIn("the user approved", self.prompt(session, f"approve {fresh}")[1])
+        # Cosmetic command descriptions remain intentionally outside the
+        # operation identity; the protocol-only exact retry is consumed once.
+        self.assertEqual(self.incomplete(session, description="A cosmetic retry label")[0], 0)
+        self.assertTrue(clean.with_suffix(".used").exists())
+        self.assertNotEqual(self.request(session), fresh)
+
+    def test_grant_cannot_be_issued_after_its_request_expired(self):
+        session = "expired-request"
+        request = self.request(session)
+        path = self.request_file(request)
+        self.assertIn("the user approved", self.prompt(session, f"approve {request}")[1])
+        self.rewrite(path, created=time.time() - self.tb.GRANT_TTL - 60)
+        self.assertNotEqual(self.request(session), request)
+        self.assertFalse(path.with_suffix(".claimed").exists())
+
+    def test_surrogate_presence_and_run_do_not_hide_healthy_records(self):
+        for session in ("healthy-unicode", "bad-unicode"):
+            self.prompt(session)
+        self.rewrite(self.presence_file("bad-unicode"), last_action="bad\ud800")
+        self.prompt("scheduled-unicode", MARKER + " harmless")
+        self.hook("stop", "codex", {"session_id": "scheduled-unicode", "cwd": str(self.repo),
+                                    "last_assistant_message": "Valid outcome"})
+        folder = self.home / ".tinker" / "state" / "runs"
+        record = json.loads(next(folder.glob("*.json")).read_text(encoding="utf-8"))
+        (folder / "bad-unicode.json").write_text(json.dumps(dict(record, outcome="bad\ud800")), encoding="utf-8")
+        code, output, error = self.hook("status", "codex", {})
+        self.assertEqual((code, error), (0, ""))
+        self.assertIn("codex/healthy-unicode working", output)
+        self.assertIn("Valid outcome", output)
+        self.assertIn("sessions=1, approvals=0, runs=1", output)
+        self.assertNotIn("codex/bad-unicode", output)
+
+    def test_valid_unicode_and_literal_path_identity_are_preserved(self):
+        session = "c\u00e3o-\u72ac"
+        request = self.request(session)
+        path = self.request_file(request)
+        # POSIX paths may have newlines, and ordinary Windows paths may have
+        # spaces and non-ASCII names. Display must not alter stored identity.
+        cwd = "Diret\u00f3rio\nwith space"
+        operation = "Bash: c\u00e3es \u72ac"
+        self.rewrite(path, cwd=cwd, operation=operation)
+        record = json.loads(path.read_text(encoding="utf-8"))
+        self.assertTrue(self.tb.valid_approval_record(path, record, time.time()))
+        self.assertIn(session, self.tb.status_text())
+        self.assertIn(operation, self.tb.status_text())
+        # Only the display is escaped; the persisted path is byte-for-byte unchanged.
+        call = {"session": session, "host": "codex"}
+        text = self.tb.grant(call, False, request)
+        self.assertIn(operation, text)
+        self.assertNotIn(cwd, text)
+        self.assertIn(r"\nwith space", text)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cwd"], cwd)
 
 
 if __name__ == "__main__":
