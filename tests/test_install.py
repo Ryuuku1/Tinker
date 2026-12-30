@@ -8,7 +8,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import posixpath
 import re
 import shutil
@@ -178,23 +178,139 @@ class GeneratorTests(unittest.TestCase):
 
     def test_graphify_commands_point_at_the_checkout(self):
         skill = install_apps.charter_tree(ROOT)["skills/tinker-graphify/SKILL.md"]
-        self.assertNotIn("python scripts/graphify_project.py", skill)
-        self.assertIn(f'python "{(ROOT / "scripts" / "graphify_project.py").as_posix()}"', skill)
+        self.assertNotRegex(skill, r"(?m)^\s*python scripts/graphify_project\.py(?:\s|$)")
+        helper = install_apps.charter_commands("python scripts/graphify_project.py", ROOT).splitlines()[0]
+        self.assertIn(helper, skill)
 
 
     def test_graphify_recommendation_uses_the_canonical_checkout_helper(self):
         workspace = install_apps.charter_tree(ROOT)["policies/workspace.md"]
-        helper = f'python "{(ROOT / "scripts" / "graphify_project.py").as_posix()}"'
+        helper = install_apps.charter_commands("python scripts/graphify_project.py", ROOT).splitlines()[0]
         self.assertIn(f"{helper} <absolute-primary-path> --action recommend", workspace)
         self.assertIn("--clean-checkouts --task-size <standard|broad>", workspace)
 
     def test_check_evidence_commands_point_at_the_checkout(self):
         for lead in ("AGENTS.md", "rules/AGENTS.md"):
             policy = install_apps.charter_tree(ROOT, lead_path=lead)["policies/evidence.md"]
-            self.assertNotIn("python scripts/check_evidence.py", policy)
-            script = (ROOT / "scripts" / "check_evidence.py").as_posix()
+            self.assertNotIn("`python scripts/check_evidence.py ", policy)
+            helper = install_apps.charter_commands("python scripts/check_evidence.py", ROOT).splitlines()[0]
             for action in ("snapshot", "receipt"):
-                self.assertIn(f'python "{script}" {action}', policy)
+                self.assertIn(f"{helper} {action}", policy)
+
+    @unittest.skipUnless(shutil.which("sh"), "POSIX shell needed to check literal example argv")
+    def test_posix_charter_commands_keep_literal_paths_without_running_helpers(self):
+        for root, interpreter in (
+            ("/synthetic/Tinker ordinary space", "/synthetic/python interpreter"),
+            ("/synthetic/Tinker $TINKER_LITERAL_CHECK", "/synthetic/python $TINKER_LITERAL_CHECK"),
+            ("/synthetic/Tinker '$TINKER_LITERAL_CHECK'!", "/synthetic/python3"),
+            ('/synthetic/Tinker "literal quote"', '/synthetic/python "quoted"'),
+            (r"/synthetic/Tinker\$TINKER_LITERAL_CHECK", r"/synthetic/python\q27"),
+            ("/synthetic/python scripts/graphify_project.py", "/synthetic/python scripts/copy/python"),
+            ("/synthetic/literal ~/.tinker", "/synthetic/python'!literal"),
+        ):
+            for helper in ("graphify_project.py", "check_evidence.py"):
+                with self.subTest(root=root, interpreter=interpreter, helper=helper):
+                    rendered = install_apps.charter_commands(
+                        f"python scripts/{helper} <argument>", PurePosixPath(root),
+                        python=interpreter, instance="personal", windows=False)
+                    prefix = rendered.split(" <argument>", 1)[0]
+                    # Parse the rendered prefix as data, replacing execution
+                    # with a shell builtin to print its argv. No helper runs.
+                    parsed = subprocess.run([shutil.which("sh"), "-c", 'set -- ' + prefix + '; printf "%s\\n" "$@"'],
+                                            env=dict(os.environ, TINKER_LITERAL_CHECK="wrong"),
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(parsed.returncode, 0, parsed.stderr)
+                    self.assertEqual(parsed.stdout.splitlines(),
+                                     [interpreter, f"{root}/scripts/{helper}"])
+        ordinary = install_apps.charter_commands("python scripts/graphify_project.py <arg>",
+                                                  PurePosixPath("/synthetic/Tinker space"),
+                                                  python="/usr/bin/python3", windows=False)
+        self.assertEqual(ordinary, '/usr/bin/python3 "/synthetic/Tinker space/scripts/graphify_project.py" <arg>')
+        control = install_apps.charter_commands("python scripts/check_evidence.py snapshot",
+                                                  PurePosixPath("/synthetic/Tinker\nline"),
+                                                  python="/synthetic/python\tcontrol", windows=False)
+        self.assertEqual(control.splitlines()[0],
+                         "<literal-tinker-python> <literal-tinker-script:check_evidence.py> snapshot")
+        self.assertIn("~/.tinker/config.json", control)
+        self.assertEqual(install_apps.charter_commands('python "<root>/scripts/tinker_runtime.py" status',
+                                                       PurePosixPath("/synthetic"), python="/usr/bin/python3", windows=False),
+                         '/usr/bin/python3 "<root>/scripts/tinker_runtime.py" status')
+
+    def test_shared_windows_command_examples_do_not_guess_special_shell_quoting(self):
+        template = "python scripts/check_evidence.py snapshot"
+        safe = PureWindowsPath("C:/Program Files/Tinker's checkout")
+        self.assertEqual(install_apps.charter_commands(template, safe, python="C:/Python/python.exe", windows=True),
+                         'python "C:/Program Files/Tinker\'s checkout/scripts/check_evidence.py" snapshot')
+        for component in ("Tinker $ROOT", "Tinker %ROOT%", "Tinker !ROOT!", "Tinker `literal",
+                          "Tinker \u201cliteral\u201d"):
+            with self.subTest(component=component):
+                root = PureWindowsPath("C:/synthetic") / component
+                rendered = install_apps.charter_commands(template, root, python="C:/Python/python.exe",
+                                                          instance="personal", windows=True)
+                self.assertEqual(rendered.splitlines()[0],
+                                 "python <literal-tinker-script:check_evidence.py> snapshot")
+                self.assertNotIn(root.as_posix(), rendered)
+                self.assertIn("~/.tinker-personal/config.json", rendered)
+                self.assertIn("not commands to run unchanged", rendered)
+
+    def test_actual_charter_renderer_handles_inline_markdown_and_named_instance_paths(self):
+        root = (Path("C:/synthetic") if os.name == "nt" else Path("/synthetic")) / "Tinker `literal"
+        sources = {
+            root / ".agents/skills/tinker-graphify/SKILL.md": "python scripts/graphify_project.py <arg>\n",
+            root / "policies/evidence.md": "`python scripts/check_evidence.py snapshot`\n",
+            root / "policies/workspace.md": "python scripts/graphify_project.py <arg> --action recommend\n",
+            root / ".agents/skills/tinker-investigate/SKILL.md": "`python scripts/filter_test_log.py`\n",
+            root / "policies/engineering-skills.md": "`python scripts/install_apps.py --skills`\n",
+            root / "policies/frontend-design.md": "`python scripts/install_apps.py --skills`\n",
+            root / "templates/routines.md": 'Run `python "<root>/scripts/tinker_runtime.py"` in front.\n',
+            root / ".agents/skills/tinker/SKILL.md": 'Run `python "<root>/scripts/tinker_runtime.py"` `status`.\n'
+                                                    "Read `~/.tinker/config.json`.\n",
+        }
+        def read(path, *args, **kwargs):
+            return sources[path]
+        with mock.patch.object(install_apps.tinker_runtime, "charter_files", return_value=list(sources)), \
+             mock.patch.object(Path, "read_text", read):
+            for instance in ("", "personal"):
+                with self.subTest(instance=instance):
+                    tree = install_apps.charter_tree(root, instance=instance,
+                                                      python="/synthetic/python`literal")
+                    home = "~/.tinker" + ("-" + instance if instance else "") + "/config.json"
+                    for rel, helper in (("skills/tinker-graphify/SKILL.md", "graphify_project.py"),
+                                        ("policies/evidence.md", "check_evidence.py"),
+                                        ("policies/workspace.md", "graphify_project.py")):
+                        body = tree[rel]
+                        self.assertIn(f"<literal-tinker-script:{helper}>", body.splitlines()[0])
+                        self.assertNotIn(root.as_posix(), body)
+                        self.assertIn(home, body)
+                        self.assertIn("current shell's quoting rules", body)
+                        if os.name != "nt":
+                            self.assertIn("<literal-tinker-python>", body.splitlines()[0])
+                    front = tree["skills/tinker/SKILL.md"]
+                    exe = "python" if os.name == "nt" else "<literal-tinker-python>"
+                    suffix = " --instance personal" if instance else ""
+                    self.assertIn(f'`{exe} "<root>/scripts/tinker_runtime.py"{suffix}`', front)
+                    self.assertIn(home, front)
+                    if os.name != "nt":
+                        self.assertIn("report blocked", front)
+                        for rel in ("skills/tinker-investigate/SKILL.md", "policies/engineering-skills.md",
+                                    "policies/frontend-design.md", "templates/routines.md"):
+                            body = tree[rel]
+                            self.assertIn("<literal-tinker-python>", body.splitlines()[0])
+                            self.assertIn(home, body)
+                            self.assertIn("report blocked", body)
+
+    def test_charter_renderer_does_not_rewrite_inserted_link_or_checkout_path_text(self):
+        root = (Path("C:/synthetic") if os.name == "nt" else Path("/synthetic")) / "literal ~/.tinker" / "python scripts"
+        source = root / "AGENTS.md"
+        text = "[guide](docs/providers.md)\npython scripts/check_evidence.py snapshot\n"
+        with mock.patch.object(install_apps.tinker_runtime, "charter_files", return_value=[source]), \
+             mock.patch.object(Path, "read_text", return_value=text), \
+             mock.patch.object(Path, "resolve", lambda path: path):
+            tree = install_apps.charter_tree(root, instance="personal", python="/usr/bin/python3")
+        body = tree["AGENTS.md"]
+        self.assertIn(f"]({(root / 'docs/providers.md').as_posix()})", body)
+        self.assertIn(f'"{(root / "scripts/check_evidence.py").as_posix()}"', body)
+        self.assertNotIn("literal ~/.tinker-personal", body)
 
 
 class RenderTests(InstallCase):

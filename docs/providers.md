@@ -248,6 +248,15 @@ then registers:
   home paths may contain only ASCII letters, digits and `. _ : \ / -`; otherwise the
   installer refuses Antigravity.
 
+Installed helper command examples preserve ordinary paths and use POSIX shell
+quoting off Windows. A path that would break Markdown or needs shell-specific
+Windows quoting is shown as a non-executable literal-path placeholder. Resolve
+the checkout or interpreter from that installation's `config.json` and pass the
+whole pathname as one literal argument in the current shell; do not run the
+placeholder unchanged. These are command examples, not hook path rules: use the
+actual shell's quoting syntax if it differs from the example. The Antigravity
+hook path limit above is unchanged.
+
 `~/.tinker/apps.json` records every file written with its hash, and ownership is
 that record alone. Before writing, every unit is checked: an unrecorded or modified
 file refuses its unit and the apps that need it. Candidates are staged and validated;

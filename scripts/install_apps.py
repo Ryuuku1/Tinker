@@ -28,7 +28,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
@@ -248,6 +248,53 @@ def project_descriptors(root=ROOT):
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
+def charter_commands(text, root, python=None, instance="", windows=None, relink=None):
+    """Render original commands (and optional links) once; never scan the inserted path text."""
+    windows = os.name == "nt" if windows is None else windows
+    fallbacks = set()
+
+    def markdown_safe(value):
+        return value.isprintable() and "`" not in value
+
+    interpreter = "python"
+    if python and not windows:  # use the hooks' interpreter, not an old system python3
+        value = PurePosixPath(python).as_posix()
+        interpreter = shlex.quote(value) if markdown_safe(value) else "<literal-tinker-python>"
+
+    def substitute(match):
+        if relink is not None and match.group(1) is not None:
+            return relink(match)
+        if interpreter == "<literal-tinker-python>":
+            fallbacks.add("python")
+        helper = match.group("helper")
+        if not helper:
+            return interpreter + " "
+        value = (root / "scripts" / helper).as_posix()
+        if not markdown_safe(value) or (windows and any(c in value for c in '$%!"\u201c\u201d\u201e\u201f')):
+            # A shared Windows charter may be used in PowerShell, CMD or Bash;
+            # none of their exceptional path quoting rules is universal.
+            argument = f"<literal-tinker-script:{helper}>"
+            fallbacks.add("root")
+        else:
+            argument = f'"{value}"' if windows else codex_path_literal(value)
+        return interpreter + " " + argument
+
+    command = (r'(?<![\w.-])python (?:(?:scripts/(?P<helper>graphify_project\.py|check_evidence\.py))'
+               r'(?=[\s`]|$)|(?=scripts/|"))')
+    text = re.sub(LINK.pattern + "|" + command if relink is not None else command, substitute, text)
+    if fallbacks:
+        home = tinker_runtime.instance_names(instance)["home"]
+        text += (f"\n\nShell-specific path spelling: read `root` and `python` from this installation's "
+                 f"`~/{home}/config.json` and verify they identify its checkout and interpreter. "
+                 "Replace the whole `<literal-tinker-script:NAME>` token with the absolute path to "
+                 "`scripts/NAME` under that root, and `<literal-tinker-python>` with that interpreter, "
+                 "where present; do not use a product checkout or substitute another interpreter. "
+                 "Pass each pathname literally using the current shell's quoting rules, "
+                 "not by expanding shell syntax in a stored path. These placeholders are not commands "
+                 "to run unchanged; report blocked if the required paths cannot be verified.\n")
+    return text
+
+
 def charter_tree(root, lead_path="AGENTS.md", instance="", python=None):
     """Charter files keyed by their bundle path, with relative links re-pointed at the copies.
 
@@ -287,16 +334,10 @@ def charter_tree(root, lead_path="AGENTS.md", instance="", python=None):
                 start = Path(new).parent.as_posix()
                 return f"]({os.path.relpath(moved[source_rel], start).replace(os.sep, '/')}{anchor})"
             return f"]({source.as_posix()}{anchor})"
-        text = LINK.sub(relink, text)
-        for script in ("graphify_project.py", "check_evidence.py"):
-            text = text.replace(f"python scripts/{script}",
-                                f'python "{(root / "scripts" / script).as_posix()}"')
         if instance:
             text = re.sub(r"~/\.tinker(?![\w-])", f"~/{tinker_runtime.instance_names(instance)['home']}", text)
             text = text.replace('scripts/tinker_runtime.py"`', f'scripts/tinker_runtime.py" --instance {instance}`')
-        if python and os.name != "nt":  # macOS has no `python`, and an app's PATH may reach only its old python3
-            text = re.sub(r"(?<![\w.-])python (?=scripts/|\")", shlex.quote(Path(python).as_posix()) + " ", text)
-        tree[new] = text
+        tree[new] = charter_commands(text, root, python, instance, relink=relink)
     return tree
 
 
