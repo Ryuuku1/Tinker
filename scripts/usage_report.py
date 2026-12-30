@@ -245,18 +245,49 @@ def dominant_receipt(observations):
     return best if all(receipt_dominates(best, old) for old in observations) else None
 
 
+def claude_subagent_scope(path, directory=None, eligible=()):
+    """Return (root-session directory, ambiguous root) for a helper transcript.
+
+    The reserved directory belongs to the outer root, including nested workers.
+    The usual projects root (project/session/subagents) and a caller-selected
+    project root (session/subagents) use the same path rules.
+    """
+    if directory is None:
+        return (path.parent.parent if path.parent.name == "subagents" else None), False
+    parts = path.relative_to(directory).parts
+    markers = [index for index, part in enumerate(parts[:-1]) if index >= 1 and part == "subagents"]
+    if not markers:
+        return None, False
+    index = markers[0]
+    if index == 1 and len(markers) > 1 and markers[1] == 2:
+        # Consecutive reserved names are ambiguous between the two root
+        # layouts. Use only a unique already-eligible sibling transcript;
+        # never inspect an old or missing parent or guess between both roots.
+        shallow = Path(directory) / parts[0]
+        canonical = shallow / parts[1]
+        shallow_seen = shallow.with_name(shallow.name + ".jsonl") in eligible
+        canonical_seen = canonical.with_name(canonical.name + ".jsonl") in eligible
+        if shallow_seen == canonical_seen:
+            return None, True
+        index = 1 if shallow_seen else 2
+    return Path(directory).joinpath(*parts[:index]), False
+
+
 def claude_ledger(paths, directory=None):
     """Read eligible transcript files once; keep only measurements and attribution metadata."""
     files, aliases, local_aliases, candidates, request_ids = {}, {}, {}, {}, {}
     quality = dict.fromkeys(("invalid_snapshots", "unidentified_snapshots", "ambiguous_responses",
                             "unverified_request_times", "ambiguous_cache_attribution", "unidentified_tool_responses",
-                            "malformed_records", "unreadable_files"), 0)
+                            "malformed_records", "unreadable_files", "ambiguous_helper_parent_paths"), 0)
     # Freeze deterministic ownership once: modification time is a heuristic, not origin proof.
     now = time.time()
-    for path in sorted(paths, key=lambda p: (mtime(p), str(p))):
+    ordered = sorted(paths, key=lambda p: (mtime(p), str(p)))
+    eligible = set(ordered)
+    for path in ordered:
         record = files.setdefault(path, {"workflow": None, "rows": [], "incomplete": False})
-        helper = ("subagents" in path.relative_to(directory).parts[:-1]
-                  if directory is not None else path.parent.name == "subagents")
+        parent, ambiguous = claude_subagent_scope(path, directory, eligible)
+        helper = parent is not None or ambiguous
+        quality["ambiguous_helper_parent_paths"] += ambiguous
 
         def invalid(reason):
             quality[reason] += 1
@@ -415,15 +446,16 @@ def claude_sessions(directory, days, ledger=None):
     ledger = claude_ledger(recent(directory, "*.jsonl", days), directory) if ledger is None else ledger
     groups = {}
     # The ledger shares the same deterministic ownership with the cache view.
+    helpers = set()
     for path in ledger[0]:
-        if path.parent.name == "subagents":
-            key = (str(path.parent.parent.parent), path.parent.parent.name)
-        else:
-            key = (str(path.parent), path.stem)
+        parent, ambiguous = claude_subagent_scope(path, directory, ledger[0])
+        if parent is not None or ambiguous:
+            helpers.add(path)
+        key = (str(parent.parent), parent.name) if parent is not None else (str(path.parent), path.stem)
         groups.setdefault(key, []).append(path)
     sessions, seen = [], set()
     for files in groups.values():
-        files.sort(key=lambda path: (path.parent.name == "subagents", str(path)))
+        files.sort(key=lambda path: (path in helpers, str(path)))
         session = new_session()
         read_claude_session(files, session, ledger, seen)
         if session["requests"]:
@@ -811,8 +843,12 @@ def render(report, cache_detail=False):
         out.append(f"{host['host']}" + (" (tokens only, no prices)" if host["host"] == "codex" else ""))
         if host["host"] == "claude":
             out.append(f"Workflows: resolved responses in transcripts changed in the last {report['days']} days.")
-            if host.get("usage_quality", {}).get("partial"):
+            quality = host.get("usage_quality", {})
+            if quality.get("partial"):
                 out.append("Partial observed coverage: ambiguous, invalid, unidentified or untimed observations; not complete spend. Tool and history metrics may be lower bounds.")
+            if quality.get("ambiguous_helper_parent_paths"):
+                out.append(f"Ambiguous parent for {quality['ambiguous_helper_parent_paths']} helper transcript(s); "
+                           "observed usage is not assigned to a guessed parent session.")
         elif host["host"] == "codex":
             out.append(f"Workflows: observed cumulative counters from transcripts changed in the last {report['days']} days; "
                        "requests are distinct counter changes, not verified provider requests.")

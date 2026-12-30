@@ -354,7 +354,12 @@ untimed observations are flagged
 with count-only quality diagnostics (JSON: `usage_quality`); a valid observed snapshot
 is not necessarily the final billable one. Workflow coverage is by file modification
 time; copies are attributed to the oldest eligible file by modification time, an
-attribution heuristic rather than verified request origin. Cache coverage uses the
+attribution heuristic rather than verified request origin. Direct and nested helpers are
+grouped under the outer root session inferred from eligible paths; an old parent transcript
+is not read to recover a workflow label. If reserved directory names make the
+standard and custom project-root layouts ambiguous and exactly one eligible parent
+cannot be identified, observed helper usage remains counted without assigning it to
+either guessed parent, and coverage is flagged partial. Cache coverage uses the
 earliest and latest observed request timestamps across copies, excluding a response
 from cache metrics when any of its timestamps is missing, malformed or future, or
 its main/helper attribution is inconsistent. Tool-call counts and shares use observed

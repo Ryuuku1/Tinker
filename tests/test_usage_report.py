@@ -1014,6 +1014,96 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(cache["helpers"]["requests"], 1)
         self.assertEqual(cache, self.claude_host()["cache"])
 
+    def test_claude_nested_helpers_use_outer_session_and_parent_workflow(self):
+        for i, relative in enumerate(("s/subagents/nested/agent.jsonl", "s/subagents/nested/subagents/worker.jsonl",
+                                      "s.jsonl", "s/subagents/direct.jsonl")):
+            content = [{"type": "tool_use", "id": "skill-" + str(i), "name": "Skill",
+                        "input": {"skill": "tinker:" + ("implement" if i == 2 else "review")}}]
+            self.write(self.project / relative, [assistant("m" + str(i), "r" + str(i), timestamp=at(), content=content)])
+        host = self.claude_host()
+        self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]},
+                         {"implement": (1, 4)})
+        self.assertEqual(host["cache"]["main"]["requests"], 1)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 3)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_orphan_workers_group_by_outer_session_without_reading_old_parent(self):
+        from unittest import mock
+        old = self.write(self.project / "s.jsonl", [assistant("old", "old", content=skill_call("tinker:implement"))])
+        past = time.time() - 30 * 86400
+        os.utime(old, (past, past))
+        for i, path in enumerate((self.project / "s/subagents/nested/a.jsonl",
+                                  self.project / "s/subagents/direct.jsonl",
+                                  self.claude / "other-project/s/subagents/nested/b.jsonl")):
+            self.write(path, [assistant("m" + str(i), "r" + str(i), timestamp=at())])
+        with mock.patch.object(usage_report, "read_jsonl", wraps=usage_report.read_jsonl) as read:
+            host = self.claude_host()
+        self.assertNotIn(old, [call.args[0] for call in read.call_args_list])
+        self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]},
+                         {"other": (2, 3)})
+        self.assertEqual(host["cache"]["main"]["requests"], 0)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 3)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_nested_orphan_uses_outer_root_not_inner_worker_sibling(self):
+        skill = [{"type": "tool_use", "id": "skill-a", "name": "Skill", "input": {"skill": "tinker:review"}}]
+        self.write(self.project / "s/subagents/agentA.jsonl", [assistant("a", "ra", timestamp=at(), content=skill)])
+        self.write(self.project / "s/subagents/agentA/subagents/agentB.jsonl", [assistant("b", "rb", timestamp=at())])
+        host = self.claude_host()
+        self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]},
+                         {"review": (1, 2)})
+        self.assertEqual(host["cache"]["main"]["requests"], 0)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 2)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_project_specific_root_supports_direct_nested_and_reserved_workers(self):
+        for i, relative in enumerate(("s.jsonl", "s/subagents/direct.jsonl",
+                                      "s/subagents/nested/subagents/worker.jsonl", "s/subagents/subagents/worker.jsonl")):
+            content = [{"type": "tool_use", "id": "skill-root", "name": "Skill",
+                        "input": {"skill": "tinker:implement"}}] if i == 0 else None
+            self.write(self.project / relative, [assistant("m" + str(i), "r" + str(i), timestamp=at(), content=content)])
+        host = usage_report.build_report(7, self.project, self.codex)["hosts"][0]
+        self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]},
+                         {"implement": (1, 4)})
+        self.assertEqual(host["cache"]["main"]["requests"], 1)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 3)
+        self.assertEqual(host["usage_quality"]["ambiguous_helper_parent_paths"], 0)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_reserved_project_and_session_names_do_not_change_scope(self):
+        shape = [{"type": "tool_use", "id": "skill-p", "name": "Skill", "input": {"skill": "tinker:shape"}}]
+        implement = [{"type": "tool_use", "id": "skill-s", "name": "Skill",
+                      "input": {"skill": "tinker:implement"}}]
+        self.write(self.claude / "subagents/s.jsonl", [assistant("p", "rp", content=shape, timestamp=at())])
+        self.write(self.project / "subagents.jsonl", [assistant("s", "rs", content=implement, timestamp=at())])
+        self.write(self.project / "subagents/subagents/nested/worker.jsonl", [assistant("w", "rw", timestamp=at())])
+        host = self.claude_host()
+        self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]},
+                         {"shape": (1, 1), "implement": (1, 2)})
+        self.assertEqual(host["cache"]["main"]["requests"], 2)
+        self.assertEqual(host["cache"]["helpers"]["requests"], 1)
+        self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_claude_ambiguous_reserved_helper_not_assigned_to_guessed_parent(self):
+        for i, (relative, workflow) in enumerate((("proj.jsonl", "shape"), ("proj/subagents.jsonl", "implement"),
+                                                   ("proj/subagents/subagents/worker.jsonl", "review"))):
+            content = [{"type": "tool_use", "id": "skill-" + str(i), "name": "Skill",
+                        "input": {"skill": "tinker:" + workflow}}]
+            self.write(self.claude / relative, [assistant("m" + str(i), "r" + str(i), timestamp=at(), content=content)])
+        for expected, main_requests in (({"shape": (1, 1), "implement": (1, 1), "review": (1, 1)}, 2),
+                                        ({"review": (1, 1)}, 0)):
+            report = usage_report.build_report(7, self.claude, self.codex)
+            host = report["hosts"][0]
+            self.assertEqual({row["workflow"]: (row["sessions"], row["requests"]) for row in host["workflows"]}, expected)
+            self.assertEqual(host["cache"]["main"]["requests"], main_requests)
+            self.assertEqual(host["cache"]["helpers"]["requests"], 1)
+            self.assertEqual(host["usage_quality"]["ambiguous_helper_parent_paths"], 1)
+            self.assertTrue(host["usage_quality"]["partial"])
+            self.assertIn("observed usage is not assigned to a guessed parent session.", usage_report.render(report))
+            if main_requests:
+                (self.claude / "proj.jsonl").unlink()
+                (self.project / "subagents.jsonl").unlink()
+
     def test_claude_helper_only_cache_render_does_not_claim_no_requests(self):
         self.write(self.project / "s" / "subagents" / "agent.jsonl", [
             with_advisor(assistant("m", "r", timestamp=at()))])
