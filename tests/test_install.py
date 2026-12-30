@@ -39,6 +39,17 @@ with open(here / "calls.log", "a", encoding="utf-8") as log:
 failing = (here / "fail.txt").read_text(encoding="utf-8").splitlines() if (here / "fail.txt").exists() else []
 if any(prefix and line.startswith(prefix) for prefix in failing):
     sys.exit(1)
+if name == "npx" and args[2:3] == ["add"] and "--json" in args:
+    lock = json.loads((here / "skills-lock.json").read_text(encoding="utf-8"))["skills"]
+    source, skill = args[3], args[args.index("--skill") + 1]
+    display_names = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+    agents = [display_names[alias] for alias in args[args.index("--agent") + 1:]]
+    print(json.dumps([
+        {"name": key, "status": "installed", "source": entry["source"], "ref": entry["ref"],
+         "hash": entry["computedHash"], "scope": "global", "agents": agents}
+        for key, entry in lock.items()
+        if entry["source"] + "#" + entry["ref"] == source and skill in ("*", key)
+    ]))
 home = Path((here / "home.txt").read_text(encoding="utf-8").strip())  # only ever the test's disposable home
 if name == "claude" and args[:1] == ["plugin"] and args[1:2] in (["install"], ["uninstall"], ["enable"], ["disable"]):
     path = home / ".claude" / "settings.json"
@@ -88,6 +99,7 @@ class InstallCase(unittest.TestCase):
         bin_dir.mkdir()
         (bin_dir / "fake_cli.py").write_text(FAKE_CLI, encoding="utf-8")
         (bin_dir / "home.txt").write_text(str(self.home), encoding="utf-8")
+        shutil.copy2(ROOT / "skills-lock.json", bin_dir / "skills-lock.json")
         (bin_dir / "fail.txt").write_text("\n".join(fail or (["claude", "codex"] if exit_code else [])), encoding="utf-8")
         for name in ("claude", "codex", "npx"):
             if os.name == "nt":
@@ -485,7 +497,7 @@ class OwnershipTests(InstallCase):
     def test_skills_install_at_user_level_through_npx_without_telemetry(self):
         log = self.fake_cli()
         self.assertEqual(self.installer().skills(["claude", "codex"]), 0, "\n".join(self.lines))
-        skills = f"npx --yes {install_apps.SKILLS_CLI} add {{}} --global --skill {{}} --yes --agent claude-code codex DO_NOT_TRACK=1"
+        skills = f"npx --yes {install_apps.SKILLS_CLI} add {{}} --global --skill {{}} --yes --json --agent claude-code codex DO_NOT_TRACK=1"
         self.assertEqual([c.strip() for c in log.read_text().splitlines()], [
             *(skills.format(source, skill) for source, skill in install_apps.SKILL_SOURCES),
             f"npx --yes {install_apps.IMPECCABLE_CLI} install --global --no-hooks --yes --providers=claude,codex DO_NOT_TRACK=1"])
@@ -498,7 +510,7 @@ class OwnershipTests(InstallCase):
         lock = json.loads((ROOT / "skills-lock.json").read_text(encoding="utf-8"))["skills"]
         locked = {f"{entry['source']}#{entry['ref']}" for entry in lock.values()}
         for source, skill in install_apps.SKILL_SOURCES:
-            self.assertRegex(source, r"^[\w.-]+/[\w.-]+#[0-9a-f]{40}$")  # tags can move; a full commit cannot
+            self.assertRegex(source, r"^[\w.-]+/[\w.-]+#[0-9a-f]{40}$")  # request a full commit; CLI reports checked separately
             self.assertIn(source, locked)
             if skill != "*":
                 self.assertEqual(f"{lock[skill]['source']}#{lock[skill]['ref']}", source)
@@ -508,6 +520,160 @@ class OwnershipTests(InstallCase):
         self.assertLessEqual({"security-and-hardening", "deprecation-and-migration", "sharp-edges"}, named)
         self.assertRegex(install_apps.SKILLS_CLI, r"^skills@\d+\.\d+\.\d+$")
         self.assertRegex(install_apps.IMPECCABLE_CLI, r"^impeccable@\d+\.\d+\.\d+$")  # their files are the CLIs', never recorded as Tinker's
+
+
+class SkillReportTests(InstallCase):
+    def run_report(self, change=None, source_index=0, apps=("claude", "codex")):
+        self.lines.clear()
+        lock = json.loads((ROOT / "skills-lock.json").read_text(encoding="utf-8"))["skills"]
+        installer = self.installer()
+        installer.apps = {app: {} for app in apps}
+        changed_source = install_apps.SKILL_SOURCES[source_index][0]
+        changed_skill = install_apps.SKILL_SOURCES[source_index][1]
+        requested = []
+
+        def run(args, **kwargs):
+            requested.append(args)
+            if args[3] != "add":
+                self.assertIn(install_apps.IMPECCABLE_CLI, args)
+                return subprocess.CompletedProcess(args, 0, "CLI returned normally", "")
+            source, selector = args[4], args[args.index("--skill") + 1]
+            # v1.7.6 add.ts uses targetDisplayName, not the CLI alias.
+            display_names = {"claude-code": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+            agents = [display_names[alias] for alias in args[args.index("--agent") + 1:]]
+            rows = [
+                {"name": name, "status": "installed", "scope": "global", "source": item["source"],
+                 "ref": item["ref"], "hash": item["computedHash"], "agents": agents}
+                for name, item in lock.items()
+                if f"{item['source']}#{item['ref']}" == source and selector in ("*", name)
+            ]
+            if change and (source, selector) == (changed_source, changed_skill):
+                code, stdout = change(rows)
+            else:
+                code, stdout = 0, json.dumps(rows)
+            return subprocess.CompletedProcess(args, code, stdout, "")
+
+        with mock.patch.object(install_apps.shutil, "which", return_value="fixture-npx"), \
+             mock.patch.object(install_apps.subprocess, "run", side_effect=run), \
+             mock.patch.object(install_apps.tinker_update, "enroll") as enroll:
+            code = installer.skills(list(apps))
+        return code, enroll.call_args_list, requested, "\n".join(self.lines)
+
+    def test_incomplete_or_invalid_skill_reports_do_not_record_success(self):
+        def replace_field(key, value):
+            return lambda rows: (0, json.dumps([{**rows[0], key: value}, *rows[1:]]))
+
+        def missing_hash(rows):
+            del rows[0]["hash"]
+            return 0, json.dumps(rows)
+
+        cases = {
+            "non-JSON": (0, lambda rows: (0, "Done!")),
+            "invalid shape": (0, lambda rows: (0, json.dumps(rows[0]))),
+            "empty report": (0, lambda rows: (0, "[]")),
+            "missing wildcard result": (0, lambda rows: (0, json.dumps(rows[1:]))),
+            "missing named result": (2, lambda rows: (0, "[]")),
+            "duplicate result": (0, lambda rows: (0, json.dumps([*rows, rows[0]]))),
+            "unexpected skill": (0, lambda rows: (0, json.dumps([*rows, {**rows[0], "name": "unreviewed"}]))),
+            "failed skill": (0, replace_field("status", "failed")),
+            "skipped skill": (0, replace_field("status", "skipped")),
+            "skipped agent": (0, replace_field("agents", ["Codex"])),
+            "duplicate agent": (0, replace_field("agents", ["Codex", "Codex"])),
+            "unexpected agent": (0, replace_field("agents", ["Codex", "Antigravity"])),
+            "CLI aliases instead of display names": (0, replace_field("agents", ["claude-code", "codex"])),
+            "mixed CLI alias and display name": (0, replace_field("agents", ["Claude Code", "codex"])),
+            "wrong source": (0, replace_field("source", "fixture/other")),
+            "wrong ref": (0, replace_field("ref", "b" * 40)),
+            "wrong scope": (0, replace_field("scope", "project")),
+            "missing hash field": (0, missing_hash),
+            "malformed hash": (0, replace_field("hash", "not-a-hash")),
+            "duplicate key": (0, lambda rows: (0, json.dumps(rows).replace(
+                '"status": "installed"', '"status": "failed", "status": "installed"', 1))),
+            "nonzero exit": (0, lambda rows: (1, json.dumps(rows))),
+        }
+        for scenario, (source_index, change) in cases.items():
+            with self.subTest(case=scenario):
+                code, enrollment, _, output = self.run_report(change, source_index)
+                self.assertNotEqual(code, 0, output)
+                self.assertEqual(enrollment, [])
+                self.assertIn("may already have written skill files", output)
+                self.assertNotIn("Start a new chat", output)
+
+    def test_reviewed_results_match_as_reports_not_independent_verification(self):
+        code, enrollment, requested, output = self.run_report()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(enrollment), 1)
+        self.assertEqual(enrollment[0].args[-1], ["claude", "codex"])
+        self.assertEqual(len(requested), len(install_apps.SKILL_SOURCES) + 1)
+        for args in requested[:-1]:
+            self.assertIn("--json", args)
+        self.assertNotIn("--json", requested[-1])
+        self.assertIn("Reported source hashes match the reviewed lock", output)
+        self.assertIn("not an independent checkout or installed-file verification", output)
+        self.assertIn("Impeccable checked by exit status only", output)
+
+    def test_each_host_combination_uses_cli_aliases_and_accepts_reported_display_names(self):
+        cases = (
+            (("claude",), ["claude-code"]),
+            (("codex",), ["codex"]),
+            (("antigravity",), ["antigravity"]),
+            (("claude", "codex"), ["claude-code", "codex"]),
+            (("claude", "antigravity"), ["claude-code", "antigravity"]),
+            (("codex", "antigravity"), ["codex", "antigravity"]),
+            (("claude", "codex", "antigravity"), ["claude-code", "codex", "antigravity"]),
+        )
+        for apps, aliases in cases:
+            with self.subTest(apps=apps):
+                code, enrollment, requested, output = self.run_report(apps=apps)
+                self.assertEqual(code, 0, output)
+                self.assertEqual(len(enrollment), 1)
+                self.assertEqual(enrollment[0].args[-1], list(apps))
+                for args in requested[:-1]:
+                    self.assertEqual(args[args.index("--agent") + 1:], aliases)
+                self.assertIn("Reported source hashes match the reviewed lock", output)
+
+    def test_correct_lf_checkout_or_unavailable_hash_reports_unverified_without_blocking_refresh_opt_in(self):
+        def different_hashes(rows):
+            for row in rows:
+                if row["name"] == "ask-emil":
+                    # Exact pinned LF folder hash; the reviewed lock has the CRLF hash.
+                    row["hash"] = "31d6232d5d8f77dd59ac033bce933cdc165e5ebb977eca3efd69eb262ec7f37b"
+                elif row["name"] == "animation-vocabulary":
+                    row["hash"] = None  # upstream can report null when hashing fails
+            return 0, json.dumps(rows)
+
+        code, enrollment, _, output = self.run_report(different_hashes)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(enrollment), 1)
+        self.assertIn("Content hash unverified for animation-vocabulary, ask-emil", output)
+        self.assertIn("Lock hashes can differ with Git line endings", output)
+        self.assertIn("enrollment only selects apps for future refresh", output)
+        self.assertNotIn("Reported source hashes match the reviewed lock", output)
+        self.assertIn("Review the installed skills before use", output)
+
+    def test_bad_reviewed_lock_refused_before_any_skill_command(self):
+        valid = json.loads((ROOT / "skills-lock.json").read_text(encoding="utf-8"))
+        extra = {**valid, "skills": {**valid["skills"], "unexpected": valid["skills"]["ui-ux-pro-max"]}}
+        for name, content in (("missing", None), ("bad JSON", "{"), ("uncovered lock entry", json.dumps(extra))):
+            with self.subTest(case=name):
+                self.lines.clear()
+                installer = self.installer()
+                real_read = Path.read_text
+
+                def read(path, *args, **kwargs):
+                    if path == ROOT / "skills-lock.json":
+                        if content is None:
+                            raise FileNotFoundError("fixture")
+                        return content
+                    return real_read(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "read_text", read), \
+                     mock.patch.object(install_apps.shutil, "which", return_value="fixture-npx"), \
+                     mock.patch.object(install_apps.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                    self.assertNotEqual(installer.skills(["codex"]), 0)
+                    run.assert_not_called()
+                self.assertIn("Reviewed skills-lock.json is missing, invalid or differs", "\n".join(self.lines))
 
 
 class ActivationTests(InstallCase):

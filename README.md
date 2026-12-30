@@ -195,11 +195,15 @@ python scripts/install_apps.py --skills             # or: --app claude|codex|ant
 
 It runs the pinned `skills` and `impeccable` CLIs with telemetry off and without
 Impeccable's design hook (enable that per project with `/impeccable hooks on`). Emil
-Kowalski's skills, Taste, UI UX Pro Max and the engineering skills come from their
-upstream repositories at full commits, and Impeccable from its pinned CLI, which
-downloads Impeccable's current skill. `--design-skills` still works as an alias.
-`skills-lock.json` records the reviewed
-versions. Taste 2.5.1 brings its own Stop hook. Claude Code adds it once that skill
+Kowalski's skills, Taste, UI UX Pro Max and the engineering skills request full commit
+SHAs from their upstream repositories. Impeccable's pinned CLI downloads its current
+skill and is checked by exit status only. `--design-skills` still works as an alias.
+For the skills CLI, Tinker checks that the JSON results report every reviewed skill,
+requested source/ref and selected agent as installed globally. Source hashes are
+reported as matching the reviewed checkout or unverified (Git line endings can
+differ). This is an after-install report check, not an independent commit or installed-file
+verification; a failed check does not roll back third-party writes.
+`skills-lock.json` records the reviewed versions. Taste 2.5.1 brings its own Stop hook. Claude Code adds it once that skill
 is invoked, and it holds a turn only while a Taste build is armed. The [design skills study](docs/design-skills.md) explains why each
 source was chosen and how to bump or roll back a pin. Unlike the Tinker install, this
 works next to another Tinker installation.
@@ -273,8 +277,8 @@ Reinstalls by the updater leave the scheduled check alone, including a disabled 
 or a custom interval. Manual updates can refresh skills even when Git is current.
 After installing Tinker, run `python scripts/install_apps.py --skills --app codex`
 (add `--instance NAME` for a named installation) to enroll an app. Successful installs
-record the apps in that instance's `skills.json`. An enrolled app can receive new
-entries in `skills-lock.json`. For older installations without records, detection
+record the apps in that instance's `skills.json`. Enrollment selects apps for later
+refreshes, not attested content. An enrolled app can receive new entries in `skills-lock.json`. For older installations without records, detection
 requires the complete bundle including Impeccable under `~/.agents/skills` and
 matching sources in `~/.agents/.skill-lock.json`. A source mismatch skips the bundle. The reviewed
 pins still apply, and Impeccable fetches its current bundle. Graphify, other global

@@ -95,8 +95,93 @@ SKILL_SOURCES = (  # (source#commit, skill)
 # (4.8.0 and 4.10.0 installed identical files on 2026-11-19), so the guardrails are --no-hooks and NO_TELEMETRY.
 SKILLS_CLI, IMPECCABLE_CLI = "skills@1.7.6", "impeccable@4.10.0"
 SKILL_AGENTS = {"claude": "claude-code", "codex": "codex", "antigravity": "antigravity"}
+# skills@1.7.6 reports targetDisplayName in JSON, not the --agent alias.
+SKILL_REPORT_AGENTS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
 IMPECCABLE_PROVIDERS = {"claude": "claude", "codex": "codex", "antigravity": "antigravity"}
 NO_TELEMETRY = {"DO_NOT_TRACK": "1", "DISABLE_TELEMETRY": "1", "IMPECCABLE_NO_TELEMETRY": "1"}
+
+
+def _unique_skill_record(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise ValueError("Duplicate JSON key")
+        data[key] = value
+    return data
+
+
+def _invalid_skill_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _skill_json(text):
+    return json.loads(text, object_pairs_hook=_unique_skill_record, parse_constant=_invalid_skill_constant)
+
+
+def reviewed_skill_plan(root):
+    """Match the optional remote commands to the exact reviewed result inventory before running any CLI."""
+    try:
+        data = _skill_json((root / "skills-lock.json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ValueError()
+        lock = data.get("skills")
+        if not isinstance(lock, dict) or not lock:
+            raise ValueError()
+        for name, entry in lock.items():
+            if (not name or not isinstance(entry, dict) or entry.get("sourceType") != "github"
+                    or not isinstance(entry.get("source"), str)
+                    or not isinstance(entry.get("ref"), str) or not re.fullmatch(r"[0-9a-f]{40}", entry["ref"])
+                    or not isinstance(entry.get("computedHash"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", entry["computedHash"])):
+                raise ValueError()
+        plan, seen = [], set()
+        for source, skill in SKILL_SOURCES:
+            expected = {name: entry for name, entry in lock.items()
+                        if f"{entry['source']}#{entry['ref']}" == source and skill in ("*", name)}
+            if not expected or seen.intersection(expected):
+                raise ValueError()
+            seen.update(expected)
+            plan.append((source, skill, expected))
+        if seen != set(lock):
+            raise ValueError()
+        return plan
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Reviewed skills-lock.json is missing, invalid or differs from SKILL_SOURCES") from None
+
+
+def skill_report(stdout, expected, target_agents):
+    """Check skills@1.7.6's reported results, with source hash matches treated as observations only."""
+    try:
+        results = _skill_json(stdout)
+    except (TypeError, ValueError, RecursionError):
+        return "skills CLI did not report valid JSON results", []
+    if not isinstance(results, list):
+        return "skills CLI did not report a result list", []
+    seen, unverified = set(), []
+    for row in results:
+        if not isinstance(row, dict):
+            return "skills CLI reported an invalid skill result", []
+        name = row.get("name")
+        if not isinstance(name, str) or name not in expected or name in seen:
+            return "skills CLI reported an unexpected or duplicate skill", []
+        seen.add(name)
+        entry = expected[name]
+        if (row.get("status") != "installed" or row.get("scope") != "global"
+                or row.get("source") != entry["source"] or row.get("ref") != entry["ref"]):
+            return f"reported result for {name} does not match the requested source, ref or global install status", []
+        agents = row.get("agents")
+        if (not isinstance(agents, list) or not all(isinstance(agent, str) for agent in agents)
+                or len(agents) != len(target_agents) or set(agents) != set(target_agents)):
+            return f"reported result for {name} does not account for every selected agent", []
+        digest = row.get("hash")
+        if ("hash" not in row or (digest is not None and
+                                  (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)))):
+            return f"reported source hash for {name} is malformed", []
+        if digest != entry["computedHash"]:
+            unverified.append(name)  # a correct checkout can differ in line endings
+    if seen != set(expected):
+        return "skills CLI did not report every reviewed skill", []
+    return None, unverified
 
 
 # ---------------------------------------------------------------- roles and descriptors
@@ -553,7 +638,7 @@ class Installer:
         return all(removed)
 
     # ---- host CLIs and registration state
-    def cli(self, app, name, args, may_fail=False, env=None, timeout=180):
+    def cli(self, app, name, args, may_fail=False, env=None, timeout=180, validate_stdout=None):
         shown = f"{name} {' '.join(args)}"
         if self.dry or self.skip_cli:
             self.step(app, "Would run" if self.dry else "Skipped", shown)
@@ -569,6 +654,10 @@ class Installer:
             self.step(app, "Noted" if may_fail else "Failed", f"{shown} -> {error}")
             return False
         if result.returncode == 0:
+            issue = validate_stdout(result.stdout) if validate_stdout else None
+            if issue:
+                self.step(app, "Noted" if may_fail else "Failed", f"{shown} -> {issue}")
+                return False
             self.step(app, "Ran", shown)
             return True
         detail = " ".join((result.stderr or result.stdout).split())[:200]
@@ -1031,21 +1120,51 @@ class Installer:
 
     # ---- third-party skills
     def skills(self, apps):
-        """Install the pinned design and engineering skills for these apps at user level with their own CLIs, without telemetry."""
+        """Request the reviewed global skills through their own CLIs, and check the skills CLI's reports."""
+        try:
+            plan = reviewed_skill_plan(self.root)
+        except ValueError as exc:
+            self.step("design", "Refused", str(exc))
+            return self.finish(save=False)
+        target_agents = [SKILL_AGENTS[app] for app in apps]
+        reported_agents = [SKILL_REPORT_AGENTS[app] for app in apps]
+        unverified = set()
+
+        def validate(stdout, expected):
+            issue, hashes = skill_report(stdout, expected, reported_agents)
+            if not issue:
+                unverified.update(hashes)
+            return issue
+
         ran = True
-        for source, skill in SKILL_SOURCES:
+        for source, skill, expected in plan:
             ran = self.cli("design", "npx", ["--yes", SKILLS_CLI, "add", source, "--global", "--skill", skill, "--yes",
-                                             "--agent", *(SKILL_AGENTS[a] for a in apps)], env=NO_TELEMETRY,
-                           timeout=600) and ran
+                                             "--json", "--agent", *target_agents], env=NO_TELEMETRY,
+                           timeout=600, validate_stdout=lambda stdout, wanted=expected: validate(stdout, wanted)) and ran
         ran = self.cli("design", "npx", ["--yes", IMPECCABLE_CLI, "install", "--global", "--no-hooks", "--yes",
                                          "--providers=" + ",".join(IMPECCABLE_PROVIDERS[a] for a in apps)],
                        env=NO_TELEMETRY, timeout=600) and ran
-        if not self.dry and not ran and not self.failed:
-            self.step("design", "Failed", "required skill installer commands did not run; packages were not enrolled")
+        if not self.dry and not ran:
+            if self.failed or any(action == "Ran" for _, action, _ in self.steps):
+                self.step("design", "Noted", "The upstream installers may already have written skill files; "
+                          "this run did not update enrollment or roll them back.")
+            if not self.failed:
+                self.step("design", "Failed", "required skill installer commands did not run; packages were not enrolled")
+        if unverified and not self.dry:
+            self.step("design", "Noted", f"Content hash unverified for {', '.join(sorted(unverified))}: "
+                      "reported source hash is unavailable or differs from the reviewed checkout. "
+                      "Lock hashes can differ with Git line endings. Review these skills before use; "
+                      "enrollment only selects apps for future refresh.")
         if not self.failed and not self.dry:
+            self.step("design", "Checked", "skills CLI reported every expected skill, requested source and ref, "
+                      "and selected agent; Impeccable checked by exit status only")
+            if not unverified:
+                self.step("design", "Noted", "Reported source hashes match the reviewed lock; "
+                          "not an independent checkout or installed-file verification.")
             if self.apps and not self.unreadable:
                 tinker_update.enroll(self.state, self.root, apps)
-            self.step("design", "Next", "Start a new chat. Re-run --skills to update them.")
+            self.step("design", "Next", ("Review the installed skills before use." if unverified else "Start a new chat.")
+                      + " Re-run --skills to update them.")
         return self.finish(save=False)
 
     # ---- uninstall

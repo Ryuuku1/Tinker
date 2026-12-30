@@ -228,8 +228,9 @@ The [policy](../policies/frontend-design.md) carries the rules. In short:
 ## Pins
 
 Pins live in two places that must agree: `SKILL_SOURCES` in `scripts/install_apps.py`
-(what is installed) and `skills-lock.json` (what was reviewed: `ref` and a content hash
-per skill). A test fails when they disagree or a source is not pinned to a full commit.
+(what is requested) and `skills-lock.json` (what was reviewed: `ref` and a content hash
+per skill). A test and the optional installer reject a differing inventory or a source
+not requesting a full commit SHA.
 
 | Source | Ref | Upstream label | Skills | Reviewed |
 | --- | --- | --- | --- | --- |
@@ -241,13 +242,26 @@ per skill). A test fails when they disagree or a source is not pinned to a full 
 | Impeccable CLI (npm) | `impeccable@4.10.0` | 4.10.0 (skill downloaded at install) | `impeccable` | 2026-11-19 |
 | skills CLI (npm) | `skills@1.7.6` | 1.7.6 (npm latest 1.9.0) | installer | 2026-11-19 |
 
-Tags can move, so pins are full commits and the table records the tag only as a label.
-skills CLI 1.7.6 accepts `owner/repo#<ref>`. It clones a branch or tag with `--depth 1`
-and fetches a bare commit separately. It writes the `ref` into the lock. This was verified
-on 2026-11-19 by running the three pinned commands at project scope in an empty folder:
+Tags can move, so the requested refs are full commits and the table records the tag only
+as a label. The pinned skills CLI 1.7.6 accepts `owner/repo#<ref>`, tries a shallow branch/tag
+clone first (even for a SHA-shaped name), and fetches the commit when that name is missing.
+Its reported `ref` is the requested value, not an attestation of the checked-out commit. The
+pinned commands were verified on 2026-11-19 at project scope in an empty folder:
 all 22 skills installed, and all 22 hashes matched an independent recomputation. The lock
 that run wrote, the recomputed hashes and the script are kept on the reviewing machine in
 `.tinker/evidence/design-skills-pins-20261119/` (not tracked).
+
+The optional Tinker installer now requires the skills CLI's JSON reports: exactly the
+reviewed skill names, requested source and ref, installed global status, and every selected
+agent. A missing, partial or failed result does not count as a successful run. The reported
+source folder hash is compared with the reviewed lock separately. The lock hashes are raw
+checkout bytes (the reviewed Emil hashes include CRLF line endings); a correct LF checkout
+can report different hashes. A null or differing reported hash is treated as unverified, not as
+proof of a compromised skill. Matching hashes are only reported matches, not independent
+verification of Git HEAD or the installed files. The check is after the external CLI may have
+written files; Tinker does not roll back those files. Enrollment selects apps for future
+refresh and does not attest content. Impeccable remains separate: the installer checks its
+exit status, not its downloaded skill content.
 
 ## Maintenance
 
