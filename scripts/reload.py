@@ -12,14 +12,17 @@ branches are untouched and nothing is pushed. --dry-run changes nothing but the 
 Exit 1 on invalid targets or required Git command failures. Standard library only.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -575,10 +578,74 @@ def reload_repository(target, keep, dry_run, say):
     return ok_all
 
 
-def registry(instance):
+@contextmanager
+def state_lock(file, command, timeout=5.0):
+    """Serialize cooperating JSON state writers on a local filesystem."""
+    path = file.with_name(file.name + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # This stable sidecar is never replaced or removed, even after a crash. Never
+    # lock the JSON file itself: atomic replacement changes that file's identity.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+            raise ValueError(f"{file.name} lock is not a regular file")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{file.name} lock is not a regular file")
+        if os.name == "nt":
+            import msvcrt
+
+            def lock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                # The CRT supports locking beyond EOF, so no sentinel byte is needed.
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def unlock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def lock():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def unlock():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                lock()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"{file.name} is busy; retry the {command} command") from exc
+                time.sleep(min(remaining, 0.05))
+        try:
+            yield
+        finally:
+            unlock()
+    finally:
+        os.close(fd)
+
+
+def registry_file(instance):
     if not runtime.valid_instance(instance):
         raise ValueError("invalid instance")
-    file = ROOT / ".tinker" / "projects" / (runtime.instance_names(instance)["home"] + ".json")
+    return ROOT / ".tinker" / "projects" / (runtime.instance_names(instance)["home"] + ".json")
+
+
+def registry(instance):
+    file = registry_file(instance)
     status, data = runtime.read_state(file)
     if status == "missing":
         return file, {}
@@ -595,31 +662,35 @@ def project(argv, instance):
     parser.add_argument("action", choices=("list", "add", "remove", "group"))
     parser.add_argument("values", nargs="*")
     args = parser.parse_args(argv)
-    file, data = registry(instance)
-    if args.action == "list" and not args.values:
-        for key, value in sorted(data.items()):
-            print(f"@{key}: {value if isinstance(value, str) else ', '.join(value)}")
+    # Readers see an atomically replaced snapshot without creating lock
+    # bookkeeping. Writers serialize the whole read/validate/modify/write.
+    lock = nullcontext() if args.action == "list" else state_lock(registry_file(instance), "project")
+    with lock:
+        file, data = registry(instance)
+        if args.action == "list" and not args.values:
+            for key, value in sorted(data.items()):
+                print(f"@{key}: {value if isinstance(value, str) else ', '.join(value)}")
+            return 0
+        if not args.values or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.values[0]):
+            raise ValueError("provide a project or group name")
+        name, *values = args.values
+        if args.action == "remove" and not values and name in data:
+            if any(isinstance(v, list) and name in v for v in data.values()):
+                raise ValueError("remove the group first")
+            del data[name]
+        elif name in data:
+            raise ValueError(f"already registered: {name}")
+        elif args.action == "add" and len(values) == 1:
+            top = native_path(values[0], "rev-parse", "--show-toplevel")
+            if not top or not runtime.inside(values[0], top):
+                raise ValueError(f"not a Git repository: {values[0]}")
+            data[name] = str(top)
+        elif args.action == "group" and values and all(isinstance(data.get(key), str) for key in values):
+            data[name] = list(dict.fromkeys(values))
+        else:
+            raise ValueError("expected add NAME PATH, group NAME PROJECT..., list or remove NAME")
+        runtime.write_json(file, data)
         return 0
-    if not args.values or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", args.values[0]):
-        raise ValueError("provide a project or group name")
-    name, *values = args.values
-    if args.action == "remove" and not values and name in data:
-        if any(isinstance(v, list) and name in v for v in data.values()):
-            raise ValueError("remove the group first")
-        del data[name]
-    elif name in data:
-        raise ValueError(f"already registered: {name}")
-    elif args.action == "add" and len(values) == 1:
-        top = native_path(values[0], "rev-parse", "--show-toplevel")
-        if not top or not runtime.inside(values[0], top):
-            raise ValueError(f"not a Git repository: {values[0]}")
-        data[name] = str(top)
-    elif args.action == "group" and values and all(isinstance(data.get(key), str) for key in values):
-        data[name] = list(dict.fromkeys(values))
-    else:
-        raise ValueError("expected add NAME PATH, group NAME PROJECT..., list or remove NAME")
-    runtime.write_json(file, data)
-    return 0
 
 
 def targets(paths, instance):

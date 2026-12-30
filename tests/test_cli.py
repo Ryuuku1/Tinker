@@ -299,3 +299,120 @@ class TerminalTests(unittest.TestCase):
             saved = list((Path(tmp) / ".tinker").rglob("*.json"))
             self.assertEqual(len(saved), 1)
             self.assertNotIn("print(1)", saved[0].read_text())
+
+
+class TeachViewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.repo, self.root, home = base / "repo", base / "tinker", base / "home"
+        for path in (self.repo, self.root, home):
+            path.mkdir()
+        root = mock.patch.object(tinker, "ROOT", self.root)
+        env = mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home),
+                                          "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": str(home / ".gitconfig")})
+        root.start()
+        self.addCleanup(root.stop)
+        env.start()
+        self.addCleanup(env.stop)
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def write(self, name, content):
+        target = self.repo / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "initial")
+
+    def teach(self, target=None, save=False):
+        words = ["teach", str(target or self.repo), "--instance", ""]
+        if save:
+            words.append("--save")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(tinker.main(words), 0)
+        return out.getvalue()
+
+    def saved_file(self):
+        saved = list((self.root / ".tinker" / "teach").rglob("*.json"))
+        self.assertEqual(len(saved), 1)
+        return json.loads(saved[0].read_text(encoding="utf-8"))["file"]
+
+    def test_teach_staged_and_unstaged_cancellation(self):
+        target = self.write("example.py", "answer = 1\n")
+        self.commit()
+        self.write(target.name, "answer = 2\n")
+        self.git("add", target.name)
+        self.write(target.name, "answer = 1\n")
+        self.assertEqual(self.git("status", "--short").strip(), "MM example.py")
+        self.assertEqual(self.git("diff", "HEAD", "--", target.name), "")
+        out = self.teach(target, save=True)
+        self.assertIn("-answer = 1", out)
+        self.assertIn("+answer = 2", out)
+        self.assertIn("staged", out)
+        self.assertEqual(self.saved_file(), target.name)
+
+    def test_teach_existing_net_working_tree_preferred(self):
+        target = self.write("example.py", "answer = 1\n")
+        self.commit()
+        self.write(target.name, "answer = 2\n")
+        self.git("add", target.name)
+        self.write(target.name, "answer = 3\n")
+        out = self.teach(target)
+        self.assertIn("HEAD to working tree", out)
+        self.assertIn("-answer = 1", out)
+        self.assertIn("+answer = 3", out)
+        self.assertNotIn("+answer = 2", out)
+
+    def test_teach_unborn_index_has_no_text_hunk_but_working_tree_has_one(self):
+        target = self.write("example.py", "")
+        self.git("add", target.name)
+        self.write(target.name, "answer = 1\n")
+        out = self.teach(target)
+        self.assertIn("unstaged", out)
+        self.assertIn("+answer = 1", out)
+
+    def test_teach_deleted_file_in_b_directory_keeps_its_prefix(self):
+        target = self.write("b/example.py", "answer = 1\n")
+        self.commit()
+        target.unlink()
+        out = self.teach(target, save=True)
+        self.assertIn("Reading a change in b/example.py", out)
+        self.assertIn("-answer = 1", out)
+        self.assertEqual(self.saved_file(), "b/example.py")
+
+    def test_teach_exact_saved_filename_with_spaces_unicode_and_diff_config(self):
+        names = ("b/plain spaced.txt", "a/café com espaço.txt", "#two  spaces.txt")
+        for name in names:
+            self.write(name, "before\n")
+        self.commit()
+        # The path in a lesson belongs to the repository, not a local display preference.
+        for key, value in (("core.quotePath", "false"), ("diff.noprefix", "true"),
+                           ("diff.srcPrefix", "old/"), ("diff.dstPrefix", "new/")):
+            self.git("config", key, value)
+        for name in names:
+            with self.subTest(name=name):
+                target = self.write(name, "after\n")
+                out = self.teach(target, save=True)
+                self.assertIn("Reading a change in " + name, out)
+                self.assertIn("+after", out)
+                self.assertEqual(self.saved_file(), name)
+
+    @unittest.skipIf(os.name == "nt", "quotes, literal tabs and backslashes are not normal Windows filenames")
+    def test_teach_exact_c_quoted_filename(self):
+        name = 'b/quoted" tab\tback\\slash\n.txt'
+        target = self.write(name, "before\n")
+        self.commit()
+        self.write(name, "after\n")
+        out = self.teach(target, save=True)
+        self.assertIn("+after", out)
+        self.assertIn(repr(name), out)
+        self.assertEqual(self.saved_file(), name)

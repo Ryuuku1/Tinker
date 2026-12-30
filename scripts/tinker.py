@@ -1,14 +1,11 @@
 """Local Tinker commands. No model or chat is started."""
 import argparse
-from contextlib import contextmanager
+import ast
 import datetime
-import errno
 import os
 from pathlib import Path
 import re
-import stat
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -18,64 +15,8 @@ import update
 import usage_report
 
 
-@contextmanager
 def watch_lock(file, timeout=5.0):
-    """Serialize cooperating watch writers for this installation on a local filesystem."""
-    path = file.with_name(file.name + ".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # This stable sidecar is never replaced or removed, even after a crash. Never
-    # lock routines.json itself: atomic replacement changes that file's identity.
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(
-                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-            raise ValueError("routine lock is not a regular file")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("routine lock is not a regular file")
-        if os.name == "nt":
-            import msvcrt
-
-            def lock():
-                os.lseek(fd, 0, os.SEEK_SET)
-                # The CRT supports locking beyond EOF, so no sentinel byte is needed.
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-
-            def unlock():
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            def lock():
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-            def unlock():
-                fcntl.flock(fd, fcntl.LOCK_UN)
-
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                lock()
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("routines.json is busy; retry the watch command") from exc
-                time.sleep(min(remaining, 0.05))
-        try:
-            yield
-        finally:
-            unlock()
-    finally:
-        os.close(fd)
+    return reload.state_lock(file, "watch", timeout)
 
 
 def instance_for(root):
@@ -83,6 +24,25 @@ def instance_for(root):
     if len(found) > 1:
         raise ValueError("multiple installations: select --instance NAME (use an empty string for the default)")
     return found[0]["instance"] if found else ""
+
+
+def lesson_path(header, prefix):
+    """Decode a native Git ---/+++ path; the caller sets literal a/ and b/ prefixes and core.quotePath=true."""
+    if not header.startswith(("--- ", "+++ ")):
+        raise ValueError("could not identify the text change's Git file")
+    name = header[4:].removesuffix("\t")  # Git adds a tab delimiter for names containing spaces
+    if name == "/dev/null":
+        return None
+    if name.startswith('"'):
+        try:
+            # Git C-quotes path bytes, with octal escapes for non-ASCII. Recover
+            # those bytes before decoding the filesystem name, not the escape text.
+            name = os.fsdecode(ast.literal_eval("b" + name))
+        except (ValueError, SyntaxError, TypeError) as error:
+            raise ValueError("could not decode the text change's Git file") from error
+    if not name.startswith(prefix) or len(name) == len(prefix):
+        raise ValueError("could not identify the text change's Git file")
+    return name[len(prefix):]  # remove exactly one display prefix, never a real a/ or b/ directory
 
 
 def teach(args, instance):
@@ -94,20 +54,32 @@ def teach(args, instance):
     if not location:
         raise ValueError("teach needs a Git checkout")
     path = location[0]
-    base = ["HEAD"] if reload.first(path, "rev-parse", "--verify", "HEAD") else ["--cached"]
-    ok, diff, _ = reload.git(path, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
-                             "--no-color", "-U2", *base, "--", target.relative_to(path).as_posix())
-    if not ok:
-        raise ValueError("could not read the diff")
-    start = next((i for i, line in enumerate(diff) if line.startswith("@@ ")), None)
-    if start is None:
+    views = [(["HEAD"], "HEAD to working tree")] if reload.first(path, "rev-parse", "--verify", "HEAD") else []
+    # The existing net view can hide opposite staged and unstaged edits. An
+    # unborn checkout can also have an empty staged file with unstaged content.
+    views += [(["--cached"], "staged change"), ([], "unstaged change")]
+    for base, view in views:
+        ok, diff, _ = reload.git(path, "--no-optional-locks", "-c", "core.quotePath=true", "--literal-pathspecs", "diff",
+                                 "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                                 "-U2", *base, "--", target.relative_to(path).as_posix())
+        if not ok:
+            raise ValueError("could not read the diff")
+        start = next((i for i, line in enumerate(diff) if line.startswith("@@ ")), None)
+        if start is not None:
+            break
+    else:
         print("No text changes here. Select a folder with tracked edits or stage a new file.")
         return 0
-    file = diff[start-1][4:]
-    if file == "/dev/null":
-        file = diff[start-2][4:]
-    file = file.removeprefix("a/").removeprefix("b/")
-    print(f"Reading a change in {runtime.one_line(file, 160)}")
+    if start < 2 or not diff[start-1].startswith("+++ ") or not diff[start-2].startswith("--- "):
+        raise ValueError("could not identify the text change's Git file")
+    file = lesson_path(diff[start-1], "b/") or lesson_path(diff[start-2], "a/")
+    if file is None:
+        raise ValueError("could not identify the text change's Git file")
+    # Keep ordinary spaces and path punctuation intact. Escape control characters
+    # (including a newline in a POSIX filename) rather than printing terminal controls.
+    shown = file if file.isprintable() and file == file.strip() else repr(file)
+    shown = shown if len(shown) <= 160 else shown[:157] + "..."
+    print(f"Reading a change in {shown} ({view})")
     print("The minus lines show the previous behavior. Plus lines show the replacement. "
           "The two ranges after @@ locate the example before and after the edit.")
     for line in diff[start:start+16]:

@@ -16,7 +16,9 @@ Request-only identities cannot reconcile across independent files without an exp
 Cache heuristics exclude unverifiable timestamps/side attribution and incomplete histories. Expiry is a heuristic
 based on the prior observed pure TTL and model, not proven eviction. Tool counts are observed lower bounds.
 Codex: last observed valid cumulative token trajectory per distinct thread, grouped by root session, tokens only.
-Compatible copied snapshots count once; ambiguous or invalid observed counters are omitted and flagged. This is not a
+Compatible copied snapshots count once; ambiguous or invalid observed counters are omitted and flagged.
+A native context-window limit marker ends the usable trajectory; only a compatible, observed pre-limit prefix is counted
+and flagged as partial. This is not a
 complete transcript inventory or verified provider billing. Antigravity is not supported. Message content is never
 printed. Standard library only.
 """
@@ -571,13 +573,40 @@ def codex_counters(usage):
     return row
 
 
+def codex_context_window_end(info, previous_total):
+    """Recognize the native synthetic full-window marker, not a provider usage tuple.
+
+    Codex's TokenUsageInfo.fill_to_context_window zeros every component except total_tokens,
+    sets model_context_window, and puts max(0, window - prior total) into last_token_usage.
+    The preceding observed total must corroborate the marker; otherwise keep failing closed.
+    """
+    if not isinstance(info, dict) or info.get("last_usage_includes_reasoning") is not None:
+        return False
+    window = info.get("model_context_window")
+    if type(window) is not int or not 0 < window <= (1 << 63) - 1:
+        return False
+
+    def artificial(row, total):
+        if not isinstance(row, dict):
+            return False
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
+            if type(row.get(key)) is not int or row[key] != 0:
+                return False
+        written, reported_total = row.get("cache_write_input_tokens", 0), row.get("total_tokens")
+        return (type(written) is int and written == 0
+                and type(reported_total) is int and reported_total == total)
+
+    return (artificial(info.get("total_token_usage"), window)
+            and artificial(info.get("last_token_usage"), max(0, window - previous_total)))
+
+
 def codex_id(value):
     return value if isinstance(value, str) and value.strip() else None
 
 
 def read_codex_file(path):
     """Canonical first thread metadata and distinct valid cumulative counter trajectory, not billing receipts."""
-    meta, workflow, history, invalid = None, None, [], False
+    meta, workflow, history, invalid, limited = None, None, [], False, False
 
     def malformed(_reason):
         nonlocal invalid
@@ -600,6 +629,11 @@ def read_codex_file(path):
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
             counters = codex_counters(usage) if isinstance(usage, dict) else None
             if counters is None:
+                if not invalid and codex_context_window_end(info, history[-1][-1] if history else 0):
+                    # From here cumulative counters have a synthetic base. Do not recover
+                    # later numbers by adding deltas or accepting a seemingly monotonic reset.
+                    limited = True
+                    break
                 invalid = True
                 continue
             if not any(counters):
@@ -615,19 +649,20 @@ def read_codex_file(path):
                 history.append(counters)
     meta = meta or {}
     thread_id = codex_id(meta.get("id"))
-    return thread_id, codex_id(meta.get("session_id")) or thread_id, workflow, tuple(history), invalid, bool(meta.get("forked_from_id"))
+    return (thread_id, codex_id(meta.get("session_id")) or thread_id, workflow, tuple(history),
+            invalid, bool(meta.get("forked_from_id")), limited)
 
 
 def codex_sessions(directory, days, quality=None):
     """Sum distinct thread counters once per root session; exclude unverifiable fork/overlap trajectories."""
     observed = dict.fromkeys(("invalid_snapshots", "unidentified_snapshots", "unverified_fork_threads",
-                             "conflicting_threads", "deduplicated_snapshots"), 0)
+                             "conflicting_threads", "deduplicated_snapshots", "context_window_limited_threads"), 0)
     by_thread, forked, observed_threads = {}, set(), set()
     for path in recent(directory, "rollout-*.jsonl", days):
-        thread, root, workflow, history, invalid, fork = read_codex_file(path)
+        thread, root, workflow, history, invalid, fork, limited = read_codex_file(path)
         if thread and fork:
             forked.add(thread)
-        if not history and not invalid:
+        if not history and not invalid and not limited:
             continue
         if not thread:
             observed["unidentified_snapshots"] += 1
@@ -636,16 +671,25 @@ def codex_sessions(directory, days, quality=None):
         if invalid:
             observed["invalid_snapshots"] += 1
             continue
-        by_thread.setdefault(thread, []).append((root, workflow, history))
+        by_thread.setdefault(thread, []).append((root, workflow, history, limited))
     groups = {}
     observed["unverified_fork_threads"] = len(forked & observed_threads)
     for thread, snapshots in sorted(by_thread.items()):
+        limits = [len(history) for _, _, history, limited in snapshots if limited]
+        observed["context_window_limited_threads"] += bool(limits)
         if thread in forked:
             continue
-        root, workflow, latest = max(snapshots, key=lambda row: len(row[2]))
-        labels = {label for _, label, _ in snapshots if label}
-        if len(labels) > 1 or any(group != root or history != latest[:len(history)] for group, _, history in snapshots):
+        root, workflow, latest, _ = max(snapshots, key=lambda row: len(row[2]))
+        labels = {label for _, label, _, _ in snapshots if label}
+        if len(labels) > 1 or any(group != root or history != latest[:len(history)]
+                                  for group, _, history, _ in snapshots):
             observed["conflicting_threads"] += 1
+            continue
+        if limits:
+            # Even a compatible copy may omit the marker. Never use a later point
+            # than the earliest verified pre-limit prefix observed across copies.
+            latest = latest[:min(limits)]
+        if not latest:
             continue
         observed["deduplicated_snapshots"] += len(snapshots) - 1
         session = groups.setdefault(root, new_session())
@@ -756,6 +800,9 @@ def render(report, cache_detail=False):
             quality = host.get("usage_quality", {})
             if quality.get("partial"):
                 out.append("Partial observed coverage: unverifiable snapshots or threads omitted; not complete spend.")
+            if quality.get("context_window_limited_threads"):
+                out.append(f"Context-window limit in {quality['context_window_limited_threads']} thread(s): "
+                           "only observed compatible pre-limit prefixes are counted.")
             if quality.get("deduplicated_snapshots"):
                 out.append(f"Deduplicated {quality['deduplicated_snapshots']} compatible thread snapshot(s).")
         out.append("| Workflow | Sessions | Requests | Avg context | Output | Est. USD | USD/session |")

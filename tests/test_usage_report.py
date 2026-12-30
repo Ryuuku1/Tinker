@@ -285,6 +285,150 @@ class UsageReportTests(unittest.TestCase):
         return {"input_tokens": gross, "cached_input_tokens": cached, "cache_write_input_tokens": written,
                 "output_tokens": output, "total_tokens": gross + output}
 
+    @staticmethod
+    def codex_count_event(total):
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}}
+
+    @staticmethod
+    def codex_window_end_event(previous_total, window=200_000):
+        # Actual native shape in Codex TokenUsageInfo.fill_to_context_window.
+        full = dict(input_tokens=0, cached_input_tokens=0, cache_write_input_tokens=0,
+                    output_tokens=0, reasoning_output_tokens=0, total_tokens=window)
+        return {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": full, "last_token_usage": dict(full, total_tokens=max(0, window - previous_total)),
+            "model_context_window": window}}}
+
+    def codex_event_snapshot(self, file, thread, events, **meta):
+        return self.write(self.codex / f"rollout-{file}.jsonl",
+                          [{"type": "session_meta", "payload": {"id": thread, "session_id": "root", **meta}},
+                           *events])
+
+    def test_codex_context_window_end_preserves_prefix_without_fake_totals(self):
+        a = self.codex_count_event(self.counters(100, 20, 10, 10))
+        b = self.codex_count_event(self.counters(220, 40, 30, 30))
+        limit = self.codex_window_end_event(250)
+        artificial = self.codex_count_event(dict(self.counters(10, output=2), total_tokens=200012))
+        valid_looking = self.codex_count_event(self.counters(900, 100, 30, 90))
+        path = self.codex_event_snapshot("limit", "root", [a, a, b, limit, artificial, valid_looking])
+        # Do not parse beyond the known boundary, even if a later record is unreadable JSON.
+        with path.open("ab") as stream:
+            stream.write(b"{ malformed tail\n")
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                         (2, 150, 40, 30, 30))
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 0)
+        self.assertTrue(host["usage_quality"]["partial"])
+        self.assertIn("only observed compatible pre-limit prefixes", usage_report.render(
+            usage_report.build_report(7, self.claude, self.codex)))
+
+    def test_codex_context_window_end_zero_delta_and_empty_prefix(self):
+        a = self.codex_count_event(self.counters(210_000, 20_000, 100, 5_000))
+        for events, count in (([a, self.codex_window_end_event(215_000)], 1),
+                              ([self.codex_window_end_event(0), a], 0)):
+            with self.subTest(count=count):
+                self.codex_event_snapshot("limit", "root", events)
+                host = self.codex_host()
+                quality = host["usage_quality"]
+                self.assertEqual(quality["context_window_limited_threads"], 1)
+                self.assertEqual(quality["invalid_snapshots"], 0)
+                self.assertTrue(quality["partial"])
+                if count:
+                    (row,) = host["workflows"]
+                    self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                                     (1, 189900, 20000, 100, 5000))
+                else:
+                    self.assertEqual(host["workflows"], [])
+
+    def test_codex_context_window_end_caps_compatible_copies_and_preserves_distinct_child(self):
+        a, b, c = (self.codex_count_event(self.counters(n, n // 10, n // 10, n // 10))
+                   for n in (100, 200, 300))
+        self.codex_event_snapshot("a-full-copy", "root", [a, b, c])
+        self.codex_event_snapshot("z-early-limit", "root", [a, self.codex_window_end_event(110), c])
+        self.codex_event_snapshot("m-later-limit", "root", [a, b, self.codex_window_end_event(220)])
+        self.codex_event_snapshot("child", "child", [self.codex_count_event(self.counters(30, 5, output=5))])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                         (2, 105, 15, 10, 15))
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+        self.assertEqual(host["usage_quality"]["deduplicated_snapshots"], 2)
+
+    def test_codex_context_window_end_empty_prefix_caps_compatible_copy(self):
+        self.codex_event_snapshot("a-empty-limit", "root", [self.codex_window_end_event(0)])
+        self.codex_event_snapshot("z-long-copy", "root", [self.codex_count_event(self.counters(100))])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_context_window_end_conflicting_copy_remains_excluded(self):
+        self.codex_event_snapshot("limit", "root", [self.codex_count_event(self.counters(100)),
+                                                   self.codex_window_end_event(100)])
+        self.codex_event_snapshot("conflict", "root", [self.codex_count_event(self.counters(100, 10))])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["conflicting_threads"], 1)
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_context_window_end_fork_remains_excluded(self):
+        self.codex_event_snapshot("fork-limit", "root", [self.codex_count_event(self.counters(100)),
+                                                        self.codex_window_end_event(100)], forked_from_id="other")
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["unverified_fork_threads"], 1)
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+
+    def test_codex_context_window_end_rejects_near_misses(self):
+        prefix = self.codex_count_event(self.counters(100, output=10))
+        changes = (
+            lambda info: info.pop("last_token_usage"),
+            lambda info: info.pop("model_context_window"),
+            lambda info: info["last_token_usage"].update(total_tokens=199999),
+            lambda info: info["total_token_usage"].update(reasoning_output_tokens=1),
+            lambda info: info["total_token_usage"].update(input_tokens=1),
+            lambda info: info["last_token_usage"].update(input_tokens=False),
+            lambda info: info["last_token_usage"].pop("reasoning_output_tokens"),
+            lambda info: info.update(last_usage_includes_reasoning=False),
+            lambda info: info.update(model_context_window=True),
+            lambda info: info["total_token_usage"].update(input_tokens=0.0),
+            lambda info: info["total_token_usage"].update(cache_write_input_tokens=1),
+            lambda info: info["total_token_usage"].update(total_tokens=200001),
+            lambda info: info.update(model_context_window=(1 << 63)),
+        )
+        for index, change in enumerate(changes):
+            with self.subTest(index=index):
+                limit = self.codex_window_end_event(110)
+                change(limit["payload"]["info"])
+                self.codex_event_snapshot("limit", "root", [prefix, limit])
+                host = self.codex_host()
+                self.assertEqual(host["workflows"], [])
+                self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+                self.assertEqual(host["usage_quality"].get("context_window_limited_threads", 0), 0)
+
+    def test_codex_context_window_end_does_not_salvage_an_invalid_prefix(self):
+        prefix = self.codex_count_event(self.counters(100, output=10))
+        reset = self.codex_count_event(self.counters(50, output=5))
+        limit = self.codex_window_end_event(110)
+        self.codex_event_snapshot("limit", "root", [prefix, reset, limit])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+        self.assertEqual(host["usage_quality"].get("context_window_limited_threads", 0), 0)
+
+    def test_codex_context_window_end_handles_native_older_shape(self):
+        limit = self.codex_window_end_event(110)
+        info = limit["payload"]["info"]
+        for key in ("total_token_usage", "last_token_usage"):
+            info[key].pop("cache_write_input_tokens")
+        self.codex_event_snapshot("limit", "root", [self.codex_count_event(self.counters(100, output=10)), limit])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["output"]), (1, 100, 10))
+        self.assertEqual(host["usage_quality"]["context_window_limited_threads"], 1)
+
     def test_codex_deduplicates_same_thread_prefixes_and_sums_distinct_child(self):
         a, b = self.counters(100, 10, output=20), self.counters(200, 20, output=40)
         self.codex_snapshot("z-prefix", "root", [a])

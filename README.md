@@ -360,8 +360,12 @@ unreadable eligible files are flagged. Missing records cannot be inventoried.
 Codex counts each compatible
 cumulative thread trajectory once, sums distinct workers under their root session,
 and separates gross input into ordinary, cache-read and cache-write tokens. Ambiguous
-copies, invalid records or declared inherited forks are omitted and flagged as partial;
-observed counter changes are not verified billable requests or complete provider spend.
+copies, invalid records or declared inherited forks are omitted and flagged as partial.
+Codex's exact native context-window limit marker replaces cumulative counters with
+synthetic context counts. When its shape and preceding observed total agree, only
+the compatible observed prefix before the earliest such marker is counted and
+flagged as partial; later cumulative records are not interpreted as spend.
+Observed counter changes are not verified billable requests or complete provider spend.
 Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,
 likely expired-cache rebuilds (a heuristic using the previous observed pure TTL),
@@ -401,6 +405,10 @@ It preserves linked worktrees with active, paused or blocked Tinker checkpoints.
 Use `--keep` for work outside Tinker. Preview still fetches with prune.
 `tinker project remove NAME` forgets a name without deleting files. Remove groups
 before their members. The registry lives in the checkout's ignored `.tinker/projects/`.
+On a local filesystem with reliable native locks, cooperating project commands
+serialize writes to each registry. The adjacent `.json.lock` file is persistent;
+do not delete or rename it. Stop older project writers before upgrading to this
+protocol. Listing and resolving projects are still read-only.
 Use `--instance NAME` after the command for a named registry or status if several
 installations share a checkout. Update refreshes all installations of this checkout.
 
@@ -412,8 +420,11 @@ success. Remove a watch with `tinker watch review --remove`. Status also
 reports observed skill revisions, missing files and the last recorded skill refresh.
 
 `teach` prints a short example from the first text change and three questions.
-Use `--save` to remember the last file, date and revision locally. For an explanation
-of the code and feedback on your answers, use `/tinker teach` in chat.
+It prefers the net change from HEAD to the working tree, then checks staged and
+unstaged changes separately if the net view has no text change; the heading says
+which view it shows. Use `--save` to remember the last file, date and revision
+locally. For an explanation of the code and feedback on your answers, use
+`/tinker teach` in chat.
 
 Send ordinary requests, naming the product repository:
 
