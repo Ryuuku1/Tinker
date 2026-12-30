@@ -126,6 +126,8 @@ def read_case(path):
                 section = match.group(2)
                 if match.group(3):
                     case[section] = _scalar(match.group(3))
+                elif section == "runs":
+                    case[section] = None
         elif not match:
             continue
         elif section == "graders":
@@ -149,8 +151,19 @@ def case_set(case):
     return "heldout" if "heldout" in (case.get("tags") or []) else "regression"
 
 
+def case_run_count(case, override=None):
+    """Distinguish a missing count from an invalid declared or explicit count."""
+    count = case.get("runs", 1) if override is None else override
+    if type(count) is not int or count < 1:
+        label = f"runs for case {case.get('name', '<unnamed>')!r}" if override is None else "--runs"
+        raise EvalError(f"{label} must be a positive integer.")
+    return count
+
+
 def count_runs(root, case_glob=None, tags=(), runs=None, ablation="none"):
     """The agent runs a call starts: matching cases x runs per case x arms (with-without doubles it)."""
+    if runs is not None:
+        case_run_count({}, runs)
     arms = 2 if ablation == "with-without" else 1
     total = 0
     for folder in case_dirs(root):
@@ -159,7 +172,7 @@ def count_runs(root, case_glob=None, tags=(), runs=None, ablation="none"):
         case = read_case(folder / "case.yaml")
         if tags and not set(tags) & set(case.get("tags") or []):
             continue
-        total += arms * (runs or case.get("runs") or 1)
+        total += arms * case_run_count(case, runs)
     return total
 
 
@@ -609,6 +622,28 @@ def eval_command(claude, args):
             "--concurrency", str(args.jobs)] + (["--keep-temp"] if args.keep_temp else [])
 
 
+def initial_result_error(doc):
+    """A successful host process must actually return structured plugin-arm attempts.
+
+    This is not the gate: imperfect scores and explicitly errored attempts are
+    still preserved for the existing gate and adaptive-run rules.
+    """
+    cases = doc.get("cases")
+    if not isinstance(cases, list) or not cases:
+        return "missing or empty case list"
+    seen = set()
+    for case in cases:
+        name = case.get("name") if isinstance(case, dict) else None
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in seen:
+            return "invalid or duplicate case name"
+        seen.add(name)
+        arms = case.get("arms")
+        runs = arms.get("with") if isinstance(arms, dict) else None
+        if not isinstance(runs, list) or not runs or any(not isinstance(run, dict) or not run for run in runs):
+            return f"{name}: missing or malformed plugin-arm attempts"
+    return None
+
+
 def run(args, root, temp=None):
     if args.host != "claude":
         import eval_hosts  # noqa: PLC0415 (only another host needs it)
@@ -635,6 +670,8 @@ def run(args, root, temp=None):
     tree = run_dir / "tinker"
     source_commit = checkout_commit(root)
     snapshot(root, tree)
+    if count_runs(tree, args.case, args.tag or (), args.runs, args.ablation) != total:
+        raise EvalError("Case selection or run count changed while snapshotting; re-run.")
     measurement = measured_snapshot(tree, source_commit)
     bundle = render_bundle(tree, run_dir / "home")
     result = run_dir / "result.json"
@@ -644,30 +681,43 @@ def run(args, root, temp=None):
         command += ["--case", args.case]
     if args.tag:
         command += ["--tag", *args.tag]
-    if args.runs:
+    if args.runs is not None:
         command += ["--runs", str(args.runs)]
     print(f"Run folder: {run_dir} ({total} agent runs)", flush=True)
     code = subprocess.run(command, cwd=bundle, env=env).returncode
     if not result.is_file():
         print(f"No result was written ({result}); claude exited with {code}.", file=sys.stderr)
         return code or 1
-    doc = json.loads(result.read_text(encoding="utf-8-sig"))
+    try:
+        doc = json.loads(result.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"Unreadable initial result ({result}); raw file retained: {error}", file=sys.stderr)
+        return code or 1
+    if not isinstance(doc, dict):
+        print(f"Invalid initial result ({result}): expected a JSON object; raw file retained.", file=sys.stderr)
+        return code or 1
+    issue = initial_result_error(doc)
+    if issue:
+        code = code or 1
+        doc["resultError"] = issue
+        print(f"Invalid initial result: {issue}", file=sys.stderr)
     doc.update(measurement, suiteExitStatus=code, auxiliaryAttempts=[])
     partial = doc.get("partial", False) is not False
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
     if args.effort:
         doc["suite"]["effort"] = args.effort
-    accepted = verified_baseline(read_accepted(args, root), root, run_dir / "legacy-baseline")
-    if code == 0 and not partial and args.adaptive:
-        rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
-        if not auxiliary_failed(doc):
-            costly = costly_cases(doc, accepted, args)
-            rerun_short(args, claude, base, bundle, env, doc, run_dir, costly,
-                        why="cost more than the baseline in a set too small to pair")
+    if code == 0 and not partial:
+        accepted = verified_baseline(read_accepted(args, root), root, run_dir / "legacy-baseline")
+        if args.adaptive:
+            rerun_short(args, claude, base, bundle, env, doc, run_dir, short_in_baseline(accepted, args))
             if not auxiliary_failed(doc):
-                baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
-    if code == 0 and not partial and not auxiliary_failed(doc):
-        recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
+                costly = costly_cases(doc, accepted, args)
+                rerun_short(args, claude, base, bundle, env, doc, run_dir, costly,
+                            why="cost more than the baseline in a set too small to pair")
+                if not auxiliary_failed(doc):
+                    baseline_topup(args, root, claude, env, doc, run_dir, accepted, costly)
+        if not auxiliary_failed(doc):
+            recheck_collapsed(args, claude, base, bundle, env, doc, run_dir, accepted, tree)
     code = code or int(auxiliary_failed(doc))
     doc["suiteExitStatus"] = code
     result.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n")
@@ -1125,22 +1175,29 @@ def validate_baseline(accepted):
 
 # ---------------------------------------------------------------- command line
 
+def positive_int(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return count
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run", help="snapshot this checkout and run the live cases through claude plugin eval")
     r.add_argument("--case", help="case folder name glob")
     r.add_argument("--tag", nargs="+", action="extend", help="only cases with one of these tags")
-    r.add_argument("--runs", type=int, help="runs per case (default: the case's runs:, else 1)")
+    r.add_argument("--runs", type=positive_int, help="runs per case (default: the case's runs:, else 1)")
     r.add_argument("--host", choices=("claude", "codex", "agy"), default="claude",
                    help="the agent host (default claude: claude plugin eval)")
     r.add_argument("--model", help=f"default {CLAUDE_MODEL} on claude, the provider default on codex (no -m), "
                                    "gemini-4-hydrogen-xhigh on agy")
     r.add_argument("--effort", help="reasoning effort (default: the model's own on claude and codex, xhigh on agy); "
                                     f"on claude one of {', '.join(EFFORTS)}, recorded with the model")
-    r.add_argument("--timeout", type=int, default=900, help="seconds per run, codex or agy only (default 900)")
+    r.add_argument("--timeout", type=positive_int, default=900, help="seconds per run, codex or agy only (default 900)")
     r.add_argument("--judge-model", default=JUDGE_MODEL, help=f"grader model, an exact id (default {JUDGE_MODEL})")
-    r.add_argument("-j", "--jobs", type=int, default=4, help="agent runs at once (1-8; claude only)")
+    r.add_argument("-j", "--jobs", type=int, choices=range(1, 9), default=4, help="agent runs at once (1-8; claude only)")
     r.add_argument("--ablation", choices=("none", "with-without"), default="none")
     r.add_argument("--adaptive", action="store_true",
                    help=f"run each case that falls short here or in the baseline {RERUNS} more times and merge those "

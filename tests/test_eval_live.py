@@ -44,6 +44,9 @@ if args[:1] == ["-p"]:
     sys.exit(0)
 if args[:2] == ["plugin", "eval"]:
     result = Path(args[args.index("--json") + 1])
+    if config.get("raw_result") is not None:
+        result.write_text(config["raw_result"], encoding="utf-8")
+        sys.exit(config.get("exit", 0))
     doc = {"startedAt": "2026-10-19T00:00:00Z", "suite": {"modelOverride": "opus"}, "costUsd": 0.5,
            "cases": config.get("cases") or []}
     if config.get("rerun_score") is not None and "--case" in args and "--runs" in args:  # an --adaptive re-run
@@ -117,13 +120,14 @@ class TempCase(unittest.TestCase):
         self.addCleanup(remove_tree, self.tmp)
 
     def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None, rerun_exit=None,
-                    simulate_threshold=False, partial=False):
+                    simulate_threshold=False, partial=False, raw_result=None):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "fake_claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
         (bin_dir / "fake.json").write_text(json.dumps({"usage": usage, "exit": exit_code, "cases": cases,
                                                        "rerun_score": rerun_score, "rerun_exit": rerun_exit,
-                                                       "simulate_threshold": simulate_threshold, "partial": partial}),
+                                                       "simulate_threshold": simulate_threshold, "partial": partial,
+                                                       "raw_result": raw_result}),
                                             encoding="utf-8")
         if os.name == "nt":
             (bin_dir / "claude.cmd").write_text(f'@"{PYTHON}" "%~dp0fake_claude.py" %*\r\n'
@@ -162,6 +166,28 @@ class RunCountTests(TempCase):
         self.assertEqual(count(self.tmp, tags=["heldout", "story"]), 4)
         self.assertEqual(count(self.tmp, case_glob="b*"), 3)
         self.assertEqual(count(self.tmp, case_glob="none*"), 0)
+
+    def test_explicit_and_declared_run_counts_must_be_positive(self):
+        folder = write_case(self.tmp, "alpha", ["regression"])
+        for value in (0, -1, "3", True):
+            with self.subTest(value=value), self.assertRaisesRegex(eval_live.EvalError, "positive integer"):
+                eval_live.count_runs(self.tmp, runs=value)
+        path = folder / "case.yaml"
+        original = path.read_text(encoding="utf-8")
+        for value in ("0", "-1", "invalid", ""):
+            with self.subTest(value=value):
+                path.write_text(original + f"runs: {value}\n", encoding="utf-8")
+                with self.assertRaisesRegex(eval_live.EvalError, "positive integer"):
+                    eval_live.count_runs(self.tmp)
+
+    def test_invalid_cli_counts_never_dispatch_to_a_host(self):
+        for flag, value in (("--runs", "0"), ("--runs", "-1"), ("--timeout", "0"),
+                            ("--timeout", "-2"), ("--jobs", "0"), ("--jobs", "9")):
+            with self.subTest(flag=flag, value=value), mock.patch.object(eval_live, "run") as dispatch:
+                with self.assertRaises(SystemExit) as error, contextlib.redirect_stderr(io.StringIO()):
+                    eval_live.main(["run", flag, value], root=self.tmp)
+                self.assertEqual(error.exception.code, 2)
+                dispatch.assert_not_called()
 
 
 class UsageCheckTests(TempCase):
@@ -300,7 +326,8 @@ class RunTests(TempCase):
         self.runs.mkdir()
 
     def test_run_renders_a_snapshot_bundle_and_keeps_the_result(self):
-        log = self.fake_claude()
+        log = self.fake_claude(cases=[{"name": "playbook-gate", "arms": {"with": [
+            {"score": 1.0, "costUsd": 0.1, "turns": 2}]}}])
         code, out = self.main("run", "--case", "playbook-gate", root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         (run_dir,) = list(self.runs.iterdir())
@@ -339,6 +366,53 @@ class RunTests(TempCase):
         self.assertEqual(kept.stem, run_dir.name.removeprefix("tinker_eval_"))
         self.assertIn(f"Result: {kept.as_posix()}", out)  # forward slashes survive bash and PowerShell
         self.assertEqual(json.loads(kept.read_text(encoding="utf-8"))["suite"]["judgeModel"], eval_live.JUDGE_MODEL)
+
+    def test_empty_or_malformed_success_reports_do_not_start_reruns(self):
+        good_run = {"score": 1.0, "costUsd": 0.1, "turns": 2}
+        good_case = {"name": "playbook-gate", "arms": {"with": [good_run]}}
+        malformed = ({}, {"cases": []}, {"cases": {}}, {"cases": [None]},
+                     {"cases": [{"name": "playbook-gate", "arms": {"with": []}}]},
+                     {"cases": [{"name": "playbook-gate", "arms": {"with": ["bad"]}}]},
+                     {"cases": [{"name": "playbook-gate", "arms": {"with": [{}]}}]},
+                     {"cases": [good_case, good_case]})
+        result_parent = self.checkout / eval_live.LIVE / "results"
+        for report in malformed:
+            with self.subTest(report=report):
+                log = self.fake_claude(raw_result=json.dumps(report))
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--adaptive", "--force", "--case", "playbook-gate",
+                                      root=self.checkout, temp=self.runs)
+                self.assertEqual(code, 1, out)
+                self.assertIn("Invalid initial result", out)
+                self.assertEqual(len(self.calls(log)), 1)
+                (kept,) = result_parent.glob("*.json")
+                doc = json.loads(kept.read_text(encoding="utf-8"))
+                self.assertEqual(doc["suiteExitStatus"], 1)
+                self.assertEqual(doc["auxiliaryAttempts"], [])
+                kept.unlink()
+
+    def test_unparseable_or_nonobject_initial_result_preserves_raw_file(self):
+        for raw in ("{bad json", "[]", "null", '"not object"'):
+            with self.subTest(raw=raw):
+                existing = set(self.runs.iterdir())
+                log = self.fake_claude(raw_result=raw)
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--adaptive", "--force", "--case", "playbook-gate",
+                                      root=self.checkout, temp=self.runs)
+                self.assertEqual(code, 1, out)
+                self.assertIn("raw file retained", out)
+                self.assertEqual(len(self.calls(log)), 1)
+                (run_dir,) = set(self.runs.iterdir()) - existing
+                self.assertEqual((run_dir / "result.json").read_text(encoding="utf-8"), raw)
+                self.assertEqual(list((self.checkout / eval_live.LIVE / "results").glob("*.json")), [])
+
+    def test_snapshot_count_changed_before_host_launch(self):
+        log = self.fake_claude()
+        with mock.patch.object(eval_live, "count_runs", side_effect=(1, 0)):
+            code, out = self.main("run", "--force", "--case", "playbook-gate", root=self.checkout, temp=self.runs)
+        self.assertEqual(code, 1, out)
+        self.assertIn("run count changed while snapshotting", out)
+        self.assertEqual(self.calls(log), [])
 
     def test_options_pass_through_and_a_failed_eval_keeps_its_exit_code(self):
         log = self.fake_claude(exit_code=1)

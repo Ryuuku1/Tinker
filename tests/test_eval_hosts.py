@@ -890,6 +890,38 @@ class HostRunTests(TempCase):
             self.assertEqual(code, 1)
             self.assertIn(message, out)
 
+    def test_native_invalid_declared_counts_stop_before_snapshot_or_host_launch(self):
+        folder = write_case(self.tmp, "alpha", ["regression"])
+        path = folder / "case.yaml"
+        original = path.read_text(encoding="utf-8")
+        for value in ("0", "-1", "invalid", ""):
+            with self.subTest(value=value), mock.patch.object(shutil, "which", return_value="fake"), \
+                 mock.patch.object(eval_live, "snapshot") as snapshot, \
+                 mock.patch.object(eval_hosts, "host_command") as launch:
+                path.write_text(original + f"runs: {value}\n", encoding="utf-8")
+                code, out = self.main("run", "--host", "codex", root=self.tmp)
+                self.assertEqual(code, 1, out)
+                self.assertIn("positive integer", out)
+                snapshot.assert_not_called()
+                launch.assert_not_called()
+
+    def test_native_empty_snapshot_selection_cannot_return_success(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        case = ("alpha", {"name": "alpha", "graders": []})
+        real_which = shutil.which
+        with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+             mock.patch.object(eval_hosts, "selected", side_effect=([case], [])), \
+             mock.patch.object(eval_hosts, "user_setup", return_value={}), \
+             mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+             mock.patch.object(eval_hosts, "host_command") as launch:
+            code, out = self.main("run", "--host", "codex", root=checkout, temp=runs)
+        self.assertEqual(code, 1, out)
+        self.assertIn("No case matches --case/--tag in the measured snapshot", out)
+        launch.assert_not_called()
+        self.assertEqual(list((checkout / eval_live.LIVE / "results").glob("*.json")), [])
+
     def test_invalid_regex_and_overflow_weight_fail_before_host_launch(self):
         checkout, runs = self.tmp / "checkout", self.tmp / "runs"
         eval_live.snapshot(ROOT, checkout)

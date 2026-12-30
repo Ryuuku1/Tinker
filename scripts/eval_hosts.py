@@ -906,6 +906,8 @@ def run_host(args, root, temp, lv):
     cases = list(selected(lv, root, args))
     if not cases:
         raise lv.EvalError("No case matches --case/--tag.")
+    for _, case in cases:
+        lv.case_run_count(case, args.runs)
     needs_judge = any(g.get("type") == "llm" for _, case in cases for g in case["graders"])
     if needs_judge and not claude:
         raise lv.EvalError("claude is not on PATH, and the llm graders need it for the judge.")
@@ -917,6 +919,9 @@ def run_host(args, root, temp, lv):
     lv.snapshot(root, tree)
     measurement = lv.measured_snapshot(tree, source_commit)
     cases = list(selected(lv, tree, args))
+    if not cases:
+        raise lv.EvalError("No case matches --case/--tag in the measured snapshot.")
+    counts = {name: lv.case_run_count(case, args.runs) for name, case in cases}
     suite = lv.render_bundle(tree, run_dir / "home") / lv.BUNDLE_EVALS  # the scaffolds, LF and with root.txt
     bash = shutil.which("bash", path=env["PATH"])
     try:
@@ -927,7 +932,7 @@ def run_host(args, root, temp, lv):
            "suite": {"modelOverride": args.model or CODEX_MODEL, "judgeModel": args.judge_model,
                      "effort": args.effort or "provider-default"},
            **measurement, "userSetup": setup_fingerprint, "costUsd": 0, "cases": []}
-    total = sum(args.runs or case.get("runs") or 1 for _, case in cases)
+    total = sum(counts.values())
     print(f"Run folder: {run_dir} ({total} {host} runs, one at a time)", flush=True)
     if doc["userSetup"]:
         groups = {}
@@ -950,7 +955,7 @@ def run_host(args, root, temp, lv):
     runs_root.mkdir()
     for name, case in cases:
         prompt, runs = prompts[name], []
-        for index in range(args.runs or case.get("runs") or 1):
+        for index in range(counts[name]):
             if not stop:
                 try:
                     if [file_hashes(snapshot_files(path, skip=())) for path in (tree, suite)] != controls:
@@ -1009,7 +1014,9 @@ def run_host(args, root, temp, lv):
             print(f"{name} #{index + 1}: score {run['score']} in {round(seconds)}s"
                   + (f", ERROR {run['error']}" if run["error"] else "") + f" ({verdicts})", flush=True)
         doc["cases"].append({"name": name, "arms": {"with": runs}})
-    failed = bool(stop) or any(lv.run_error(r, native=True) for c in doc["cases"] for r in c["arms"]["with"])
+    failed = (bool(stop) or not doc["cases"]
+              or any(not c["arms"]["with"] or any(lv.run_error(r, native=True) for r in c["arms"]["with"])
+                     for c in doc["cases"]))
     doc["suiteExitStatus"] = int(failed)
     doc["judgeCostUsd"] = round(sum(r.get("judgeCostUsd") or 0 for c in doc["cases"] for r in c["arms"]["with"]), 4)
     result = run_dir / "result.json"
