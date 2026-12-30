@@ -123,11 +123,28 @@ Do not copy credentials into a worktree. Within a job a second writer in the sam
 working tree must wait; parallel writers need their own worktrees on disjoint files
 ([delegation](delegation.md)); no custom lock service. Recheck drift before applying results.
 Retain dirty or active worktrees; never force-remove them on task completion.
-A session started by another session (a side session) saves its work before its final
-message where removing its worktree cannot take it: a commit on its own branch when its
-brief asks for one, otherwise a patch (`git -C <checkout> add -A`, then
-`git -C <checkout> diff --cached --binary > <Tinker root>/.tinker/patches/<slug>.patch`)
-named in its report. It never pushes.
+A session started by another session (a side session) saves only its assigned work
+before its final message where removing its worktree cannot take it: an authorized
+commit on its own branch when its brief asks for one, otherwise a binary patch at
+a fresh, unused `<Tinker root>/.tinker/patches/<slug>.patch`, named in its report.
+Revalidate the recorded checkout identity and exact starting state; inspect the
+complete current inventory and actual changes, not just assigned path names.
+Use the [external workers](external-workers.md#run) repository-context controls
+and its [identity, inventory and diff-review safeguards](external-workers.md#before-accepting).
+Only in a dedicated checkout with a verified clean starting index and non-ignored
+working tree, unchanged starting HEAD, and every current change verified as
+task-owned within its assignment, may it use `git -C <checkout> add -A`. Recheck
+the complete staged diff before committing or exporting it against that starting
+commit. Verify any already authorized own-branch commit's exact assigned delta.
+
+With dirty or uncommitted carried-in starting state, or unowned current changes,
+preserve the actual index and inherited edits: no blanket staging or net HEAD
+patch that includes them, even on an assigned path with mixed ownership. Export
+only an independently verifiable, separable assigned delta from the recorded
+starting state without changing inherited state to construct it. On unexpected
+identity or HEAD drift, or if starting state, ownership or separation cannot be
+verified, retain the worktree and report its exact location and the blocked
+handoff instead. It never pushes.
 
 For explicitly requested multi-repository changes, identify every target and its
 allowed mutation scope. Work and verify per repository; record dependency order
