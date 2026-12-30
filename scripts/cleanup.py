@@ -8,7 +8,8 @@ It deletes only:
 - Claude session scratchpads (<temp>/claude/<project>/<session>) whose newest write is --claude-days (7) old. A script
   cannot ask the app which sessions are live, and a session parked on Friday is already four days idle on Monday;
 It skips links and Windows reparse points from each selected root down to managed entries and
-keeps locked folders as in use. Path and activity checks are not atomic with concurrent filesystem changes.
+keeps locked folders and any candidate containing the selected or executing Tinker checkout as in use.
+Path and activity checks are not atomic with concurrent filesystem changes.
 Destructive sweeps serialize on a stable local temp guard and native lock. It reports without deleting: graphify's
 .gfy-replace-bak-* rollback backups under <root>/.tinker/graphs (age cannot establish a completed swap), build output
 and tool copies under <root>/.tinker/evidence/<task>/
@@ -386,6 +387,61 @@ class Lock:
 
 
 
+def contains_checkout(candidate_paths, checkout_paths):
+    return any(checkout.is_relative_to(candidate) for candidate in candidate_paths for checkout in checkout_paths)
+
+
+def checkout_containment(root, path, expected):
+    """Reason to keep an idle candidate, or None when checkout containment could be excluded.
+    Resolve paths for comparisons only, never for deletion. The selected root may not exist."""
+    def aliases(value, missing_ok=False):
+        raw = Path(value)
+        lexical = Path(os.path.abspath(raw))
+        try:
+            physical = raw.resolve(strict=True)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+            physical = raw.resolve(strict=False)
+        return lexical, physical
+
+    def ancestor_ids(physical):
+        # On case-insensitive filesystems, resolved names can still have differing spellings.
+        # Compare actual identities too. A missing root tail is fine; an uncertain ancestor is not.
+        found = set()
+        for ancestor in (physical, *physical.parents):
+            try:
+                st = os.stat(ancestor)
+            except FileNotFoundError:
+                if found:
+                    raise
+                continue
+            identity = lock_identity(st)
+            if identity is None or not stat.S_ISDIR(st.st_mode):
+                raise ValueError("checkout ancestor has no verifiable directory identity")
+            found.add(identity)
+        if not found:
+            raise ValueError("no verifiable checkout ancestor")
+        return found
+
+    try:
+        candidate = aliases(path)
+        selected = aliases(root, missing_ok=True)
+        scripts = aliases(__file__, missing_ok=True)
+        executing = tuple(p.parent.parent for p in scripts)
+        if contains_checkout(candidate, (*selected, *executing)):
+            return "contains the selected or executing Tinker checkout"
+        st = os.lstat(candidate[1])
+        identity = lock_identity(st)
+        if linked(st) or identity is None or identity != lock_identity(expected):
+            raise ValueError("candidate identity could not be verified")
+        if identity in (ancestor_ids(selected[1]) | ancestor_ids(executing[1])):
+            return "contains the selected or executing Tinker checkout"
+    except (OSError, RuntimeError, ValueError):
+        return "checkout containment could not be verified"
+    return None
+
+
 def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
     now = time.time() if now is None else now
     result = {"removed": [], "in_use": [], "reported": [], "errors": [], "freed": 0}
@@ -430,6 +486,10 @@ def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
             if used is None:
                 continue
             shown = path.relative_to(base).as_posix()
+            keep = checkout_containment(root, path, before)
+            if keep:
+                result["in_use"].append(f"{kind} {shown}: {keep}")
+                continue
             after = managed_stat(boundary, path, expected)
             if after is None or observed(before) != observed(after) or after.st_mtime >= cutoff:
                 result["in_use"].append(f"{kind} {shown}: path or activity changed")
@@ -497,7 +557,7 @@ def main(argv=None):
     parser.add_argument("--tinker-days", type=int, default=3, help="idle days before a Tinker temp folder goes (3)")
     parser.add_argument("--claude-days", type=int, default=7, help="idle days before a Claude scratchpad goes (7, at least 2)")
     parser.add_argument("--temp", default=tempfile.gettempdir(), help="the temp folder (default: the system's)")
-    parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="the Tinker checkout")
+    parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="the Tinker checkout (kept)")
     parser.add_argument("--no-docker", action="store_true", help="skip the Docker report")
     args = parser.parse_args(argv)
     if args.tinker_days < 1 or args.claude_days < 2:

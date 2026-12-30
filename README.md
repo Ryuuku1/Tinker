@@ -315,7 +315,8 @@ Attended chats run it without a gate prompt; unattended scheduled runs deny it w
 temp folders after 3 days and Claude session scratchpads after 7 (a session parked on Friday
 is four days idle by Monday). It skips links and Windows reparse points from the selected
 roots down through managed entries, rechecks entries before deletion, and keeps locked
-folders. It never makes a shared or unverifiable file writable to retry deletion. The
+folders. An idle temp candidate containing either the selected or executing Tinker checkout
+is kept, even after the retention limit; uncertain checkout containment also keeps it. It never makes a shared or unverifiable file writable to retry deletion. The
 dedicated graph-cache scan only reports Graphify rollback backups: the backup's age
 cannot prove its swap completed, so even old backups are kept. Evidence build output and
 Docker space are also report-only. These checks are not atomic with concurrent filesystem

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -630,6 +630,152 @@ class MockedCleanupTests(unittest.TestCase):
                     self.assertEqual(cleanup.remove(path, base=parent), nlink == 1)
                     self.assertEqual(retry_unlink.call_count, int(nlink == 1))
                     self.assertEqual(chmod.call_count, int(nlink == 1))
+
+
+    def test_checkout_containment_keeps_only_overlapping_or_unverifiable_candidates(self):
+        base = Path("C:/tinker-synthetic") if os.name == "nt" else Path("/tinker-synthetic")
+        temp = base / "temp"
+        candidate = temp / "tinker_eval_parked"
+        checkout = base / "checkout"
+        script = checkout / "scripts" / "cleanup.py"
+        physical_candidate = base / "physical-temp" / candidate.name
+        root_link = base / "root-link"
+        candidate_link = physical_candidate / "root-link"
+        physical_root = base / "other-alias" / "tinker"
+        relative_root = Path("synthetic-relative")
+        missing = base / "missing" / "checkout"
+        old = 1
+        now = 10 * DAY
+        expected = self.info(ino=2, mode=stat.S_IFDIR | stat.S_IREAD, mtime=old)
+        cases = (
+            ("selected equal", candidate, script, {}, (), (), None, False, True),
+            ("selected descendant", candidate / "tinker", script, {}, (), (), None, False, True),
+            ("executing descendant", checkout, candidate / "tinker/scripts/cleanup.py", {}, (), (), None, False, True),
+            ("disjoint", checkout, script, {}, (), (), None, False, False),
+            ("checkout contains temp", base, script, {}, (), (), None, False, False),
+            ("relative resolved root", relative_root, script, {relative_root: candidate / "tinker"},
+             (), (), None, False, True),
+            ("selected root symlink", root_link, script, {root_link: candidate / "tinker"},
+             (), (), None, False, True),
+            ("selected lexical root link", candidate / "root-link", script, {candidate / "root-link": checkout},
+             (), (), None, False, True),
+            ("aliased candidate contains root link", candidate_link, script,
+             {candidate: physical_candidate, candidate_link: checkout}, (), (), None, False, True),
+            ("executing script symlink", checkout, script, {script: candidate / "tinker/scripts/cleanup.py"},
+             (), (), None, False, True),
+            ("ancestor identity alias", physical_root, script, {}, (), (), physical_root.parent, False, True),
+            ("missing disjoint checkout", missing, script, {}, (), (missing, missing.parent), None, False, False),
+            ("missing contained checkout", candidate / "missing", script, {}, (), (candidate / "missing",),
+             None, False, True),
+            ("unresolvable checkout", checkout, script, {}, (checkout,), (), None, False, True),
+            ("symlink loop", root_link, script, {}, (root_link,), (), None, False, True),
+            ("unresolvable candidate", checkout, script, {}, (candidate,), (), None, False, True),
+            ("unresolvable executing script", checkout, script, {}, (script,), (), None, False, True),
+            ("candidate identity drift", checkout, script, {}, (), (), None, True, True),
+            ("unknown ancestor identity", checkout, script, {}, (), (), None, False, True),
+        )
+        for label, root, executing, aliases, errors, absent, identity_alias, drift, keep in cases:
+            with self.subTest(case=label):
+                selected = aliases.get(root, root)
+                executable = aliases.get(executing, executing)
+                physical = aliases.get(candidate, candidate)
+                directories = set()
+                for path in (selected, executable.parent.parent, physical, temp):
+                    directories.update((path, *path.parents))
+                identities = {p: self.info(ino=i + 10, mode=stat.S_IFDIR | stat.S_IREAD)
+                              for i, p in enumerate(sorted(directories))}
+                identities[physical] = self.info(ino=3 if drift else 2, mode=expected.st_mode)
+                if identity_alias is not None:
+                    identities[identity_alias] = expected
+                if label == "unknown ancestor identity":
+                    identities[checkout] = self.info(ino=0, mode=stat.S_IFDIR | stat.S_IREAD)
+
+                def resolve(path, strict=False):
+                    if path in errors:
+                        if label == "symlink loop":
+                            raise RuntimeError("fixture symlink loop")
+                        raise PermissionError("fixture cannot resolve")
+                    if path in absent and strict:
+                        raise FileNotFoundError(str(path))
+                    return aliases.get(path, path)
+
+                def stat_path(path):
+                    path = Path(path)
+                    if path in absent or path not in identities:
+                        raise FileNotFoundError(str(path))
+                    return identities[path]
+
+                def managed(boundary, path, kind=None):
+                    return identities[temp] if path == temp else expected if path == candidate else None
+
+                with mock.patch.object(cleanup, "__file__", str(executing)), \
+                     mock.patch.object(Path, "resolve", resolve), \
+                     mock.patch.object(Path, "iterdir", return_value=[candidate]), \
+                     mock.patch.object(cleanup, "managed_stat", side_effect=managed), \
+                     mock.patch.object(cleanup, "activity", return_value=(old, expected.st_size)), \
+                     mock.patch.object(cleanup.os, "stat", side_effect=stat_path), \
+                     mock.patch.object(cleanup.os, "lstat", side_effect=stat_path), \
+                     mock.patch.object(cleanup, "remove", return_value=True) as remove:
+                    preview = cleanup.sweep(root, temp, 3, 7, True, docker=False, now=now)
+                    remove.assert_not_called()
+                    applied = cleanup.sweep(root, temp, 3, 7, False, docker=False, now=now)
+                    self.assertEqual(preview, applied)
+                    if keep:
+                        self.assertEqual(applied["removed"], [])
+                        self.assertEqual(applied["freed"], 0)
+                        self.assertEqual(len(applied["in_use"]), 1)
+                        self.assertIn("checkout", applied["in_use"][0])
+                        remove.assert_not_called()
+                    else:
+                        self.assertEqual(len(applied["removed"]), 1)
+                        self.assertEqual(applied["freed"], expected.st_size)
+                        self.assertEqual(applied["in_use"], [])
+                        remove.assert_called_once_with(candidate, base=temp)
+
+    def test_default_cli_keeps_its_own_stale_evaluation_checkout(self):
+        temp = (Path("C:/tinker-synthetic") if os.name == "nt" else Path("/tinker-synthetic")) / "temp"
+        candidate = temp / "tinker_eval_parked"
+        root = candidate / "tinker"
+        script = root / "scripts" / "cleanup.py"
+        now = 10 * DAY
+        expected = self.info(ino=2, mode=stat.S_IFDIR | stat.S_IREAD, mtime=1)
+        lock = mock.MagicMock()
+        lock.__enter__.return_value = SimpleNamespace(held=True, advisory=False, error=None)
+
+        def managed(boundary, path, kind=None):
+            path = Path(path)
+            return expected if path in {temp, candidate} else None
+
+        with mock.patch.object(cleanup, "__file__", str(script)), \
+             mock.patch.object(Path, "resolve", lambda path, strict=False: path), \
+             mock.patch.object(Path, "iterdir", return_value=[candidate]), \
+             mock.patch.object(cleanup.tempfile, "gettempdir", return_value=str(temp)), \
+             mock.patch.object(cleanup.time, "time", return_value=now), \
+             mock.patch.object(cleanup, "Lock", return_value=lock), \
+             mock.patch.object(cleanup, "managed_stat", side_effect=managed), \
+             mock.patch.object(cleanup, "activity", return_value=(1, expected.st_size)), \
+             mock.patch.object(cleanup.os, "stat", side_effect=FileNotFoundError("synthetic paths only")), \
+             mock.patch.object(cleanup.os, "lstat", side_effect=FileNotFoundError("synthetic paths only")), \
+             mock.patch.object(cleanup, "remove", return_value=True) as remove:
+            for args in (["--dry-run", "--no-docker"], ["--no-docker"]):
+                with self.subTest(args=args):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        code = cleanup.main(args)
+                    self.assertEqual(code, 0)
+                    self.assertIn(str(root), output.getvalue())
+                    self.assertIn("contains the selected or executing Tinker checkout", output.getvalue())
+                    self.assertIn("remove: nothing" if "--dry-run" in args else "Removed: nothing",
+                                  output.getvalue())
+            remove.assert_not_called()
+
+    def test_windows_path_containment_is_case_aware_and_directional(self):
+        candidate = PureWindowsPath("C:/Temp/TINKER_EVAL_PARKED")
+        root = PureWindowsPath("c:/temp/tinker_eval_parked/tinker")
+        self.assertTrue(cleanup.contains_checkout((candidate,), (root,)))
+        self.assertTrue(cleanup.contains_checkout((candidate,), (PureWindowsPath(str(candidate).lower()),)))
+        self.assertFalse(cleanup.contains_checkout((root,), (candidate,)))
+        self.assertFalse(cleanup.contains_checkout((candidate,), (PureWindowsPath("D:/Temp/TINKER_EVAL_PARKED"),)))
 
 
 if __name__ == "__main__":
