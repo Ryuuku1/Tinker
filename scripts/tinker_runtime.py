@@ -1814,7 +1814,7 @@ def event_session_start(host, payload, out):
             except OSError:
                 pass
         save_session(host, call["session"], record, context_injected=True, state="working", cwd=call["cwd"],
-                     last_action="model call")
+                     antigravity_invocation=os.urandom(8).hex(), last_action="model call")
         # Injected messages are transient here, so the small dynamic block goes out with every model call.
         return out.context("PreInvocation", session_context(host, call))
     inject = not record.get("context_injected") or call["source"] in ("clear", "compact")
@@ -1842,14 +1842,46 @@ def event_prompt_submit(host, payload, out):
     return out.context("UserPromptSubmit", "\n\n".join(p for p in parts if p))
 
 
+AGY_TERMINATIONS = {
+    "NO_TOOL_CALL", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED",
+    "ERROR", "USER_CANCELED", "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE",
+}
+
+
+def save_antigravity_stop(call, record, payload):
+    """Native Stop has no assistant message or unique turn id; count the most recent PreInvocation once."""
+    invocation = record.get("antigravity_invocation")
+    if not isinstance(invocation, str) or not re.fullmatch(r"[0-9a-f]{16}", invocation):
+        return  # the hook must first have seen this session invoke the model
+    reason = payload.get("terminationReason")
+    if not isinstance(reason, str) or reason not in AGY_TERMINATIONS:
+        reason = "unknown"
+    run = {"app": call["host"], "session": call["session"], "cwd": call["cwd"], "ended": time.time(),
+           "outcome": f"Antigravity reported a fully idle stop ({reason}); no assistant message supplied."}
+    folder = state_dir() / "state" / "runs"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{session_key(call['host'], call['session'])}-agy-{invocation}.json"
+    try:
+        # Exclusive creation prevents a duplicate Stop from refreshing the routine's timestamp.
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(run, handle, indent=2)
+
+
 def event_stop(host, payload, out):
     call = normalize_call(host, payload)
     if call["stop_hook_active"] or not call["session"]:
         return out.noop()
+    if host == "antigravity" and "fullyIdle" in payload and payload["fullyIdle"] is not True:
+        return out.noop()  # background work has not ended; don't claim a completion
     record, restricted = session_state(host, call["session"])
     state = "blocked" if record.get("state") == "blocked" else "waiting"
     save_session(host, call["session"], record, state=state, last_action="turn ended")
-    if restricted and call["last_message"]:
+    if restricted and host == "antigravity" and payload.get("fullyIdle") is True:
+        save_antigravity_stop(call, record, payload)
+    elif restricted and call["last_message"]:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         write_json(state_dir() / "state" / "runs" / f"{session_key(host, call['session'])}-{stamp}.json",
                    {"app": host, "session": call["session"], "cwd": call["cwd"], "ended": time.time(),
@@ -2120,8 +2152,9 @@ def schedule_plan(role, repo, cron, task, app):
               "This run is unattended: consequential commands are denied; never commit, push, publish or change remote items.\n"
               "Prefer file read, search and write tools: a command or fetch that needs an approval nobody can give "
               "stalls the run.\n"
-              "End with a final message stating what you checked, the findings with evidence, and anything that needs the user; "
-              "Tinker stores it as this run's outcome for `status`.")
+              "End with a final message stating what you checked, the findings with evidence, and anything that needs the user. "
+              + ("Antigravity's native Stop hook reports termination, but does not send that message to Tinker's `status`."
+                 if app == "antigravity" else "Tinker stores that message as the run's outcome for `status`."))
     plan = {"task_id": f"tinker-{role}-{slug}", "app": app, "role": role, "agent": agent, "cron": cron.strip(),
             "rrule": rrule if app == "codex" else None, "description": f"Tinker {role}: {task}"[:200], "prompt": prompt}
     if app == "antigravity":

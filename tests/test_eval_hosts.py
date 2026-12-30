@@ -13,6 +13,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -972,6 +973,25 @@ class HostRunTests(TempCase):
                     self.assertTrue((folder / "workspace.json").exists())
                 path.unlink()
 
+    def test_native_timeout_stops_remaining_host_runs(self):
+        checkout, runs = self.tmp / "checkout", self.tmp / "runs"
+        eval_live.snapshot(ROOT, checkout)
+        git(checkout, "init", "-q")
+        real_which = shutil.which
+        fake = "import time; time.sleep(30)"
+        with mock.patch.object(shutil, "which", side_effect=lambda exe, **kw: PYTHON if exe == "codex" else real_which(exe, **kw)), \
+             mock.patch.object(eval_hosts, "host_command", return_value=([PYTHON, "-c", fake], None)) as launch, \
+             mock.patch.object(eval_hosts, "version", return_value="fake-test-host"), \
+             mock.patch.object(eval_hosts, "user_setup", return_value={}):
+            code, out = self.main("run", "--host", "codex", "--case", "triage-small-task", "--runs", "2", "--timeout", "1", root=checkout, temp=runs)
+        self.assertEqual(code, 1, out)
+        launch.assert_called_once()
+        (path,) = (checkout / eval_live.LIVE / "results").glob("*.json")
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        first, second = doc["cases"][0]["arms"]["with"]
+        self.assertTrue(first["timedOut"])
+        self.assertIn("not run: native run timed out", second["error"])
+
     def test_invalid_native_evidence_stops_remaining_host_runs(self):
         checkout, runs = self.tmp / "checkout", self.tmp / "runs"
         eval_live.snapshot(ROOT, checkout)
@@ -1121,6 +1141,43 @@ class NativeProcessTests(TempCase):
                 self.assertEqual((run["score"], run["error"], run["exitStatus"], run["judgeCostUsd"]),
                                  (1.0, None, 0, 0.1))
                 judge.assert_called_once()
+
+    def test_cancellation_does_not_signal_pid_of_already_reaped_leader(self):
+        proc = mock.Mock(pid=1234, returncode=0)
+        with mock.patch.object(eval_hosts.subprocess, "run") as taskkill, \
+             mock.patch.object(eval_hosts.os, "killpg", create=True) as killpg:
+            eval_hosts.terminate_native(proc)
+        taskkill.assert_not_called()
+        killpg.assert_not_called()
+        proc.wait.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_native_timeout_terminates_same_group_descendants(self):
+        folder = self.tmp / "group-timeout"
+        folder.mkdir()
+        worker = ("import pathlib, subprocess, sys, time; "
+                  "level = sys.argv[1]; print(level+' ready', flush=True); "
+                  "child = subprocess.Popen([sys.executable, '-c', sys.argv[2], 'grandchild', sys.argv[2]]) if level == 'child' else None; "
+                  "deadline = time.monotonic()+8; "
+                  "exec('while not pathlib.Path(\"release\").exists() and time.monotonic()<deadline: time.sleep(.025)'); "
+                  "print(level+' post', flush=True)")
+        host = ("import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', sys.argv[1], 'child', sys.argv[1]]); "
+                "time.sleep(30)")
+        _, timed_out = eval_hosts.run_once([PYTHON, "-c", host, worker], None, folder, folder, 2)
+        self.assertTrue(timed_out)
+        receipt = json.loads((folder / "process.json").read_text(encoding="utf-8"))
+        self.assertTrue(receipt["timedOut"])
+        self.assertNotEqual(receipt["exitStatus"], 0)
+        events = folder / "events.jsonl"
+        try:
+            self.assertIn("child ready", events.read_text(encoding="utf-8"))
+            self.assertIn("grandchild ready", events.read_text(encoding="utf-8"))
+        finally:
+            (folder / "release").touch()
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            self.assertNotIn(" post", events.read_text(encoding="utf-8"))
+            time.sleep(.05)
 
     def test_timeout_remains_invalid_even_after_success_marker(self):
         with mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:

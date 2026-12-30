@@ -1018,12 +1018,16 @@ class Installer:
     # ---- third-party skills
     def skills(self, apps):
         """Install the pinned design and engineering skills for these apps at user level with their own CLIs, without telemetry."""
+        ran = True
         for source, skill in SKILL_SOURCES:
-            self.cli("design", "npx", ["--yes", SKILLS_CLI, "add", source, "--global", "--skill", skill, "--yes",
-                                       "--agent", *(SKILL_AGENTS[a] for a in apps)], env=NO_TELEMETRY, timeout=600)
-        self.cli("design", "npx", ["--yes", IMPECCABLE_CLI, "install", "--global", "--no-hooks", "--yes",
-                                   "--providers=" + ",".join(IMPECCABLE_PROVIDERS[a] for a in apps)],
-                 env=NO_TELEMETRY, timeout=600)
+            ran = self.cli("design", "npx", ["--yes", SKILLS_CLI, "add", source, "--global", "--skill", skill, "--yes",
+                                             "--agent", *(SKILL_AGENTS[a] for a in apps)], env=NO_TELEMETRY,
+                           timeout=600) and ran
+        ran = self.cli("design", "npx", ["--yes", IMPECCABLE_CLI, "install", "--global", "--no-hooks", "--yes",
+                                         "--providers=" + ",".join(IMPECCABLE_PROVIDERS[a] for a in apps)],
+                       env=NO_TELEMETRY, timeout=600) and ran
+        if not self.dry and not ran and not self.failed:
+            self.step("design", "Failed", "required skill installer commands did not run; packages were not enrolled")
         if not self.failed and not self.dry:
             if self.apps and not self.unreadable:
                 tinker_update.enroll(self.state, self.root, apps)

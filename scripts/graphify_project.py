@@ -50,18 +50,24 @@ def _run(args, cwd, *, env=None):
     return result.stdout.strip()
 
 
-def _git(path, *args):
-    return _run(["git", "-C", str(path), *args], path)
-
-
-def _probe_git(path, *args, allow_prefix=False):
-    """Bound a fixed metadata-only Git call, with neither locks nor Git transport."""
-    # Do not let an inherited GIT_DIR, config override or object directory select
-    # a different repository from the explicit checkout.
+def _repository_env():
+    # Do not let inherited repository, index, config or object-store overrides
+    # redirect a graph operation away from its explicit checkout.
     env = {key: value for key, value in os.environ.items() if key.upper() not in REPOSITORY_ENV
            and not key.upper().startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
     env.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1",
                GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+def _git(path, *args):
+    return _run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(path), *args],
+                path, env=_repository_env())
+
+
+def _probe_git(path, *args, allow_prefix=False):
+    """Bound a fixed metadata-only Git call, with neither locks nor Git transport."""
+    env = _repository_env()
     command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(path), *args]
     with subprocess.Popen(command, cwd=path, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
@@ -139,26 +145,37 @@ def _worktrees(source, *, git=_git):
     return entries
 
 
-def resolve_worktree(project, *, worktree_path=None, ticket=None, git=_git, verify_identity=False):
+def resolve_worktree(project, *, worktree_path=None, ticket=None, git=_git, verify_identity=True):
     """Return (primary, selected linked worktree or None) from Git's registration."""
     source = _repository_root(project, git=git, verify_identity=verify_identity)
     entries = _worktrees(source, git=git)
     primary = Path(entries[0]["worktree"]).resolve(strict=True)
+    if verify_identity and (not _same_path(primary, _repository_root(primary, git=git, verify_identity=True))
+                            or not _same_path(git(source, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                                              git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"))):
+        raise ValueError("Primary worktree Git directory does not belong to the requested checkout")
     registered = [(Path(entry["worktree"]).resolve(strict=True), entry.get("branch", ""))
                   for entry in entries[1:] if "prunable" not in entry and Path(entry["worktree"]).is_dir()]
+    def verified_selection(wanted):
+        if verify_identity and (not _same_path(wanted, _repository_root(wanted, git=git, verify_identity=True))
+                                or not _same_path(git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+                                                  git(wanted, "rev-parse", "--path-format=absolute", "--git-common-dir"))):
+            raise ValueError("Worktree Git directory does not belong to the selected primary checkout")
+        return primary, wanted
+
     if worktree_path is not None:
         wanted = _repository_root(worktree_path, git=git, verify_identity=verify_identity)
         matches = [path for path, _ in registered if _same_path(path, wanted)]
         if len(matches) != 1:
             raise ValueError(f"{worktree_path} is not a registered linked worktree of {primary}")
-        return primary, matches[0]
+        return verified_selection(matches[0])
     if ticket is not None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", ticket):
             raise ValueError("Ticket must contain only letters, digits, '.', '_' or '-'")
         pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(ticket) + r"(?![A-Za-z0-9])", re.I)
         matches = [path for path, branch in registered if pattern.search(path.name) or pattern.search(branch)]
         if len(matches) == 1:
-            return primary, matches[0]
+            return verified_selection(matches[0])
         if not matches:
             raise ValueError(f"No worktree matches ticket '{ticket}' in {primary}; pass --worktree-path")
         raise ValueError(f"{len(matches)} worktrees match ticket '{ticket}' in {primary}; pass --worktree-path")
@@ -184,7 +201,7 @@ def _baseline_branch(primary, explicit, *, git=_git):
 def _state(path):
     branch = subprocess.run(
         ["git", "-C", str(path), "symbolic-ref", "--quiet", "--short", "HEAD"],
-        cwd=path, capture_output=True, text=True, errors="replace", check=False,
+        cwd=path, env=_repository_env(), capture_output=True, text=True, errors="replace", check=False,
     )
     if branch.returncode not in (0, 1):
         raise RuntimeError(f"Cannot read Git branch for {path}: {branch.stderr.strip()}")
@@ -413,9 +430,6 @@ def recommend_graph(project, package_root=PACKAGE_ROOT, *, worktree_path=None, t
                                          git=_probe_text, verify_identity=True)
     if not _same_path(project, primary):
         raise ValueError("Recommendation needs the explicitly scoped primary checkout")
-    if selected and not _same_path(_probe_text(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-                                   _probe_text(selected, "rev-parse", "--path-format=absolute", "--git-common-dir")):
-        raise ValueError("Worktree Git directory does not belong to the selected primary checkout")
     source = selected or primary
     branch = _baseline_branch(primary, baseline_branch, git=_probe_text)
     if _probe_text(primary, "rev-parse", "--abbrev-ref", "HEAD") != branch:
@@ -440,7 +454,7 @@ def recommend_graph(project, package_root=PACKAGE_ROOT, *, worktree_path=None, t
 
 
 def _graphify(args, source, graph_dir, graphify_bin):
-    env = os.environ.copy()
+    env = _repository_env()
     # This helper's approved workflow is local code-only. Do not let a caller's
     # configured backend opt it into semantic extraction, label fallback or query logs.
     env.update(GRAPHIFY_OUT=str(graph_dir), GRAPHIFY_BACKEND="none", GRAPHIFY_QUERY_LOG_DISABLE="1")
@@ -456,7 +470,7 @@ def _head_snapshot(source, head):
     hooks = root / "hooks"
     hooks.mkdir()
     snapshot = root / os.urandom(16).hex()
-    env = os.environ.copy()
+    env = _repository_env()
     env["GIT_LFS_SKIP_SMUDGE"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     registered = False

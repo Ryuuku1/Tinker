@@ -6,7 +6,8 @@
 
 Fetches origin with every prompt off, so an unattended run fails instead of waiting for a password. Then fast-forwards
 the default branch (origin/HEAD, else main or master) only when the checkout is on it, its tracked files are clean and
-it has no commits of its own. It refuses hidden index flags or unverified populated submodules; the native fast-forward
+it has no commits of its own; those requirements also apply to reinstalls with nothing to pull. It refuses hidden index
+flags, untracked charter inputs and unverified populated submodules before a fast-forward. The native fast-forward
 refuses ignored/untracked collisions. It never stashes, switches, resets or makes a merge commit.
 Then it re-runs the freshly pulled installer for each installation made from this checkout (a home ~/.tinker or
 ~/.tinker-NAME whose config.json names it as root) when the pull moved HEAD or an app there is stale, with the apps,
@@ -22,7 +23,6 @@ print the crontab line to add instead. Standard library only.
 import argparse
 import datetime
 import hashlib
-import html
 import json
 import os
 from pathlib import Path
@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,8 +111,9 @@ def installations(home, root):
             continue
         cfg = tinker_runtime.read_json(folder / "config.json")
         if isinstance(cfg, dict) and cfg.get("root") and same_path(cfg["root"], root):
-            apps = [h for h in tinker_runtime.HOSTS if h in (cfg.get("hosts") or {})] or \
-                   [h for h in tinker_runtime.HOSTS if h in records["apps"]]
+            # apps.json owns membership; config host digests can be stale after
+            # an uninstall or absent for an app rendered but not activated.
+            apps = [h for h in tinker_runtime.HOSTS if isinstance(records["apps"].get(h), dict)]
             found.append({"instance": instance, "folder": folder, "config": cfg, "apps": apps})
     return found
 
@@ -339,24 +341,34 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
         on = f"branch {branch}" if branch else "a detached HEAD"
         return stop("blocked", f"not updated: the checkout is on {on}, not {default}; switch to {default} and run it "
                                "again", facts)
+    if ahead:
+        return stop("blocked", f"not updated: {default} has {plural(ahead, 'local commit')} that origin/{default} "
+                               "lacks; push or rebase them first", facts)
+    # A reinstall reads from the working tree even when there is nothing to pull.
+    if not tinker_reload.visible_index(root):
+        return stop("blocked", "not updated: hidden index flags or unavailable index evidence", facts)
+    status_ok, dirty, _ = git(root, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+                              "--porcelain", "--untracked-files=no", "--ignore-submodules=none", env=env)
+    if not status_ok:
+        return stop("blocked", "not updated: could not verify tracked files", facts)
+    if dirty:
+        return stop("blocked", f"not updated: {plural(len(dirty), 'tracked file')} with uncommitted changes; "
+                               "commit or stash them first", facts)
+    # The installer globs charter Markdown rather than reading a Git tree.
+    # An ignored draft outside its inputs is fine; one it would copy is not.
+    tracked = tinker_reload.git_path_set(root, "ls-files", "--cached", "-z", "--")
+    if tracked is None:
+        return stop("blocked", "not updated: could not verify installer charter inputs", facts)
+    for path in tinker_runtime.charter_files(root):
+        name = path.relative_to(root).as_posix()
+        if os.fsencode(name) not in tracked:
+            return stop("blocked", f"not updated: untracked installer input: {tinker_runtime.one_line(name)}", facts)
+    if behind and not tinker_reload.visible_gitlinks(root):
+        return stop("blocked", "not updated: populated submodule contains local or unverified files", facts)
+    if (not tinker_reload.still_checkout(root, common, default, before_oid)
+            or first(root, "rev-parse", "--verify", "--quiet", base, env=env) != remote):
+        return stop("blocked", "not updated: checkout or fetched commit changed during review", facts)
     if behind:
-        if ahead:
-            return stop("blocked", f"not updated: {default} has {plural(ahead, 'local commit')} that origin/{default} "
-                                   "lacks; push or rebase them first", facts)
-        if not tinker_reload.visible_index(root):
-            return stop("blocked", "not updated: hidden index flags or unavailable index evidence", facts)
-        status_ok, dirty, _ = git(root, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
-                                  "--porcelain", "--untracked-files=no", "--ignore-submodules=none", env=env)
-        if not status_ok:
-            return stop("blocked", "not updated: could not verify tracked files", facts)
-        if dirty:
-            return stop("blocked", f"not updated: {plural(len(dirty), 'tracked file')} with uncommitted changes; "
-                                   "commit or stash them first", facts)
-        if not tinker_reload.visible_gitlinks(root):
-            return stop("blocked", "not updated: populated submodule contains local or unverified files", facts)
-        if (not tinker_reload.still_checkout(root, common, default, before_oid)
-                or first(root, "rev-parse", "--verify", "--quiet", base, env=env) != remote):
-            return stop("blocked", "not updated: checkout or fetched commit changed during review", facts)
         if dry_run:
             say(f"  would fast-forward {default} from {before} to origin/{default} ({plural(behind, 'commit')}) "
                 "if Git confirms no file collisions")
@@ -494,9 +506,25 @@ def existing_task(name, root):
     ok, text = schtasks("/Query", "/TN", name, "/XML")
     if not ok:
         return None
-    script = os.path.normcase(str(Path(root) / "scripts" / "update.py"))
-    actions = re.findall(r"<Arguments>(.*?)</Arguments>", text, re.S)
-    return any(script in os.path.normcase(html.unescape(arguments)) for arguments in actions)
+    expected_program, expected_arguments = check_command(root)
+    try:
+        task = ET.fromstring(text.lstrip("\ufeff \r\n\t"))
+    except ET.ParseError:
+        return False
+    groups = task.findall("{*}Actions")
+    actions = list(groups[0]) if len(groups) == 1 else []
+    if len(actions) != 1 or actions[0].tag.rsplit("}", 1)[-1] != "Exec":
+        return False
+    action = actions[0]
+    # Match the entire generated action, not merely a script path appearing in
+    # arbitrary arguments; refuse unfamiliar/changed legacy tasks for manual review.
+    fields = ("Command", "Arguments", "WorkingDirectory")
+    if len(list(action)) != len(fields) or any(len(action.findall("{*}" + field)) != 1 for field in fields):
+        return False
+    observed = [action.findtext("{*}" + field) or "" for field in fields]
+    expected = [expected_program, expected_arguments, str(root)]
+    return all(os.path.normcase(actual) == os.path.normcase(wanted)
+               for actual, wanted in zip(observed, expected))
 
 
 def cron_line(root, python=None):
@@ -520,8 +548,8 @@ def schedule(root, every_hours=24, remove=False, dry_run=False, name=None, say=p
         return 1
     if remove:
         if ours is None:
-            say(f"update check: no scheduled task {name}")
-            return 0
+            say(f"update check: could not verify scheduled task {name}; nothing removed")
+            return 1
         if dry_run:
             say(f"update check: would remove scheduled task {name}")
             return 0
@@ -539,7 +567,7 @@ def schedule(root, every_hours=24, remove=False, dry_run=False, name=None, say=p
     path = Path(folder) / "task.xml"
     try:
         path.write_text(xml, encoding="utf-16")
-        ok, text = schtasks("/Create", "/TN", name, "/XML", str(path), "/F")
+        ok, text = schtasks("/Create", "/TN", name, "/XML", str(path), *(["/F"] if ours else []))
     finally:
         path.unlink(missing_ok=True)
         os.rmdir(folder)

@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -840,6 +841,24 @@ def host_command(host, exe, args, work, prompt, folder):
             "--log-file", str(folder / "agy.log")], None
 
 
+def terminate_native(proc):
+    """Best effort cancellation of the native host and its ordinary children."""
+    # Python's communicate()/wait() may reap a leader while handling Ctrl-C.
+    # Its numeric PID could then be recycled; never signal it or its old group.
+    if proc.returncode is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    else:
+        # The host owns the isolated process group whose id is its unreaped PID.
+        # Do not poll/wait on the leader before signaling the group.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.wait()
+
+
 def run_once(command, stdin, cwd, folder, timeout):
     """Keep the host output and native process status beside each other; return (seconds, timed out)."""
     start = time.monotonic()
@@ -849,17 +868,17 @@ def run_once(command, stdin, cwd, folder, timeout):
             open(folder / "stderr.txt", "x", encoding="utf-8") as err, \
             open(folder / "process.json", "x", encoding="utf-8") as receipt:
         proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                                stdout=out, stderr=err, text=True, encoding="utf-8", errors="replace")
+                                stdout=out, stderr=err, text=True, encoding="utf-8", errors="replace",
+                                start_new_session=os.name != "nt")
         try:
             proc.communicate(stdin, timeout=timeout)
             timed_out = False
         except subprocess.TimeoutExpired:
-            if os.name == "nt":  # the host's own child processes too
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-            else:
-                proc.kill()
-            proc.wait()
+            terminate_native(proc)
             timed_out = True
+        except KeyboardInterrupt:
+            terminate_native(proc)
+            raise
         evidence = {"exitStatus": proc.returncode, "timedOut": timed_out, "timeoutSeconds": timeout}
         receipt.write(json.dumps(evidence) + "\n")
     return time.monotonic() - start, timed_out
@@ -977,7 +996,9 @@ def run_host(args, root, temp, lv):
                 run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True,
                                 require_workspace_evidence=True, evidence_error=str(error))
             run["durationMs"] = round(seconds * 1000)
-            if run["error"] and USAGE_LIMIT.search(run["error"]):
+            if run.get("timedOut") is True:
+                stop = "native run timed out; detached descendants may still be running"
+            elif run["error"] and USAGE_LIMIT.search(run["error"]):
                 stop = f"{host} reported a usage limit ({run['error'][:200]})"
             elif run["error"] and run["error"].startswith("invalid run evidence:"):
                 # A malformed or unsafe receipt can also conceal a host quota failure. Do not spend more calls.

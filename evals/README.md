@@ -224,8 +224,11 @@ charter's `AGENTS.md` and `.agents/`. The full Codex command is
 `--model gemini-4-hydrogen-xhigh --effort xhigh` (Gemini 4 Hydrogen, XHigh). It omits
 `--disable-slash-commands`, which per the CLI's help also turns off skill expansion
 for every case. So front-door-question's `/tinker:tinker` may expand the installed
-plugin rather than the snapshot's skill (not verified). `--timeout` (900 s) kills a run
-and its children.
+plugin rather than the snapshot's skill (not verified). On `--timeout` (900 s) or
+terminal interruption, POSIX kills the run's own process group and Windows requests
+tree termination. Detached descendants, an already-reaped leader and forced
+launcher death are not covered by this best-effort cleanup; after any native
+timeout, remaining calls are not run.
 
 Each run keeps these files in `<temp>/tinker_eval_<runId>/runs/<case>-<n>/`: the
 prompt, the raw event stream, `stderr.txt`, the answer, the workspace,

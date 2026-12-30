@@ -931,6 +931,65 @@ class LifecycleTests(Fixture):
         self.assertEqual(len(runs), 1)
         self.assertEqual(json.loads(runs[0].read_text(encoding="utf-8"))["outcome"], "Found 2 issues.")
 
+    def agy_run(self, session, scheduled=True):
+        transcript = self.tmp / f"{session}.jsonl"
+        prompt = MARKER + " reviewer: x" if scheduled else "Review one example"
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": prompt}) + "\n", encoding="utf-8")
+        payload = {"conversationId": session, "cwd": str(self.repo), "workspacePaths": [str(self.repo)],
+                   "transcriptPath": str(transcript), "artifactDirectoryPath": str(self.tmp),
+                   "modelName": "gemini-3.6-flash-medium"}
+        invocation = dict(payload, hookEventName="PreInvocation", invocationNum=1, initialNumSteps=1)
+        self.assertEqual(self.hook("session-start", "antigravity", invocation)[0], 0)
+        return invocation, dict(payload, hookEventName="Stop", executionNum=0, terminationReason="NO_TOOL_CALL",
+                                error="", fullyIdle=True, continuationActive=False)
+
+    def test_antigravity_watch_counts_only_fully_idle_completed_stop_once(self):
+        invocation, stop = self.agy_run("a-stops")
+        runs = self.home / ".tinker" / "state" / "runs"
+        self.tb.write_json(self.home / ".tinker" / "routines.json",
+                           {"review": {"app": "antigravity", "cwd": str(self.repo), "hours": 48}})
+        self.assertEqual(self.hook("stop", "antigravity", dict(stop, fullyIdle=False)), (0, "{}", ""))
+        self.assertEqual(self.session("antigravity", "a-stops")["state"], "working")
+        self.assertIn("Routine review: no recorded run", self.tb.status_text())
+        self.assertEqual(self.hook("stop", "antigravity", stop), (0, "{}", ""))
+        self.assertEqual(self.session("antigravity", "a-stops")["state"], "waiting")
+        paths = list(runs.glob("*.json"))
+        self.assertEqual(len(paths), 1)
+        record = paths[0].read_bytes()
+        self.assertIn("NO_TOOL_CALL", json.loads(record)["outcome"])
+        self.assertIn("Routine review: current", self.tb.status_text())
+        self.assertEqual(self.hook("stop", "antigravity", stop), (0, "{}", ""))
+        self.assertEqual(list(runs.glob("*.json")), paths)
+        self.assertEqual(paths[0].read_bytes(), record)
+        # Native executionNum may reset to 0; a new PreInvocation in the same conversation is a new run.
+        self.assertEqual(self.hook("session-start", "antigravity", invocation)[0], 0)
+        self.assertEqual(self.hook("stop", "antigravity", dict(stop, terminationReason="ERROR",
+                                                             error="private diagnostic detail")), (0, "{}", ""))
+        receipts = [json.loads(p.read_bytes()) for p in runs.glob("*.json")]
+        self.assertEqual(len(receipts), 2)
+        self.assertTrue(any("ERROR" in r["outcome"] for r in receipts))
+        self.assertNotIn("private diagnostic detail", json.dumps(receipts))
+
+    def test_antigravity_attended_and_older_stop_do_not_create_run_receipts(self):
+        _, attended = self.agy_run("a-attended", scheduled=False)
+        _, legacy = self.agy_run("a-legacy")
+        del legacy["fullyIdle"]
+        for stop in (attended, legacy, dict(legacy, fullyIdle=1)):
+            self.assertEqual(self.hook("stop", "antigravity", stop), (0, "{}", ""))
+        self.assertFalse((self.home / ".tinker" / "state" / "runs").exists())
+
+    def test_antigravity_simultaneous_duplicate_stop_creates_one_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        _, stop = self.agy_run("a-concurrent")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [pool.submit(self.hook, "stop", "antigravity", stop) for _ in range(4)]
+            for job in jobs:
+                self.assertEqual(job.result(), (0, "{}", ""))
+        runs = list((self.home / ".tinker" / "state" / "runs").glob("*.json"))
+        self.assertEqual(len(runs), 1)
+        self.assertIn("NO_TOOL_CALL", json.loads(runs[0].read_bytes())["outcome"])
+
     def test_antigravity_context_every_invocation(self):
         task = "77777777-2222-3333-4444-555555555555"
         self.write_task(task, "active")

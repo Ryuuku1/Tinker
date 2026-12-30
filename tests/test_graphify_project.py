@@ -553,6 +553,41 @@ class GraphifyProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match the requested checkout identity"):
             graph.recommend_graph(nested, self.package, baseline_branch="main", clean_checkouts=True)
 
+    def test_explicit_graph_commands_ignore_inherited_repo_overrides(self):
+        graph = helper()
+        foreign = self.product_repository("foreign with spaces", ["main"])
+        foreign_alpha = Path(self.temporary.name) / "foreign-ticket-77-a"
+        git(foreign, "worktree", "add", "-qb", "ticket-77-a", str(foreign_alpha), "HEAD")
+        # Distinct graph cache with a sentinel; cleanup by ticket must remove only
+        # the cache of the explicitly selected repository's linked checkout.
+        for source in (self.alpha, foreign_alpha):
+            directory = graph.graph_parent(source, self.package, "worktrees") / "graphify-out"
+            graph._identity(directory, source.resolve(), "worktrees", create=True)
+            (directory / "cache").mkdir()
+            (directory / "cache" / "keep").write_text("cache", encoding="utf-8")
+        foreign_cache = graph.graph_parent(foreign_alpha, self.package, "worktrees") / "graphify-out" / "cache"
+        local_cache = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out" / "cache"
+        inherited = {"GIT_DIR": str(foreign / ".git"), "GIT_WORK_TREE": str(foreign),
+                     "GIT_INDEX_FILE": str(foreign / ".git" / "index"),
+                     "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree", "GIT_CONFIG_VALUE_0": str(foreign)}
+        self.local_head = self.commit_file(self.alpha, "a.py", "a = 1\n")
+        with mock.patch.dict(os.environ, inherited):
+            self.assertEqual(graph.graph_status(self.primary, self.package)["source"], str(self.primary.resolve()))
+            self.assertEqual(graph._state(self.alpha)["head"], self.local_head)
+            self.assertEqual(graph.cleanup_graph(self.primary, self.package, ticket="ticket-77-a")["source"],
+                             str(self.alpha.resolve()))
+        self.assertTrue(foreign_cache.is_dir())
+        self.assertFalse(local_cache.exists())
+
+    def test_explicit_graph_rejects_git_worktree_redirection_to_parent_checkout(self):
+        graph = helper()
+        nested = self.primary / "nested"
+        nested.mkdir()
+        git(nested, "init", "-q", "-b", "main")
+        git(nested, "config", "core.worktree", str(self.primary))
+        with self.assertRaisesRegex(ValueError, "does not match the requested checkout identity"):
+            graph.graph_status(nested, self.package)
+
     def test_recommendation_cli_is_advisory_in_json_and_does_not_build(self):
         repo = self.product_repository("product with spaces", ["release"])
         self.add_sources(repo, ("src", 199))

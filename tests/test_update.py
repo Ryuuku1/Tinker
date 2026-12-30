@@ -141,6 +141,25 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual([c[c.index("--app") + 1] for c in self.runs], ["codex"])
 
+    def test_mixed_activated_and_rendered_apps_are_retried(self):
+        folder = self.install(apps=("claude", "codex"), digest=tinker_runtime.charter_digest(self.root))
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        del config["hosts"]["codex"]
+        (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        code, out = self.update()
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c[c.index("--app") + 1] for c in self.runs], ["codex"])
+
+    def test_uninstalled_host_is_not_recreated_from_stale_config(self):
+        folder = self.install(apps=("claude", "codex"), digest="old")
+        records = json.loads((folder / "apps.json").read_text(encoding="utf-8"))
+        del records["apps"]["codex"]
+        (folder / "apps.json").write_text(json.dumps(records), encoding="utf-8")
+        self.upstream()
+        code, out = self.update()
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c[c.index("--app") + 1] for c in self.runs], ["claude"])
+
     def test_current_installations_are_left_alone(self):
         self.install(digest=tinker_runtime.charter_digest(self.root))
         code, out = self.update()
@@ -256,6 +275,84 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.head(), before)
         self.assertEqual(self.record()["status"], "blocked")
         self.assertEqual(self.runs, [])
+
+    def test_current_dirty_charter_cannot_be_previewed_or_installed(self):
+        charter = self.root / "AGENTS.md"
+        commit_file(self.root, charter.name, "# Committed charter\n", "Add charter")
+        run(self.root, "push", "-q", "origin", "main")
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        charter.write_text("# Uncommitted draft\n", encoding="utf-8")
+        before = self.head()
+        self.assertEqual(self.update(check=True, packages=False)[0], 0)
+        checked = self.record()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                code, out = self.update(dry_run=dry_run, packages=False)
+                self.assertEqual((code, self.runs), (1, []), out)
+                self.assertIn("1 tracked file with uncommitted changes", out)
+                self.assertNotIn("reinstalling", out)
+                self.assertNotIn("would reinstall", out)
+                self.assertEqual(self.record() if dry_run else self.record()["status"],
+                                 checked if dry_run else "blocked")
+                self.assertEqual(self.head(), before)
+                self.assertEqual(charter.read_text(encoding="utf-8"), "# Uncommitted draft\n")
+
+    def test_ahead_only_default_branch_is_not_installed_as_current(self):
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        commit_file(self.root, "AGENTS.md", "# Local charter\n", "Local charter")
+        before = self.head()
+        code, out = self.update(packages=False)
+        self.assertEqual((code, self.runs), (1, []), out)
+        self.assertIn("1 local commit that origin/main lacks", out)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.record()["status"], "blocked")
+
+    def test_current_hidden_charter_work_is_not_installed(self):
+        charter = self.root / "AGENTS.md"
+        commit_file(self.root, charter.name, "# Committed charter\n", "Add charter")
+        run(self.root, "push", "-q", "origin", "main")
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        charter.write_text("# Hidden local draft\n", encoding="utf-8")
+        for flag, reset in (("--assume-unchanged", "--no-assume-unchanged"),
+                            ("--skip-worktree", "--no-skip-worktree")):
+            with self.subTest(flag=flag):
+                run(self.root, "update-index", flag, charter.name)
+                try:
+                    code, out = self.update(packages=False)
+                    self.assertEqual((code, self.runs), (1, []), out)
+                    self.assertIn("hidden index flags", out)
+                finally:
+                    run(self.root, "update-index", reset, charter.name)
+
+    def test_current_local_markdown_is_not_rendered_into_installed_charter(self):
+        commit_file(self.root, ".gitignore", "policies/local.md\n", "Ignore a local draft")
+        run(self.root, "push", "-q", "origin", "main")
+        self.install(digest=tinker_runtime.charter_digest(self.root))
+        (self.root / "policies").mkdir()
+        for name in ("local.md", "untracked.md"):
+            with self.subTest(name=name):
+                draft = self.root / "policies" / name
+                draft.write_text("# Uncommitted draft\n", encoding="utf-8")
+                try:
+                    code, out = self.update(packages=False)
+                    self.assertEqual((code, self.runs), (1, []), out)
+                    self.assertIn(f"untracked installer input: policies/{name}", out)
+                    self.assertEqual(self.record()["status"], "blocked")
+                    self.assertEqual(draft.read_text(encoding="utf-8"), "# Uncommitted draft\n")
+                finally:
+                    draft.unlink()
+
+    def test_current_stale_install_allows_ignored_local_state(self):
+        commit_file(self.root, ".gitignore", ".tinker/\n*.local\n", "Ignore local artifacts")
+        run(self.root, "push", "-q", "origin", "main")
+        draft = self.root / "draft.local"
+        draft.write_text("local draft\n", encoding="utf-8")
+        self.install()
+        code, out = self.update(packages=False)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.runs), 1)
+        self.assertEqual(draft.read_text(encoding="utf-8"), "local draft\n")
+        self.assertEqual(self.record()["status"], "updated")
 
     def test_missing_git_reports_failure_without_raising(self):
         empty = self.root.parent / "empty-path"
@@ -720,8 +817,12 @@ class ScheduleTests(unittest.TestCase):
         self.assertNotEqual(update.task_name(self.root), update.task_name(self.root.parent))
         self.assertTrue(update.task_name(self.root).startswith("TinkerUpdateCheck-"))
 
-    def query(self, arguments):
-        xml = f'<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><Arguments>{arguments}</Arguments></Exec></Actions></Task>'
+    def query(self, arguments=None, *, root=None, program=None, working=None):
+        root = root or self.root
+        expected_program, expected_arguments = update.check_command(root)
+        xml, _ = update.task_xml(root if working is None else working, 24,
+                                 expected_program if program is None else program,
+                                 expected_arguments if arguments is None else arguments)
         return mock.patch.object(update, "schtasks", side_effect=lambda *a: (True, xml) if a[0] == "/Query" else (True, ""))
 
     def test_a_task_running_another_checkouts_script_is_left_alone(self):
@@ -732,18 +833,41 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in calls.call_args_list], ["/Query", "/Query"])
         self.assertIn("another checkout's script", lines[0])
 
+    def test_similar_script_path_does_not_authorize_task_removal(self):
+        wrong = f'"{self.root / "scripts" / "update.py.old"}" --check --scheduled'
+        with self.query(wrong) as calls:
+            self.assertEqual(update.schedule(self.root, remove=True, say=lambda _: None, name="T", platform="nt"), 1)
+        self.assertEqual([c.args[0] for c in calls.call_args_list], ["/Query"])
+
+    def test_matching_arguments_do_not_authorize_another_program_or_directory(self):
+        for fields in ({"program": str(self.root / "editor.exe")}, {"working": self.root.parent}):
+            with self.subTest(fields=fields), self.query(**fields) as calls:
+                self.assertEqual(update.schedule(self.root, remove=True, say=lambda _: None, name="T", platform="nt"), 1)
+                self.assertEqual([c.args[0] for c in calls.call_args_list], ["/Query"])
+
+    def test_failed_query_does_not_claim_task_removed_or_absent(self):
+        lines = []
+        with mock.patch.object(update, "schtasks", return_value=(False, "denied")) as calls:
+            self.assertEqual(update.schedule(self.root, remove=True, say=lines.append, name="T", platform="nt"), 1)
+        self.assertIn("could not verify", lines[0])
+        self.assertEqual([c.args[0] for c in calls.call_args_list], ["/Query"])
+
+    def test_failed_query_never_force_replaces_task(self):
+        with mock.patch.object(update, "schtasks", side_effect=lambda *a: (False, "denied") if a[0] == "/Query" else (True, "")) as calls:
+            self.assertEqual(update.schedule(self.root, say=lambda _: None, name="T", platform="nt"), 0)
+        self.assertEqual(calls.call_args_list[-1].args[0], "/Create")
+        self.assertNotIn("/F", calls.call_args_list[-1].args)
+
     def test_its_own_task_is_replaced_or_removed(self):
         lines = []
-        own = f"&quot;{self.root / 'scripts' / 'update.py'}&quot; --check --scheduled"
-        with self.query(own) as calls:
+        with self.query() as calls:
             self.assertEqual(update.schedule(self.root, say=lines.append, name="T", platform="nt", dry_run=True), 0)
             self.assertEqual(update.schedule(self.root, remove=True, say=lines.append, name="T", platform="nt"), 0)
         self.assertIn("would replace scheduled task T", lines[0])
         self.assertEqual(calls.call_args_list[-1].args, ("/Delete", "/TN", "T", "/F"))
 
     def test_the_words_the_gate_lets_through_never_change_the_schedule(self):
-        own = f"&quot;{update.ROOT / 'scripts' / 'update.py'}&quot; --check --scheduled"
-        with self.query(own) as calls, mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+        with self.query(root=update.ROOT) as calls, mock.patch("sys.stderr"), mock.patch("sys.stdout"):
             for words in (["--schedule", "--check"], ["--unschedule", "--check"], ["--sched", "--dry-run"]):
                 with self.assertRaises(SystemExit, msg=words):
                     update.main(words)

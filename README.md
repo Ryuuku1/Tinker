@@ -244,10 +244,12 @@ python scripts/update.py             # fast-forwards, reinstalls stale apps and 
 python scripts/update.py --no-packages  # skip third-party skills
 ```
 
-`update.py` fast-forwards the default branch only when this checkout is on it, clean and
-without commits of its own (otherwise it says why and changes nothing), then re-runs
-the installer for each installation made from this checkout that is stale, with the
-apps, interpreter and `--instance` it recorded. Run it yourself: like the installer,
+`update.py` requires the default branch, clean tracked files and no local-only commits
+before pulling or reinstalling, even when there is nothing to pull. It also refuses
+untracked Markdown the installer would bundle, including ignored drafts; unrelated
+local artifacts stay in place. It then re-runs the installer for each stale installation
+from this checkout with the apps, interpreter and `--instance` it recorded.
+Run it yourself: like the installer,
 the gate refuses it inside an agent, except `--check` and `--dry-run`. A
 completed run records its result in `.tinker/update.json` unless it is a dry
 run. `/tinker status` and the session-start note read that file. Restart
@@ -404,7 +406,9 @@ installations share a checkout. Update refreshes all installations of this check
 
 `watch` adds a local expectation to `status`. It never schedules a job. The most
 recent recorded unattended run for that app and working directory counts, regardless
-of its task or result. Remove it with `tinker watch review --remove`. Status also
+of its task or result. For Antigravity, the native hook records a fully idle stop
+and its termination reason, not the assistant's final message. A stop does not prove
+success. Remove a watch with `tinker watch review --remove`. Status also
 reports observed skill revisions, missing files and the last recorded skill refresh.
 
 `teach` prints a short example from the first text change and three questions.

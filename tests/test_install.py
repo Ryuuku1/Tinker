@@ -457,6 +457,18 @@ class OwnershipTests(InstallCase):
         self.assertEqual(json.loads((state / "skills.json").read_text())["apps"], ["codex"])
         self.assertFalse((self.home / ".tinker").exists())
 
+    def test_skipped_skills_do_not_report_success_or_enroll(self):
+        state = self.home / ".tinker-personal"
+        state.mkdir()
+        (state / "apps.json").write_text(json.dumps({"files": {}, "apps": {"codex": {}}}))
+        with mock.patch.object(install_apps.shutil, "which", return_value=None):
+            self.assertNotEqual(self.installer(instance="personal").skills(["codex"]), 0)
+        self.assertFalse((state / "skills.json").exists())
+        self.assertNotEqual(self.installer(instance="personal", skip_cli=True).skills(["codex"]), 0)
+        self.assertFalse((state / "skills.json").exists())
+        self.assertEqual(self.installer(instance="personal", dry_run=True).skills(["codex"]), 0)
+        self.assertFalse((state / "skills.json").exists())
+
     def test_skills_install_at_user_level_through_npx_without_telemetry(self):
         log = self.fake_cli()
         self.assertEqual(self.installer().skills(["claude", "codex"]), 0, "\n".join(self.lines))
