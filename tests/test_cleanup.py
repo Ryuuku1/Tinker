@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import os
 import stat
@@ -112,6 +113,7 @@ class CleanupTests(unittest.TestCase):
         code, out = self.run_main("--dry-run")
         self.assertEqual(code, 0, out)
         self.assertIn("Would remove: 5,", out)
+        self.assertFalse((self.temp / "tinker-cleanup.lock").exists())
         for path in self.gone + self.stay + [self.cache / ".gfy-replace-bak-1.tmp"]:
             self.assertTrue(os.path.lexists(path), path)
 
@@ -285,6 +287,7 @@ class CleanupTests(unittest.TestCase):
         self.assertTrue((path / "old.txt").is_file())
         self.assertEqual(len(result["errors"]), 1)
 
+    @unittest.skipIf(os.name == "nt", "an open Windows lease may prevent renaming the guard")
     def test_lock_exit_keeps_a_replacement_lock(self):
         self.temp.mkdir(parents=True)
         parked = self.temp / "parked.lock"
@@ -293,19 +296,196 @@ class CleanupTests(unittest.TestCase):
             lock.path.rename(parked)
             put(lock.path)
         self.assertTrue(lock.path.is_file())
-        self.assertTrue(parked.is_file())
+        self.assertTrue(parked.is_dir())
 
-    def test_one_sweep_at_a_time(self):
+    def test_legacy_create_and_stale_unlink_cannot_replace_directory_guard(self):
+        self.temp.mkdir(parents=True)
+        guard = self.temp / "tinker-cleanup.lock"
+
+        def old_operations_cannot_reclaim():
+            os.utime(guard, (time.time() - 7200,) * 2)
+            with self.assertRaises(OSError):
+                os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            with self.assertRaises(OSError):
+                guard.unlink()
+            self.assertEqual((guard.stat().st_dev, guard.stat().st_ino), identity)
+
+        with cleanup.Lock(self.temp) as lock:
+            self.assertTrue(lock.held)
+            identity = (guard.stat().st_dev, guard.stat().st_ino)
+            old_operations_cannot_reclaim()
+        old_operations_cannot_reclaim()
+
+    def test_existing_legacy_regular_marker_is_never_reclaimed(self):
         self.fixture()
-        put(self.temp / "tinker-cleanup.lock")
-        code, out = self.run_main()
-        self.assertEqual(code, 0)
-        self.assertIn("Skipped: another sweep was running.", out)
+        marker = self.temp / "tinker-cleanup.lock"
+        marker.write_bytes(b"legacy marker")
+        for days in (0, 1):
+            if days:
+                age(marker, days)
+            identity = (marker.stat().st_ino, marker.stat().st_mtime_ns)
+            for args in ((), ("--dry-run",)):
+                with self.subTest(days=days, args=args), contextlib.redirect_stderr(io.StringIO()) as err:
+                    code, out = self.run_main(*args)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("legacy cleanup marker", err.getvalue())
+                    self.assertIn("older sweeps", err.getvalue())
+                    self.assertEqual(marker.read_bytes(), b"legacy marker")
+                    self.assertEqual((marker.stat().st_ino, marker.stat().st_mtime_ns), identity)
+                    self.assertTrue((self.temp / "tinker_eval_old").exists())
+
+    def test_guard_does_not_follow_links_or_junctions(self):
+        self.fixture()
+        marker = self.temp / "tinker-cleanup.lock"
+        link(marker, self.outside)
+        before = sorted(p.name for p in self.outside.iterdir())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("not a real", err.getvalue())
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), before)
         self.assertTrue((self.temp / "tinker_eval_old").exists())
-        age(self.temp / "tinker-cleanup.lock", 1)  # an hour-old lock is from a sweep that died
+
+    def test_unsupported_lock_is_an_error_not_contention(self):
+        if os.name == "nt":
+            import msvcrt as native
+            function = "locking"
+        else:
+            import fcntl as native
+            function = "flock"
+        self.fixture()
+        with mock.patch.object(native, function, side_effect=OSError(errno.ENOTSUP, "fixture unavailable")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("lock unavailable", err.getvalue())
+        self.assertNotIn("another sweep", out)
+        self.assertTrue((self.temp / "tinker_eval_old").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows guard/lease has a different native handle")
+    def test_guard_replacement_during_lock_is_refused(self):
+        import fcntl
+        self.fixture()
+        guard = self.temp / "tinker-cleanup.lock"
+        parked = self.temp / "fixture-parked"
+        flock = fcntl.flock
+
+        def replace(fd, flags):
+            result = flock(fd, flags)
+            guard.rename(parked)
+            guard.mkdir()
+            return result
+
+        with mock.patch.object(fcntl, "flock", side_effect=replace), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("changed", err.getvalue())
+        self.assertTrue(guard.is_dir() and parked.is_dir())
+        self.assertTrue((self.temp / "tinker_eval_old").exists())
+
+    @unittest.skipUnless(os.name == "nt", "only Windows uses a child lease")
+    def test_windows_missing_child_preview_never_initializes_lease(self):
+        self.fixture()
+        guard = self.temp / "tinker-cleanup.lock"
+        guard.mkdir()
+        code, out = self.run_main("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Would remove: 5,", out)
+        self.assertEqual(list(guard.iterdir()), [])
+        self.assertTrue((self.temp / "tinker_eval_old").exists())
+
+    @unittest.skipUnless(os.name == "nt", "only Windows uses a child lease")
+    def test_windows_regular_child_never_truncated_and_hardlink_refused(self):
+        self.fixture()
+        guard = self.temp / "tinker-cleanup.lock"
+        guard.mkdir()
+        lease = guard / "lease-v2"
+        lease.write_bytes(b"preserve lease")
+        code, out = self.run_main("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(lease.read_bytes(), b"preserve lease")
+        alias = self.outside / "lease-alias"
+        try:
+            os.link(lease, alias)
+        except OSError as exc:
+            self.skipTest(f"hard links unavailable: {exc}")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("single-link regular", err.getvalue())
+        self.assertEqual(alias.read_bytes(), b"preserve lease")
+        self.assertTrue((self.temp / "tinker_eval_old").exists())
+
+    def start_cleanup_holder(self, ready):
+        child = (
+            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+            "from cleanup import Lock\n"
+            "with Lock(sys.argv[2]) as lock:\n"
+            "    Path(sys.argv[3]).write_text(str(lock.held),encoding='utf-8')\n"
+            "    sys.stdin.read(1)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-B", "-c", child, str(ROOT / "scripts"), str(self.temp),
+                                 str(ready)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        def reap():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+        self.addCleanup(reap)
+        deadline = time.monotonic() + 10
+        while not ready.exists() or not ready.stat().st_size:
+            if proc.poll() is not None:
+                self.fail(f"cleanup holder exited before readiness: {proc.communicate(timeout=1)}")
+            if time.monotonic() >= deadline:
+                self.fail("cleanup holder did not signal readiness")
+            time.sleep(0.01)
+        self.assertEqual(ready.read_text(encoding="utf-8"), "True")
+        return proc
+
+    def test_native_lock_contention_and_crash_recovery_keep_same_guard(self):
+        self.fixture()
+        guard = self.temp / "tinker-cleanup.lock"
+        for use_kill in (False, True):
+            with self.subTest(kill=use_kill):
+                proc = self.start_cleanup_holder(self.base / f"holder-ready-{use_kill}")
+                self.assertTrue(guard.is_dir())
+                g = guard.stat()
+                os.utime(guard, (time.time() - 7200,) * 2)
+                for args in ((), ("--dry-run",)):
+                    started = time.monotonic()
+                    code, out = self.run_main(*args)
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("Skipped: another sweep was running.", out)
+                    self.assertLess(time.monotonic() - started, 5)
+                    self.assertTrue((self.temp / "tinker_eval_old").exists())
+                if use_kill:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                else:
+                    proc.communicate(input="x", timeout=10)
+                    self.assertEqual(proc.returncode, 0)
+                # Windows can finish closing a terminated process's handle
+                # asynchronously. Only the test waits, and only on native contention.
+                deadline = time.monotonic() + 10
+                while True:
+                    with cleanup.Lock(self.temp) as lock:
+                        self.assertIsNone(lock.error)
+                        if lock.held:
+                            self.assertFalse(os.get_inheritable(lock.fd))
+                            st = guard.stat()
+                            self.assertEqual((st.st_dev, st.st_ino), (g.st_dev, g.st_ino))
+                            expected_children = ["lease-v2"] if os.name == "nt" else []
+                            self.assertEqual(sorted(p.name for p in guard.iterdir()), expected_children)
+                            break
+                    if time.monotonic() >= deadline:
+                        self.fail("the native cleanup lease remained held after exit")
+                    time.sleep(0.02)
         code, out = self.run_main()
+        self.assertEqual(code, 0, out)
         self.assertIn("Removed: 5,", out)
-        self.assertFalse((self.temp / "tinker-cleanup.lock").exists())
+        self.assertTrue(guard.is_dir())
+
 
     def test_refuses_limits_that_would_reach_live_sessions(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

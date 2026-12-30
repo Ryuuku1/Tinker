@@ -10,13 +10,14 @@ It deletes only:
 - graphify's .gfy-replace-bak-* leftovers in the graph caches under <root>/.tinker/graphs, idle a day.
 It skips links and Windows reparse points from each selected root down to managed entries and
 keeps locked folders as in use. Path and activity checks are not atomic with concurrent filesystem changes.
-It runs one at a time (a lock file in the temp folder). It reports without deleting: build output
+Destructive sweeps serialize on a stable local temp guard and native lock. It reports without deleting: build output
 and tool copies under <root>/.tinker/evidence/<task>/
 (the task's own end deletes those), and Docker's reclaimable space with ticket-named containers and volumes, because
 the space Docker frees stays inside its disk until Docker is stopped and the disk compacted, which is the user's call.
 --dry-run deletes nothing. Exit 1 only when something failed unexpectedly. Standard library only.
 """
 import argparse
+import errno
 import os
 import re
 import shutil
@@ -204,46 +205,156 @@ def docker_lines():
     return lines
 
 
+def lock_identity(st):
+    """The stable identity of an opened or named entry, or no usable attestation."""
+    return (st.st_dev, st.st_ino) if st is not None and st.st_ino else None
+
+
 class Lock:
-    """One sweep at a time. A lock file older than an hour is from a sweep that died."""
-    def __init__(self, temp):
-        self.path = Path(temp) / "tinker-cleanup.lock"
+    """Native, nonblocking exclusion for cooperating sweeps on the same local temp root."""
+    def __init__(self, temp, dry_run=False):
+        self.temp = Path(temp)
+        self.path = self.temp / "tinker-cleanup.lock"
+        self.dry_run = dry_run
+        self.fd = None
+        self._windows_locked = False
         self.held = False
-        self.identity = None
+        self.advisory = False
+        self.error = None
+
+    def _verify_scope(self, root_id, guard_id=None):
+        if lock_identity(managed_stat(self.temp, self.temp, "dir")) != root_id or (
+                guard_id is not None and lock_identity(managed_stat(self.temp, self.path, "dir")) != guard_id):
+            raise ValueError("the temp root or cleanup guard changed or is unavailable")
+
+    def _verify_fd(self, root_id, guard_id, target, expected):
+        self._verify_scope(root_id, guard_id)
+        info = os.fstat(self.fd)
+        if os.name == "nt":
+            named = managed_stat(self.temp, target, "file")
+            if linked(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (
+                    named is None or named.st_nlink != 1):
+                raise ValueError("the Windows lease is not a single-link regular file")
+        else:
+            named = managed_stat(self.temp, target, "dir")
+            if linked(info) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError("the opened cleanup guard is not a real directory")
+        actual = lock_identity(info)
+        if actual is None or actual != lock_identity(named) or (expected is not None and actual != expected):
+            raise ValueError("the cleanup lock changed or has no verifiable identity")
+
+    def _open_windows_lease(self, root_id, guard_id, target, nofollow):
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | nofollow
+        try:
+            prior = os.lstat(target)
+        except FileNotFoundError:
+            self._verify_scope(root_id, guard_id)
+            if self.dry_run:
+                self.advisory = True
+                return None
+            try:
+                # A nonexclusive create could follow a newly substituted
+                # dangling link on a platform without O_NOFOLLOW.
+                self.fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                prior = os.lstat(target)
+            else:
+                return None
+        if linked(prior) or not stat.S_ISREG(prior.st_mode) or prior.st_nlink != 1 or lock_identity(prior) is None:
+            raise ValueError("the Windows lease is not a single-link regular file with a verifiable identity")
+        self._verify_scope(root_id, guard_id)
+        self.fd = os.open(target, flags)
+        return lock_identity(prior)
 
     def __enter__(self):
-        for _ in range(2):
-            if managed_stat(self.path.parent, self.path.parent, "dir") is None:
-                break
+        try:
+            root_id = lock_identity(managed_stat(self.temp, self.temp, "dir"))
+            if root_id is None:
+                raise ValueError("the temp root is not an available real directory with a verifiable identity")
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                entry = os.lstat(self.path)
+            except FileNotFoundError:
+                if self.dry_run:
+                    self._verify_scope(root_id)
+                    self.advisory = True
+                    return self
+                # Make the legacy lock path a directory atomically. An older
+                # O_EXCL opener cannot acquire it, and its unlink cannot reap it.
                 try:
-                    st = os.fstat(fd)
-                    self.identity = (st.st_dev, st.st_ino)
-                finally:
-                    os.close(fd)
-                self.held = True
-                break
-            except FileExistsError:
+                    os.mkdir(self.path, 0o700 if os.name == "nt" else 0o755)
+                except FileExistsError:
+                    pass
+                entry = os.lstat(self.path)
+            if not linked(entry) and stat.S_ISREG(entry.st_mode):
+                raise ValueError("a legacy cleanup marker exists; stop all older sweeps and upgrade them. "
+                                 "Only an operator who verifies it is abandoned should remove the old marker")
+            guard_id = lock_identity(entry)
+            if linked(entry) or not stat.S_ISDIR(entry.st_mode) or guard_id is None:
+                raise ValueError("the cleanup guard is not a real directory with a verifiable identity")
+            self._verify_scope(root_id, guard_id)
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            if os.name == "nt":
+                import msvcrt
+
+                target = self.path / "lease-v2"
+                expected = self._open_windows_lease(root_id, guard_id, target, nofollow)
+                if self.advisory:
+                    return self
+                self._verify_fd(root_id, guard_id, target, expected)
+                # The CRT supports locking beyond EOF; never seed, truncate or
+                # retry on another lease file. Opened descriptors are not inherited.
+                os.lseek(self.fd, 0, os.SEEK_SET)
                 try:
-                    st = managed_stat(self.path.parent, self.path, "file")
-                    if st is None or time.time() - st.st_mtime < 3600:
-                        break
-                    self.path.unlink()
-                except OSError:
-                    break
-            except OSError:
-                break
+                    msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
+                    self._windows_locked = True
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    self._verify_fd(root_id, guard_id, target, expected)
+                    return self
+            else:
+                import fcntl
+
+                target, expected = self.path, guard_id
+                self.fd = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+                self._verify_fd(root_id, guard_id, target, expected)
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    self._verify_fd(root_id, guard_id, target, expected)
+                    return self
+            self._verify_fd(root_id, guard_id, target, expected)
+            self.held = True
+        except (OSError, ValueError, ImportError) as exc:
+            self.error = f"lock unavailable at {self.path}: {exc}"
+        finally:
+            if not self.held:
+                self._close()
         return self
 
-    def __exit__(self, *_):
-        if self.held:
+    def _close(self):
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
             try:
-                st = managed_stat(self.path.parent, self.path, "file")
-                if st is not None and (st.st_dev, st.st_ino) == self.identity:
-                    self.path.unlink()
+                if self._windows_locked:
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             except OSError:
+                # Closing still releases the native lease.
                 pass
+            finally:
+                self._windows_locked = False
+                os.close(fd)
+
+    def __exit__(self, *_):
+        # The kernel also releases on process exit. Never unlink the guard or
+        # lease: a second inode would create an independent exclusion domain.
+        self._close()
+        self.held = False
+
 
 
 def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
@@ -360,9 +471,14 @@ def main(argv=None):
         print(f"Refused cleanup: temp root is not an available real directory: {args.temp}", file=sys.stderr)
         return 1
     print(f"Tinker leftovers sweep{' (dry run)' if args.dry_run else ''}: {args.root}")
-    with Lock(args.temp) as lock:
+    with Lock(args.temp, dry_run=args.dry_run) as lock:
+        if lock.error:
+            print(f"Refused cleanup: {lock.error}", file=sys.stderr)
+            return 1
+        if lock.advisory:
+            print("Preview only: no native lock is installed; results may change if another sweep runs.")
         result = sweep(args.root, args.temp, args.tinker_days, args.claude_days, args.dry_run,
-                       docker=not args.no_docker) if lock.held else None
+                       docker=not args.no_docker) if lock.held or lock.advisory else None
     for line in render(result, args.dry_run, args.tinker_days, args.claude_days):
         print(line)
     return 1 if result and result["errors"] else 0

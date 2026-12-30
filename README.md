@@ -294,7 +294,24 @@ is four days idle by Monday) and graph backups after 1. It skips links and Windo
 reparse points from the selected roots down through managed entries, rechecks entries
 before deletion, keeps locked folders, and only reports evidence build output and Docker
 space. These checks are not atomic with concurrent filesystem changes; attended and
-unattended runs treat it the same way. `usage_report.py` reads
+unattended runs treat it the same way.
+
+**Cleanup lock migration.** Before the first writing sweep with the new lock, stop
+all older sweeps and upgrade or disable any jobs that could still run them against
+the same temp root. Writing sweeps on a supported local filesystem hold a native
+lock at the persistent `<temp>/tinker-cleanup.lock` directory. Older checkouts
+intentionally skip while that directory exists. A crash releases the native lock,
+not the directory. Do not remove or rename the directory (or its Windows lease) to
+resolve contention. A regular legacy marker is never reclaimed by time or by the
+script. If it is verified abandoned, an operator may remove only that old file
+after confirming all older sweeps have stopped. The POSIX directory's permissions
+respect the umask; Windows uses the current account's local temp permissions. An
+inaccessible or unsupported lock is refused, not bypassed with another path. Do
+not select another temp root to run concurrent cleanup against the same targets.
+`--dry-run` never creates the guard or lease; a preview without one is advisory
+and is not serialized with another sweep.
+
+`usage_report.py` reads
 Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Claude workflow and cache views share
 one observed compatible usage receipt per response identity across eligible files,
