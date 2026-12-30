@@ -13,7 +13,8 @@ run can be graded again offline. Grading is local, after the host has finished:
                is the same model as `claude plugin eval`'s judge, not the same judge.
 A run with a nonzero process exit, a timeout, no completion event, a failure event or an empty answer, or whose grader
 could not decide, gets an error, which the gate reads as INVALID. Neither host reports cost: costUsd is 0, with tokens
-recorded beside it.
+recorded beside it. Judge cost is a subtotal of validated reported amounts; an invalid ballot can leave some spend
+unobserved, and an unrepresentable sum invalidates the run or suite rather than emitting nonfinite JSON.
 Neither host runs isolated: the user's own setup it loads (USER_SETUP) is recorded with a content hash as userSetup,
 and the gate refuses to pass a result whose userSetup differs from its baseline's. Bounded captures of
 ordinary file evidence and a versioned workspace receipt must verify for native results. The receipt is
@@ -462,8 +463,41 @@ def grade_tool_used(grader, host, parsed, diff):
     return ok, f"{tool} called {count}x (expected {low}..{'inf' if high in (None, '') else high})"
 
 
+def reported_cost(value):
+    """Only numeric, finite nonnegative observed cost is evidence (not bool or coerced text)."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def judge_reported_cost(raw, doc):
+    """Distinguish literal zero from a nonzero cost rounded to zero by JSON float parsing."""
+    value = doc.get("total_cost_usd")
+    observed = reported_cost(value)
+    if type(value) is float and observed == 0:
+        # The same immutable raw bytes already passed strict_json. Recover only the cost's
+        # numeric lexeme; do not change other receipt fields or claim exact decimal precision.
+        token = json.loads(raw.decode("utf-8"), parse_float=str)["total_cost_usd"]
+        mantissa = re.split("[eE]", token, maxsplit=1)[0]
+        if re.search("[1-9]", mantissa):
+            return None
+    return observed
+
+
+def add_reported_cost(total, value):
+    amount = reported_cost(value)
+    if amount is None:
+        return None
+    combined = total + amount
+    return combined if math.isfinite(combined) else None
+
+
 def judge(claude, model, criteria, reply, focus=None, votes=VOTES):
-    """Return verdict (None on an invalid vote), votes or failure labels, and observed USD cost."""
+    """Return verdict (None on an invalid vote), labels, and the finite observed cost subtotal."""
     text = f"Criterion: {criteria}\n\nReply:\n<<<\n{reply}\n>>>\n"
     if focus:
         text += f"\nFile {focus[0]}:\n<<<\n{focus[1]}\n>>>\n"
@@ -473,25 +507,42 @@ def judge(claude, model, criteria, reply, focus=None, votes=VOTES):
     said, cost = [], 0.0
     for _ in range(votes):  # from the temp folder, so no project settings, plugins or MCP servers join the judge
         try:
-            proc = subprocess.run(command, input=text, cwd=tempfile.gettempdir(), capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=300)
-        except (OSError, subprocess.SubprocessError):
+            proc = subprocess.run(command, input=text.encode("utf-8"), cwd=tempfile.gettempdir(),
+                                  capture_output=True, timeout=300)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             return None, [*said, None], cost
         try:
-            doc = json.loads(proc.stdout)
-        except ValueError:
-            doc = {}
-        doc = doc if isinstance(doc, dict) else {}
-        try:
-            observed_cost = float(doc.get("total_cost_usd") or 0)
-        except (TypeError, ValueError, OverflowError):
-            observed_cost = 0
-        if math.isfinite(observed_cost) and observed_cost >= 0:
-            cost += observed_cost
+            doc = strict_json(proc.stdout)
+        except (ValueError, TypeError, AttributeError):
+            doc = None
+        doc = doc if isinstance(doc, dict) else None
+        result_type = doc is not None and doc.get("type", "result") == "result"
+        observed = judge_reported_cost(proc.stdout, doc) if result_type else None
+        combined = add_reported_cost(cost, observed)
+        if combined is not None:
+            cost = combined
         # Any invalid vote makes this ballot unusable, so don't spend further votes on it.
+        # A nonzero process still contributes any independently valid reported cost.
         if proc.returncode != 0:
-            return None, [*said, f"exit status {proc.returncode}"], cost
-        word = re.match(r"\s*[*_`]*\s*(PASS|FAIL)\b", str(doc.get("result") or ""), re.I)
+            label = f"exit status {proc.returncode}"
+            if observed is None:
+                label += "; judge cost unavailable or invalid"
+            elif combined is None:
+                label += "; judge cost total overflow"
+            return None, [*said, label], cost
+        if doc is None:
+            return None, [*said, "invalid judge JSON"], cost
+        if not result_type:
+            return None, [*said, "invalid judge result envelope; cost unavailable"], cost
+        if observed is None:
+            return None, [*said, "judge cost unavailable or invalid"], cost
+        if combined is None:
+            return None, [*said, "judge cost total overflow"], cost
+        if (("subtype" in doc and doc["subtype"] != "success")
+                or ("is_error" in doc and doc["is_error"] is not False)):
+            return None, [*said, "invalid judge result envelope"], cost
+        result = doc.get("result")
+        word = re.match(r"\s*[*_`]*\s*(PASS|FAIL)\b", result, re.I) if isinstance(result, str) else None
         if not word:
             return None, [*said, None], cost
         said.append(word.group(1).upper())
@@ -741,7 +792,11 @@ def grade_run(host, case, folder, claude=None, judge_model=None, *, require_proc
                     ok, why = False, "not judged: an earlier grader invalidated the run"
                 else:
                     ok, why, cost = grade_llm(grader, parsed, work, claude, judge_model, snapshot=data)
-                    judge_cost += cost
+                    combined = add_reported_cost(judge_cost, cost)
+                    if combined is None:
+                        ok, why = None, f"judge cost subtotal unavailable or overflows: {why}"
+                    else:
+                        judge_cost = combined
                     if ok is None:
                         ok, why, failed = False, f"grader error: {why}", failed or f"grader {grader.get('name')}: {why}"
             else:
@@ -944,6 +999,7 @@ def run_host(args, root, temp, lv):
                           for k, v in groups.items())
               + "; the runs measure the snapshot with them (userSetup in the result).", flush=True)
     stop = None
+    suite_judge_cost = 0.0
     # Capture evaluator control material before a native host can modify its temp directory. This is a
     # best-effort sequential consistency check, not an isolated write boundary or concurrency guarantee.
     try:
@@ -1001,6 +1057,12 @@ def run_host(args, root, temp, lv):
                 run = grade_run(host, case, folder, claude, args.judge_model, require_process_evidence=True,
                                 require_workspace_evidence=True, evidence_error=str(error))
             run["durationMs"] = round(seconds * 1000)
+            combined = add_reported_cost(suite_judge_cost, run.get("judgeCostUsd", 0))
+            if combined is None:
+                doc["judgeCostError"] = "reported judge cost total unavailable or overflows"
+                stop = doc["judgeCostError"]
+            else:
+                suite_judge_cost = combined
             if run.get("timedOut") is True:
                 stop = "native run timed out; detached descendants may still be running"
             elif run["error"] and USAGE_LIMIT.search(run["error"]):
@@ -1018,7 +1080,7 @@ def run_host(args, root, temp, lv):
               or any(not c["arms"]["with"] or any(lv.run_error(r, native=True) for r in c["arms"]["with"])
                      for c in doc["cases"]))
     doc["suiteExitStatus"] = int(failed)
-    doc["judgeCostUsd"] = round(sum(r.get("judgeCostUsd") or 0 for c in doc["cases"] for r in c["arms"]["with"]), 4)
+    doc["judgeCostUsd"] = round(suite_judge_cost, 4)
     result = run_dir / "result.json"
     raw_result = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
     try:

@@ -668,6 +668,262 @@ class JudgeTests(TempCase):
         self.assertAlmostEqual(run["judgeCostUsd"], 0.001)
 
 
+class JudgeEvidenceTests(unittest.TestCase):
+    """Complete synthetic receipts and a mocked judge; no native or model calls."""
+
+    @staticmethod
+    def reply(result="PASS", cost=0.001, **fields):
+        return json.dumps({"type": "result", "result": result,
+                           "total_cost_usd": cost, **fields}).encode("utf-8")
+
+    def grade(self, replies, *, graders=1):
+        folder = Path("synthetic-judge-receipt")
+        work = folder / "work"
+        snapshot = {}
+        artifacts = {
+            "events.jsonl": b'{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}\n',
+            "answer.txt": b"synthetic answer",
+            "process.json": b'{"exitStatus":0,"timedOut":false,"timeoutSeconds":5}',
+            "stderr.txt": b"",
+            "changes.json": eval_hosts.json_bytes([]),
+        }
+        receipt = {"schema": 1, "workPath": work.as_posix(), "before": {},
+                   "beforeSha256": eval_hosts.manifest_sha({}), "after": {},
+                   "changesSha256": eval_hosts.sha(artifacts["changes.json"]),
+                   "artifacts": {name: eval_hosts.sha(artifacts[name])
+                                 for name in ("events.jsonl", "answer.txt", "process.json", "stderr.txt")}}
+        artifacts["workspace.json"] = eval_hosts.json_bytes(receipt)
+        case = {"graders": [{"name": f"judge-{i}", "type": "llm", "criteria": "synthetic"}
+                            for i in range(graders)]}
+        calls, pending = [], iter(replies)
+
+        def fake_judge(command, **kwargs):
+            calls.append(kwargs)
+            code, raw = next(pending)
+            # Model the subprocess decoding mode; old replacement decoding hid invalid UTF-8.
+            stdout = raw.decode(kwargs.get("encoding", "utf-8"), kwargs.get("errors", "strict")) \
+                if kwargs.get("text") or kwargs.get("encoding") else raw
+            return subprocess.CompletedProcess(command, code, stdout=stdout, stderr=b"")
+
+        with mock.patch.object(eval_hosts, "regular_bytes", side_effect=lambda path, **kw: artifacts[Path(path).name]), \
+             mock.patch.object(eval_hosts.tempfile, "gettempdir", return_value="synthetic"), \
+             mock.patch.object(eval_hosts.subprocess, "run", side_effect=fake_judge):
+            run = eval_hosts.grade_run("codex", case, folder, "fake-judge", "fake-model",
+                                       require_process_evidence=True, require_workspace_evidence=True,
+                                       snapshot=snapshot)
+        self.assertTrue(run["workspaceVerified"])
+        return run, calls
+
+    def test_strict_judge_json_preserves_prior_cost_and_stops_ballot(self):
+        for raw in (
+            b'{"type":"result","result":"FAIL","result":"PASS","total_cost_usd":0.002}',
+            b'{"result":"PASS","total_cost_usd":0.002,"metadata":{"x":1,"x":2}}',
+            b'{"result":"PASS","total_cost_usd":0.002,"metadata":NaN}',
+            b'{"result":"PASS","total_cost_usd":0.002,"metadata":1e309}',
+            b'{"result":"PASS","total_cost_usd":0.002,"metadata":"\xff"}',
+            b'{"result":"PASS","total_cost_usd":0.002} unexpected',
+            b'["PASS"]',
+        ):
+            with self.subTest(raw=raw):
+                run, calls = self.grade([(0, self.reply()), (0, raw), (0, self.reply())])
+                self.assertIsNone(run["score"])
+                self.assertIn("invalid judge JSON", run["error"])
+                self.assertAlmostEqual(run["judgeCostUsd"], 0.001)
+                self.assertEqual(len(calls), 2)
+
+    def test_explicit_error_envelope_cannot_be_a_vote_but_retains_observed_cost(self):
+        for fields in ({"subtype": "error_during_execution"}, {"subtype": "success", "is_error": True},
+                       {"is_error": "false"}, {"is_error": None}, {"type": "system"}):
+            with self.subTest(fields=fields):
+                run, calls = self.grade([(0, self.reply()), (0, self.reply(cost=0.002, **fields)),
+                                         (0, self.reply())])
+                self.assertIsNone(run["score"])
+                self.assertIn("invalid judge result envelope", run["error"])
+                expected_cost = 0.001 if fields.get("type") == "system" else 0.003
+                self.assertAlmostEqual(run["judgeCostUsd"], expected_cost)
+                self.assertEqual(len(calls), 2)
+
+    def test_unavailable_or_malformed_cost_is_not_measured_zero(self):
+        invalid = [self.reply(cost=cost) for cost in (True, "0.001", "unavailable", None, [], {}, -1, 10**400)]
+        invalid.append(b'{"type":"result","result":"PASS"}')
+        for raw in invalid:
+            with self.subTest(raw=raw):
+                run, calls = self.grade([(0, self.reply()), (0, raw), (0, self.reply())])
+                self.assertIsNone(run["score"])
+                self.assertIn("judge cost unavailable or invalid", run["error"])
+                self.assertAlmostEqual(run["judgeCostUsd"], 0.001)
+                self.assertEqual(len(calls), 2)
+
+    def test_nonzero_decimal_underflow_is_not_an_observed_zero(self):
+        for token in ("-1e-9999", "1e-9999", "-2e-324", "2e-324", "-0.01E-9999", "0.01E-9999"):
+            raw = ('{"type":"result","result":"PASS","total_cost_usd":' + token + '}').encode("utf-8")
+            for prior in (False, True):
+                with self.subTest(token=token, prior=prior):
+                    votes = [(0, self.reply())] if prior else []
+                    votes.extend([(0, raw)] * 3)
+                    run, calls = self.grade(votes)
+                    self.assertIsNone(run["score"])
+                    self.assertIn("judge cost unavailable or invalid", run["error"])
+                    self.assertEqual(len(calls), 2 if prior else 1)
+                    self.assertAlmostEqual(run["judgeCostUsd"], 0.001 if prior else 0)
+
+    def test_literal_zero_and_smallest_representable_cost_remain_valid(self):
+        tokens = ("0", "-0", "0.0", "-0.0", "0e-9999", "-0E+9999", "5e-324", "1e-323")
+        for token in tokens:
+            with self.subTest(token=token):
+                raw = ('{"type":"result","result":"PASS","total_cost_usd":' + token + '}').encode("utf-8")
+                run, calls = self.grade([(0, raw)] * 3)
+                self.assertEqual(run["score"], 1.0)
+                self.assertIsNone(run["error"])
+                self.assertEqual(len(calls), 3)
+                # The reported run retains its existing four-decimal display precision.
+                self.assertEqual(run["judgeCostUsd"], 0)
+                # Verify the observed pre-rounding subtotal is nonzero for subnormals.
+                with mock.patch.object(eval_hosts.tempfile, "gettempdir", return_value="synthetic"), \
+                     mock.patch.object(eval_hosts.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess(["fake"], 0, stdout=raw, stderr=b"")):
+                    verdict, _, cost = eval_hosts.judge("fake", "fake", "synthetic", "synthetic", votes=1)
+                self.assertEqual(verdict, "PASS")
+                self.assertEqual(cost, float(token))
+                if token in ("5e-324", "1e-323"):
+                    self.assertGreater(cost, 0)
+        raw = b'{"type":"result","result":"PASS","total_cost_usd":-5e-324}'
+        run, calls = self.grade([(0, raw)] * 3)
+        self.assertIsNone(run["score"])
+        self.assertEqual(len(calls), 1)
+
+    def test_exact_cost_key_lexeme_cannot_be_replaced_by_quoted_or_duplicate_evidence(self):
+        for raw in (
+            b'{"type":"result","result":"PASS","total_cost_usd":"0e-9999"}',
+            b'{"type":"result","result":"PASS","total\\u005fcost_usd":1e-9999}',
+            b'{"type":"result","result":"PASS","total_cost_usd":0,"total\\u005fcost_usd":1e-9999}',
+        ):
+            with self.subTest(raw=raw):
+                run, calls = self.grade([(0, raw)] * 3)
+                self.assertIsNone(run["score"])
+                self.assertEqual(len(calls), 1)
+        raw = b'{"type":"result","result":"PASS","total\\u005fcost_usd":-0.00e-9999}'
+        run, calls = self.grade([(0, raw)] * 3)
+        self.assertEqual(run["score"], 1.0)
+        self.assertEqual(run["judgeCostUsd"], 0)
+        self.assertEqual(len(calls), 3)
+
+    def test_unrelated_metadata_underflow_does_not_invalidate_observed_cost(self):
+        for token, expected in (("0.0", 0), ("0.001", 0.003)):
+            with self.subTest(token=token):
+                raw = ('{"type":"result","result":"PASS","total_cost_usd":'
+                       + token + ',"metadata":-1e-9999}').encode("utf-8")
+                run, calls = self.grade([(0, raw)] * 3)
+                self.assertEqual(run["score"], 1.0)
+                self.assertIsNone(run["error"])
+                self.assertAlmostEqual(run["judgeCostUsd"], expected)
+                self.assertEqual(len(calls), 3)
+
+    def test_observed_zero_and_legacy_fields_preserve_intended_majority_prefix(self):
+        votes = [(0, b'{"result":"PASS","total_cost_usd":0}'),
+                 (0, self.reply("**FAIL**", cost=0.001, subtype="success", is_error=False)),
+                 (0, self.reply("pass - explains criterion", cost=0.002))]
+        run, calls = self.grade(votes)
+        self.assertEqual(run["score"], 1.0)
+        self.assertIsNone(run["error"])
+        self.assertIn("PASS FAIL PASS", run["graders"][0]["explanation"])
+        self.assertAlmostEqual(run["judgeCostUsd"], 0.003)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(isinstance(call["input"], bytes) for call in calls))
+
+    def test_nonzero_exit_retains_only_valid_reported_cost_and_stops(self):
+        for raw, expected, missing in ((self.reply(cost=0.002), 0.003, False),
+                                       (self.reply(cost=True), 0.001, True),
+                                       (b'{"result":"PASS"}', 0.001, True)):
+            with self.subTest(raw=raw):
+                run, calls = self.grade([(0, self.reply()), (7, raw), (0, self.reply())])
+                self.assertIsNone(run["score"])
+                self.assertIn("exit status 7", run["error"])
+                self.assertEqual("cost unavailable" in run["error"], missing)
+                self.assertAlmostEqual(run["judgeCostUsd"], expected)
+                self.assertEqual(len(calls), 2)
+
+    def test_overflow_within_ballot_is_invalid_and_retains_prior_finite_subtotal(self):
+        run, calls = self.grade([(0, self.reply(cost=1e308)), (0, self.reply(cost=1e308)),
+                                 (0, self.reply())])
+        self.assertIsNone(run["score"])
+        self.assertIn("judge cost total overflow", run["error"])
+        self.assertEqual(run["judgeCostUsd"], 1e308)
+        self.assertEqual(len(calls), 2)
+
+    def test_normal_cost_accumulates_across_graders(self):
+        run, calls = self.grade([(0, self.reply())] * 6, graders=2)
+        self.assertEqual(run["score"], 1.0)
+        self.assertIsNone(run["error"])
+        self.assertAlmostEqual(run["judgeCostUsd"], 0.006)
+        self.assertEqual(len(calls), 6)
+
+    def test_overflow_across_graders_skips_later_judges(self):
+        ballot = [(0, self.reply(cost=1e308)), (0, self.reply(cost=0)), (0, self.reply(cost=0))]
+        run, calls = self.grade(ballot * 3, graders=3)
+        self.assertIsNone(run["score"])
+        self.assertIn("judge cost subtotal", run["error"])
+        self.assertEqual(run["judgeCostUsd"], 1e308)
+        self.assertEqual(len(calls), 6)
+        self.assertIn("earlier grader invalidated", run["graders"][2]["explanation"])
+
+    def suite_result(self, costs):
+        import stat
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        case = {"graders": [{"name": "judge", "type": "llm", "criteria": "synthetic"}]}
+        args = SimpleNamespace(host="codex", adaptive=False, ablation="none", runs=len(costs),
+                               model=None, judge_model="fake", effort=None, timeout=1)
+        lv = SimpleNamespace(EvalError=ValueError, LIVE=Path("evals/live"), BUNDLE_EVALS=Path("evals"),
+                             case_run_count=lambda _case, runs: runs,
+                             scaffold_env=lambda: {"PATH": ""},
+                             checkout_commit=lambda _root: "synthetic",
+                             snapshot=mock.Mock(), measured_snapshot=lambda *a: {},
+                             render_bundle=lambda *a: Path("synthetic-bundle"),
+                             run_error=lambda run, **kw: run.get("error"))
+        graded = [{"score": 1.0, "costUsd": 0, "judgeCostUsd": cost, "turns": 1,
+                   "error": None, "graders": []} for cost in costs]
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(Path, "mkdir"))
+            stack.enter_context(mock.patch.object(eval_hosts.shutil, "which", return_value="fake"))
+            stack.enter_context(mock.patch.object(eval_hosts, "selected", return_value=[("synthetic", case)]))
+            stack.enter_context(mock.patch.object(eval_hosts, "user_setup", return_value={}))
+            stack.enter_context(mock.patch.object(eval_hosts, "version", return_value="synthetic"))
+            stack.enter_context(mock.patch.object(eval_hosts, "case_prompt", return_value="synthetic"))
+            stack.enter_context(mock.patch.object(eval_hosts, "snapshot_files", return_value={}))
+            stack.enter_context(mock.patch.object(eval_hosts, "files_of", return_value={}))
+            stack.enter_context(mock.patch.object(eval_hosts, "checked", return_value=SimpleNamespace(st_mode=stat.S_IFDIR)))
+            stack.enter_context(mock.patch.object(eval_hosts, "capture_workspace"))
+            stack.enter_context(mock.patch.object(eval_hosts, "host_command", return_value=(["fake"], None)))
+            stack.enter_context(mock.patch.object(eval_hosts.subprocess, "run",
+                                                  return_value=subprocess.CompletedProcess(["fake"], 0, stdout="", stderr="")))
+            launched = stack.enter_context(mock.patch.object(eval_hosts, "run_once", return_value=(0.1, False)))
+            stack.enter_context(mock.patch.object(eval_hosts, "grade_run", side_effect=graded))
+            saved = stack.enter_context(mock.patch.object(eval_hosts, "save_evidence"))
+            stack.enter_context(mock.patch("builtins.print"))
+            code = eval_hosts.run_host(args, Path("synthetic-root"), Path("synthetic-runs"), lv)
+        (raw,) = [call.args[1] for call in saved.call_args_list if call.args[0].name == "result.json"]
+        return code, launched.call_count, raw
+
+    def test_normal_cost_accumulates_across_runs(self):
+        code, launches, raw = self.suite_result([0.001, 0.002, 0.003])
+        self.assertEqual((code, launches), (0, 3))
+        doc = eval_hosts.strict_json(raw)
+        self.assertEqual(doc["suiteExitStatus"], 0)
+        self.assertAlmostEqual(doc["judgeCostUsd"], 0.006)
+        self.assertNotIn("judgeCostError", doc)
+
+    def test_overflow_across_runs_keeps_finite_subtotal_and_stops_suite(self):
+        code, launches, raw = self.suite_result([1e308, 1e308, 0.001])
+        self.assertEqual((code, launches), (1, 2))
+        doc = eval_hosts.strict_json(raw)
+        self.assertEqual(doc["suiteExitStatus"], 1)
+        self.assertEqual(doc["judgeCostUsd"], 1e308)
+        self.assertIn("cost total", doc["judgeCostError"])
+        self.assertIn("not run", doc["cases"][0]["arms"]["with"][2]["error"])
+
+
 class HostGateTests(TempCase):
     def setUp(self):
         super().setUp()
