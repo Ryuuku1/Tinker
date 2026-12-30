@@ -1,8 +1,12 @@
+import contextlib
+import errno
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -349,6 +353,296 @@ class UpdateTests(unittest.TestCase):
                 self.assertFalse(second.held)
         with update.Lock(self.root) as again:
             self.assertTrue(again.held)
+
+    def test_main_dry_run_fetches_without_leaving_an_update_record_or_marker(self):
+        self.upstream()
+        before = self.head()
+        with mock.patch.object(update, "ROOT", self.root), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = update.main(["--dry-run", "--no-packages", "--home", str(self.home)])
+        self.assertEqual(code, 0)
+        self.assertIn("would fast-forward", out.getvalue())
+        self.assertEqual(self.head(), before)
+        self.assertEqual(run(self.root, "rev-parse", "origin/main"), run(self.other, "rev-parse", "HEAD"))
+        self.assertFalse(update.record_path(self.root).exists())
+        guard = self.root / ".tinker" / "update.lock"
+        self.assertTrue(guard.is_dir())
+        self.assertFalse((guard / "in-progress").exists())
+
+    def test_git_timeout_preserves_marker_and_does_not_retry_the_fetch(self):
+        original_run = subprocess.run
+        fetches = []
+
+        def timeout_fetch(args, *extra, **kwargs):
+            if "fetch" in args:
+                fetches.append(args)
+                raise subprocess.TimeoutExpired(args, 300)
+            return original_run(args, *extra, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(update, "ROOT", self.root), mock.patch.object(subprocess, "run", timeout_fetch), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = update.main(["--check"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(fetches), 1)
+        self.assertIn("timed out", err.getvalue())
+        self.assertTrue((self.root / ".tinker" / "update.lock" / "in-progress").is_file())
+        self.assertFalse(update.record_path(self.root).exists())
+
+    def test_reload_helper_timeout_preserves_marker_without_changing_standalone_reload(self):
+        original_run = subprocess.run
+        timed_out = []
+
+        def timeout_native_path(args, *extra, **kwargs):
+            if list(args[-2:]) == ["rev-parse", "--show-toplevel"]:
+                timed_out.append(args)
+                raise subprocess.TimeoutExpired(args, 300)
+            return original_run(args, *extra, **kwargs)
+
+        err = io.StringIO()
+        with mock.patch.object(update, "ROOT", self.root), mock.patch.object(subprocess, "run", timeout_native_path), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = update.main(["--check"])
+            standalone = update.tinker_reload.git_process(self.root, "rev-parse", "--show-toplevel")
+        self.assertEqual(len(timed_out), 2)
+        self.assertEqual(code, 1)
+        self.assertIn("timed out", err.getvalue())
+        self.assertTrue((self.root / ".tinker" / "update.lock" / "in-progress").is_file())
+        self.assertFalse(update.record_path(self.root).exists())
+        self.assertEqual(standalone.returncode, 1)
+        self.assertIn(b"timed out", standalone.stderr)
+
+
+class UpdateLockTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "checkout"
+        self.root.mkdir()
+        self.state = self.root / ".tinker"
+        self.guard = self.state / "update.lock"
+
+    def holder(self):
+        ready = self.base / "ready"
+        child = (
+            "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+            "from update import Lock\n"
+            "with Lock(sys.argv[2]) as lock:\n"
+            "    Path(sys.argv[3]).write_text(str(lock.held),encoding='utf-8')\n"
+            "    sys.stdin.read(1)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-B", "-c", child, str(ROOT / "scripts"), str(self.root),
+                                 str(ready)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
+        def reap():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
+        self.addCleanup(reap)
+        deadline = time.monotonic() + 10
+        while not ready.exists() or not ready.stat().st_size:
+            if proc.poll() is not None:
+                self.fail(f"update holder exited before readiness: {proc.communicate(timeout=1)}")
+            if time.monotonic() >= deadline:
+                self.fail("update holder did not signal readiness")
+            time.sleep(0.01)
+        self.assertEqual(ready.read_text(encoding="utf-8"), "True")
+        return proc
+
+    def test_old_timestamp_never_lets_competing_updaters_enter(self):
+        proc = self.holder()
+        os.utime(self.guard, (time.time() - 901,) * 2)
+        with update.Lock(self.root) as second, update.Lock(self.root) as third:
+            self.assertIsNone(proc.poll())
+            self.assertFalse(second.held, "an older timestamp must not release a live holder")
+            self.assertFalse(third.held)
+            self.assertIsNone(second.error)
+            self.assertIsNone(third.error)
+        proc.communicate(input="x", timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(self.guard.is_dir())
+        with update.Lock(self.root) as after:
+            self.assertTrue(after.held, after.error)
+
+    def test_killing_holder_releases_native_lock_not_guard(self):
+        proc = self.holder()
+        before = self.guard.stat()
+        proc.kill()
+        proc.wait(timeout=10)
+        # On Windows the OS can finish closing the dead process's handle asynchronously.
+        deadline = time.monotonic() + 10
+        while True:
+            with update.Lock(self.root) as after:
+                self.assertIsNone(after.error)
+                if after.held:
+                    self.assertFalse(os.get_inheritable(after.fd))
+                    current = self.guard.stat()
+                    self.assertEqual((current.st_dev, current.st_ino), (before.st_dev, before.st_ino))
+                    children = ["lease-v2"] if os.name == "nt" else []
+                    self.assertEqual(sorted(p.name for p in self.guard.iterdir()), children)
+                    break
+            if time.monotonic() >= deadline:
+                self.fail("the update lease remained held after process exit")
+            time.sleep(0.02)
+
+    def test_legacy_marker_of_any_age_is_preserved_and_update_is_refused(self):
+        self.state.mkdir()
+        for age in (0, 3600):
+            with self.subTest(age=age):
+                self.guard.write_bytes(b"legacy marker")
+                os.utime(self.guard, (time.time() - age,) * 2)
+                with update.Lock(self.root) as lock:
+                    self.assertFalse(lock.held)
+                    self.assertIn("legacy update marker", lock.error)
+                self.assertEqual(self.guard.read_bytes(), b"legacy marker")
+
+    def test_old_exclusive_marker_protocol_cannot_acquire_new_guard(self):
+        # Frozen behavior of update.py's old O_EXCL + stale unlink protocol.
+        old = (
+            "import os,sys,time; from pathlib import Path\n"
+            "path = Path(sys.argv[1]); held = False\n"
+            "for _ in range(2):\n"
+            "    try:\n"
+            "        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))\n"
+            "        held = True; break\n"
+            "    except FileExistsError:\n"
+            "        try:\n"
+            "            if time.time() - path.stat().st_mtime < 900: break\n"
+            "            path.unlink()\n"
+            "        except OSError: break\n"
+            "print(held)\n"
+        )
+
+        def legacy_held():
+            result = subprocess.run([sys.executable, "-B", "-c", old, str(self.guard)],
+                                    capture_output=True, text=True, timeout=10, check=True)
+            return result.stdout.strip()
+
+        with update.Lock(self.root) as lock:
+            self.assertTrue(lock.held, lock.error)
+            self.assertEqual(legacy_held(), "False")
+            os.utime(self.guard, (time.time() - 3600,) * 2)
+            self.assertEqual(legacy_held(), "False")
+        self.assertEqual(legacy_held(), "False")
+        self.assertTrue(self.guard.is_dir())
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(update, "ROOT", self.root), mock.patch.object(update, "update") as execute, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = update.main(list(args))
+        execute.assert_not_called()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_main_skips_check_and_preview_on_native_contention(self):
+        self.holder()
+        for args in ((), ("--check", "--scheduled"), ("--dry-run",)):
+            with self.subTest(args=args):
+                code, out, err = self.main(*args)
+                self.assertEqual(code, 0)
+                self.assertIn("another update of this checkout is running", out)
+                self.assertEqual(err, "")
+                self.assertFalse((self.state / "update.json").exists())
+
+    def test_main_reports_unavailable_lock_instead_of_skipping(self):
+        if os.name == "nt":
+            import msvcrt as native
+            function = "locking"
+        else:
+            import fcntl as native
+            function = "flock"
+        with mock.patch.object(native, function, side_effect=OSError(errno.ENOTSUP, "fixture unavailable")):
+            code, out, err = self.main("--check")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("lock unavailable", err)
+        self.assertFalse((self.state / "update.json").exists())
+
+    def test_main_does_not_follow_state_links_or_junctions(self):
+        unrelated = self.base / "unrelated"
+        unrelated.mkdir()
+        if os.name == "nt":
+            result = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.state), str(unrelated)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.state.symlink_to(unrelated, target_is_directory=True)
+        for arg in ("--check", "--dry-run"):
+            with self.subTest(arg=arg):
+                code, out, err = self.main(arg)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIn("real directory", err)
+                self.assertEqual(list(unrelated.iterdir()), [])
+
+    def test_main_normal_nonzero_result_removes_marker(self):
+        marker = self.guard / "in-progress"
+
+        def normal_failure(*args, **kwargs):
+            self.assertTrue(marker.is_file())
+            return 1
+
+        with mock.patch.object(update, "ROOT", self.root), mock.patch.object(update, "update", normal_failure):
+            self.assertEqual(update.main(["--check"]), 1)
+        self.assertTrue(self.guard.is_dir())
+        self.assertFalse(marker.exists())
+
+    def test_main_interruption_refuses_new_work_while_orphan_is_live(self):
+        ready, release, done = (self.base / name for name in ("started", "release", "done"))
+        grandchild = (
+            "from pathlib import Path; import sys,time\n"
+            "ready,release,done = map(Path,sys.argv[1:]); ready.touch()\n"
+            "deadline = time.monotonic() + 20\n"
+            "while not release.exists() and time.monotonic() < deadline: time.sleep(0.01)\n"
+            "done.touch()\n"
+        )
+        child = (
+            "import subprocess,sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import update\n"
+            "update.ROOT = Path(sys.argv[2])\n"
+            "def work(*args, **kwargs):\n"
+            f"    return subprocess.run([sys.executable,'-B','-c',{grandchild!r},*sys.argv[3:]]).returncode\n"
+            "update.update = work; sys.exit(update.main(['--dry-run']))\n"
+        )
+        # Use no pipes inherited by the grandchild, so reaping the parent does
+        # not wait for the still-running worker to close them.
+        proc = subprocess.Popen([sys.executable, "-B", "-c", child, str(ROOT / "scripts"), str(self.root),
+                                 str(ready), str(release), str(done)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists():
+                self.assertIsNone(proc.poll(), "updater exited before starting its child")
+                self.assertLess(time.monotonic(), deadline, "updater child did not signal readiness")
+                time.sleep(0.01)
+            marker = self.guard / "in-progress"
+            self.assertTrue(marker.is_file())
+            proc.kill()
+            proc.wait(timeout=10)
+            # Windows may take a short time to complete asynchronous handle cleanup.
+            deadline = time.monotonic() + 5
+            while True:
+                code, out, err = self.main("--check")
+                if code == 1:
+                    break
+                self.assertIn("another update", out)
+                self.assertLess(time.monotonic(), deadline, "native lease not released after exit")
+                time.sleep(0.02)
+            self.assertEqual(out, "")
+            self.assertIn("earlier update may have been interrupted", err)
+            self.assertTrue(marker.is_file())
+            self.assertFalse(done.exists(), "orphan must remain alive during the refused update")
+        finally:
+            release.touch()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if ready.exists():
+                deadline = time.monotonic() + 5
+                while not done.exists():
+                    self.assertLess(time.monotonic(), deadline, "updater child did not stop after release")
+                    time.sleep(0.01)
 
 
 class ScheduleTests(unittest.TestCase):

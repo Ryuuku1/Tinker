@@ -1152,6 +1152,26 @@ def payload_problems(host, kind, contract, data):
     return problems
 
 
+def antigravity_cwd(raw, args):
+    """Use a tool override or the host's default cwd, not the hook process's directory."""
+    for key, value in args.items():
+        if key.lower() in ("cwd", "workingdirectory") and value not in (None, ""):
+            break
+    else:
+        workspaces = raw.get("workspacePaths")
+        if "cwd" in raw:
+            value = raw["cwd"]
+            if value == "" and workspaces in (None, []):  # documented no-workspace invocation
+                return "", None
+        elif workspaces in (None, []):
+            return "", None
+        else:  # Older payloads omitted cwd, so retain their first workspace fallback.
+            value = next((w for w in workspaces if isinstance(w, str)), "") if isinstance(workspaces, list) else ""
+    if isinstance(value, str) and "\0" not in value and Path(value).is_absolute():
+        return value, None  # preserve host literal path, including real cwd outside any workspace
+    return "", "its working directory is malformed or not absolute"
+
+
 def normalize_call(host, raw):
     """One host payload as a call: identity, the raw tool input, what it runs or writes, and its problems."""
     raw = raw if isinstance(raw, dict) else {}
@@ -1163,9 +1183,8 @@ def normalize_call(host, raw):
         tool_call = raw.get("toolCall") if isinstance(raw.get("toolCall"), dict) else {}
         data = tool_call.get("args")
         args = data if isinstance(data, dict) else {}
-        workspaces = [w for w in (raw.get("workspacePaths") or []) if isinstance(w, str)]
-        cwd = next((v for k, v in args.items() if isinstance(v, str) and k.lower() in ("cwd", "workingdirectory")), "")
-        call.update(session=str(raw.get("conversationId") or ""), cwd=cwd or (workspaces[0] if workspaces else ""),
+        cwd, cwd_problem = antigravity_cwd(raw, args)
+        call.update(session=str(raw.get("conversationId") or ""), cwd=cwd,
                     tool=str(tool_call.get("name") or ""), transcript=str(raw.get("transcriptPath") or ""),
                     permission_mode=str(raw.get("permissionMode") or raw.get("permission_mode") or ""),
                     invocation=raw.get("invocationNum"))
@@ -1182,6 +1201,8 @@ def normalize_call(host, raw):
         return call
     kind, contract = tool_contract(host, call["tool"])
     call.update(kind=kind, input=data, problems=payload_problems(host, kind, contract, data))
+    if host == "antigravity" and kind in ("command", "file") and cwd_problem:
+        call["problems"].append(cwd_problem)
     if kind == "command":
         command = args.get("CommandLine" if host == "antigravity" else "command")
         if isinstance(command, list) and all(isinstance(part, str) for part in command):
@@ -1912,8 +1933,21 @@ def update_lines(root, brief=False, now=None):
     """The record scripts/update.py keeps in the checkout (data, not instructions). Brief: only what needs the user."""
     record = read_json(Path(root) / ".tinker" / "update.json") if root else None
     command = f'python "{(Path(root) / "scripts" / "update.py").as_posix()}"' if root else "python scripts/update.py"
+    lock_note = None
+    if root:
+        try:
+            os.lstat(Path(root) / ".tinker" / "update.lock" / "in-progress")
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            lock_note = "Note: Tinker update lock status is unavailable; verify the updater before retrying."
+        else:
+            lock_note = ("Note: a Tinker update may still be running or may have been interrupted. Verify the updater "
+                         "and its subprocesses have stopped before following the lock recovery instructions in README.")
     if not isinstance(record, dict):
-        return [] if brief else [f"Updates: never checked ({command} --check)"]
+        lines = [] if brief else (["No completed update check recorded"] if lock_note else
+                                  [f"Updates: never checked ({command} --check)"])
+        return lines + ([lock_note] if lock_note else [])
     now = time.time() if now is None else now
 
     def when(field):
@@ -1925,6 +1959,11 @@ def update_lines(root, brief=False, now=None):
     day = time.strftime("%Y-%m-%d", time.localtime(checked)) if checked else "unknown"
     behind = record.get("behind") if isinstance(record.get("behind"), int) else 0
     lines = []
+    if lock_note:
+        if not brief:
+            lines.append(f"Last recorded update: {one_line(record.get('status', 'unknown'), 20)}, checked {day}: "
+                         f"{one_line(record.get('detail', ''), 200)}")
+        return lines + [lock_note]
     if record.get("status") == "behind" and behind > 0:
         lines.append(f"Note: the Tinker checkout is {behind} commit{'s' if behind != 1 else ''} behind origin "
                      f"(checked {day}); the user can run {command} in a terminal to pull and reinstall.")

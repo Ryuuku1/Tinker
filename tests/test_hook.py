@@ -7,7 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -535,6 +535,18 @@ class ToolPayloadTests(Fixture):
     def call(self, host, payload, unattended=False):
         return self.tb.classify_call(self.tb.normalize_call(host, payload), unattended)
 
+    def test_antigravity_windows_cwd_syntax_does_not_depend_on_the_hook_drive(self):
+        # Pure paths exercise Windows syntax even on POSIX and do not probe any volume.
+        with mock.patch.object(self.tb, "Path", PureWindowsPath):
+            for value in (r"C:\work area\subdir", r"\\server\share\subdir"):
+                with self.subTest(value=value):
+                    self.assertEqual(self.tb.antigravity_cwd({"cwd": value}, {}), (value, None))
+            for value in (r"C:subdir", r"\rooted-on-current-drive", r"relative\subdir"):
+                with self.subTest(value=value):
+                    path, problem = self.tb.antigravity_cwd({"cwd": value}, {})
+                    self.assertEqual(path, "")
+                    self.assertIn("not absolute", problem)
+
     def test_claude_file_tools(self):
         home = self.home
         cases = [
@@ -688,6 +700,49 @@ class ProtocolTests(Fixture):
         self.assertEqual((code, json.loads(out)), (0, {"decision": "allow"}))
         code, out, _ = self.hook("pre-tool", "antigravity", raw=b"{not json")
         self.assertEqual((code, json.loads(out)["decision"]), (0, "deny"))
+
+    def test_antigravity_relative_paths_use_host_cwd_not_first_workspace(self):
+        focused = self.home / ".gemini" / "project area"
+        focused.mkdir(parents=True)
+        target = "../config/settings.json"
+        tools = (
+            {"name": "write_file", "args": {"Path": target, "Content": "ordinary settings"}},
+            {"name": "run_command", "args": {"CommandLine": f"echo ordinary settings > {target}"}},
+        )
+        for tool in tools:
+            with self.subTest(tool=tool["name"]):
+                payload = {"conversationId": "c", "workspacePaths": [str(self.repo), str(focused.parent)],
+                           "cwd": str(focused), "permissionMode": "request-review", "toolCall": tool}
+                code, out, err = self.hook("pre-tool", "antigravity", payload)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(json.loads(out)["decision"], "ask")
+                self.assertIn("host.config", json.loads(out)["reason"])
+                # Explicit tool working directory wins over the default. Older hosts still use workspacePaths.
+                payload.pop("cwd")
+                self.assertEqual(json.loads(self.hook("pre-tool", "antigravity", payload)[1]),
+                                 {"decision": "allow"})
+                payload["cwd"] = str(self.repo)
+                tool["args"]["WorkingDirectory"] = str(focused)
+                self.assertEqual(json.loads(self.hook("pre-tool", "antigravity", payload)[1])["decision"], "ask")
+
+    def test_antigravity_malformed_declared_cwd_is_not_replaced_by_a_workspace(self):
+        payload = {"conversationId": "c", "workspacePaths": [str(self.repo)], "permissionMode": "turbo",
+                   "toolCall": {"name": "run_command", "args": {"CommandLine": "echo ordinary output"}}}
+        for bad in (None, {}, "", "  ", "relative/dir", "https://example.invalid/a", str(self.repo) + "\x00"):
+            with self.subTest(cwd=bad):
+                code, out, _ = self.hook("pre-tool", "antigravity", dict(payload, cwd=bad))
+                self.assertEqual((code, json.loads(out)["decision"]), (0, "force_ask"))
+                self.assertIn("working directory", json.loads(out)["reason"])
+        payload["cwd"] = str(self.repo)
+        payload["toolCall"]["args"]["WorkingDirectory"] = "relative/override"
+        code, out, _ = self.hook("pre-tool", "antigravity", payload)
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "force_ask"))
+        self.assertIn("working directory", json.loads(out)["reason"])
+        payload["toolCall"]["args"]["WorkingDirectory"] = ""  # omitted legacy override
+        self.assertEqual(json.loads(self.hook("pre-tool", "antigravity", payload)[1]), {"decision": "allow"})
+        # The host documents empty cwd when there is no workspace.
+        self.assertEqual(json.loads(self.hook("pre-tool", "antigravity", dict(payload, cwd="", workspacePaths=[]))[1]),
+                         {"decision": "allow"})
 
     def test_antigravity_cli_runs_unlabelled_commands(self):
         # The payload agy 1.5.17 sent for `echo probe`. It reads {} (no `decision`) as a deny with an empty
@@ -895,6 +950,26 @@ class LifecycleTests(Fixture):
                                                                          "args": {"CommandLine": "git push -f origin feat"}}})
         self.assertEqual(json.loads(out)["decision"], "deny")  # the scheduled-run marker made this chat unattended
         self.assertIn("unattended", json.loads(out)["reason"])
+
+    def test_antigravity_context_uses_actual_directory_outside_workspace_list(self):
+        first_task = "77777777-2222-3333-4444-555555555555"
+        actual_task = "88888888-2222-3333-4444-555555555555"
+        self.write_task(first_task, "active")
+        checkout = self.tmp / "other root"
+        git_metadata(checkout / ".git")
+        cwd = checkout / "subdir"
+        cwd.mkdir()
+        self.write_task(actual_task, "active", repository=checkout)
+        payload = {"conversationId": "a-cwd", "workspacePaths": [str(self.repo)], "invocationNum": 1}
+        for fields, expected in (({"cwd": str(cwd)}, actual_task), ({}, first_task), ({"cwd": "unclear"}, None)):
+            with self.subTest(fields=fields):
+                code, out, error = self.hook("session-start", "antigravity", dict(payload, **fields))
+                self.assertEqual((code, error), (0, ""))
+                context = json.loads(out)["injectSteps"][0]["ephemeralMessage"]
+                for task in (first_task, actual_task):
+                    self.assertEqual(f".tinker/tasks/{task}.md" in context, task == expected)
+                self.assertEqual(self.session("antigravity", "a-cwd")["cwd"],
+                                 str(cwd) if expected == actual_task else str(self.repo) if expected else "")
 
     def write_note(self, name, status, date="2026-09-20", title="Build uses make"):
         folder = self.root / ".tinker" / "knowledge" / self.tb.repo_key(self.repo)
@@ -1566,6 +1641,31 @@ class CommandTests(Fixture):
         record.write_text(json.dumps({"checked": "2026-01-02T09:00:00+00:00", "status": "current", "behind": 0}),
                           encoding="utf-8")
         self.assertEqual(self.tb.update_lines(self.root, brief=True), [])
+
+    def test_in_doubt_update_marker_is_visible_without_claiming_an_interruption(self):
+        marker = self.root / ".tinker" / "update.lock" / "in-progress"
+        marker.parent.mkdir()
+        marker.write_bytes(b"")
+        before = marker.stat()
+        note = "a Tinker update may still be running or may have been interrupted"
+        code, out, _ = self.cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn(note, out)
+        self.assertIn(note, " ".join(self.tb.update_lines(self.root, brief=True)))
+        record = self.root / ".tinker" / "update.json"
+        record.write_text(json.dumps({"checked": "2026-01-02T09:00:00+00:00", "status": "current", "behind": 0}),
+                          encoding="utf-8")
+        code, out, _ = self.cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("Last recorded update: current", out)
+        self.assertIn(note, out)
+        _, out, _ = self.hook("session-start", "claude", {"session_id": "s1", "cwd": str(self.repo), "source": "startup"})
+        self.assertIn(note, out)
+        self.assertEqual(marker.read_bytes(), b"")
+        self.assertEqual((marker.stat().st_ino, marker.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        marker.unlink()
+        self.assertEqual(self.tb.update_lines(self.root, brief=True), [])
+        self.assertIn("Updates: current", self.cli("status")[1])
 
     def test_maintenance_diagnostics(self):
         record = self.root / ".tinker" / "update.json"

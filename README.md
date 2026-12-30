@@ -116,9 +116,15 @@ loaded the plugin. Installer activation for Claude/Codex requires the expected e
 in the selected home's settings in addition to the CLI response. If `CODEX_HOME`
 or `CLAUDE_CONFIG_DIR` redirects a host elsewhere, native registration/removal is
 refused until the directory matches the selected home; missing or skipped native
-commands leave pending render-only work. Then restart the apps. In Codex, trust the
-hooks in `/hooks` after every install. In
-Claude Code the front door is `/tinker:tinker` and the teammates are `tinker:<role>`.
+commands leave pending render-only work. Then restart the apps. Codex plugin
+registration does not prove that the hooks were discovered or trusted. The upstream
+Codex CLI 0.175.0 stable release introduced
+[Agent Plugins hook discovery](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/tests/suite/hooks.rs#L4804-L4885);
+older builds may register the plugin without loading its hooks. Update the actual
+CLI or Desktop host if needed, restart it, and verify that the Tinker entries appear
+in `/hooks` before reviewing and trusting them after every install. If they do not
+appear, do not assume the Tinker gate is active. In Claude Code the front door is
+`/tinker:tinker` and the teammates are `tinker:<role>`.
 Uninstall with `python scripts/install_apps.py --uninstall`.
 
 Where another Tinker installation already owns `~/.tinker` or is enabled (for example
@@ -242,9 +248,23 @@ python scripts/update.py --no-packages  # skip third-party skills
 without commits of its own (otherwise it says why and changes nothing), then re-runs
 the installer for each installation made from this checkout that is stale, with the
 apps, interpreter and `--instance` it recorded. Run it yourself: like the installer,
-the gate refuses it inside an agent, except `--check` and `--dry-run`. Each run records
-its result in `.tinker/update.json`, which `/tinker status` and the session-start note
-read. Restart refreshed apps afterward.
+the gate refuses it inside an agent, except `--check` and `--dry-run`. A
+completed run records its result in `.tinker/update.json` unless it is a dry
+run. `/tinker status` and the session-start note read that file. Restart
+refreshed apps afterward.
+
+Manual updates, scheduled checks and dry runs serialize on a native lock in
+`.tinker/update.lock`. Use a local filesystem with reliable native locking;
+network mounts are unsupported. The guard directory persists between runs and
+must not be removed or renamed, including its Windows lease file. A dry run may
+create this lock bookkeeping but does not record an update result. Before
+migrating, stop any older update or check against this checkout. Only remove an
+old regular `.tinker/update.lock` file after verifying it is abandoned. If the
+updater is forcibly interrupted or it times out waiting for Git, a subprocess
+may still be alive.
+The next update refuses to proceed while `.tinker/update.lock/in-progress`
+exists. After verifying the earlier updater and its subprocesses have stopped,
+remove only that marker, not the guard directory or lease.
 
 Reinstalls by the updater leave the scheduled check alone, including a disabled task
 or a custom interval. Manual updates can refresh skills even when Git is current.

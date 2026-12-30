@@ -212,20 +212,26 @@ def lock_identity(st):
 
 class Lock:
     """Native, nonblocking exclusion for cooperating sweeps on the same local temp root."""
+    _guard_name = "tinker-cleanup.lock"
+    _scope_name = "temp root"
+    _operation_name = "cleanup"
+    _legacy_owners = "sweeps"
+
     def __init__(self, temp, dry_run=False):
         self.temp = Path(temp)
-        self.path = self.temp / "tinker-cleanup.lock"
+        self.path = self.temp / self._guard_name
         self.dry_run = dry_run
         self.fd = None
         self._windows_locked = False
         self.held = False
         self.advisory = False
         self.error = None
+        self._held_scope = None
 
     def _verify_scope(self, root_id, guard_id=None):
         if lock_identity(managed_stat(self.temp, self.temp, "dir")) != root_id or (
                 guard_id is not None and lock_identity(managed_stat(self.temp, self.path, "dir")) != guard_id):
-            raise ValueError("the temp root or cleanup guard changed or is unavailable")
+            raise ValueError(f"the {self._scope_name} or {self._operation_name} guard changed or is unavailable")
 
     def _verify_fd(self, root_id, guard_id, target, expected):
         self._verify_scope(root_id, guard_id)
@@ -238,10 +244,10 @@ class Lock:
         else:
             named = managed_stat(self.temp, target, "dir")
             if linked(info) or not stat.S_ISDIR(info.st_mode):
-                raise ValueError("the opened cleanup guard is not a real directory")
+                raise ValueError(f"the opened {self._operation_name} guard is not a real directory")
         actual = lock_identity(info)
         if actual is None or actual != lock_identity(named) or (expected is not None and actual != expected):
-            raise ValueError("the cleanup lock changed or has no verifiable identity")
+            raise ValueError(f"the {self._operation_name} lock changed or has no verifiable identity")
 
     def _open_windows_lease(self, root_id, guard_id, target, nofollow):
         flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | nofollow
@@ -270,7 +276,7 @@ class Lock:
         try:
             root_id = lock_identity(managed_stat(self.temp, self.temp, "dir"))
             if root_id is None:
-                raise ValueError("the temp root is not an available real directory with a verifiable identity")
+                raise ValueError(f"the {self._scope_name} is not an available real directory with a verifiable identity")
             try:
                 entry = os.lstat(self.path)
             except FileNotFoundError:
@@ -286,11 +292,12 @@ class Lock:
                     pass
                 entry = os.lstat(self.path)
             if not linked(entry) and stat.S_ISREG(entry.st_mode):
-                raise ValueError("a legacy cleanup marker exists; stop all older sweeps and upgrade them. "
+                raise ValueError(f"a legacy {self._operation_name} marker exists; stop all older "
+                                 f"{self._legacy_owners} and upgrade them. "
                                  "Only an operator who verifies it is abandoned should remove the old marker")
             guard_id = lock_identity(entry)
             if linked(entry) or not stat.S_ISDIR(entry.st_mode) or guard_id is None:
-                raise ValueError("the cleanup guard is not a real directory with a verifiable identity")
+                raise ValueError(f"the {self._operation_name} guard is not a real directory with a verifiable identity")
             self._verify_scope(root_id, guard_id)
             nofollow = getattr(os, "O_NOFOLLOW", 0)
             if os.name == "nt":
@@ -326,6 +333,7 @@ class Lock:
                     self._verify_fd(root_id, guard_id, target, expected)
                     return self
             self._verify_fd(root_id, guard_id, target, expected)
+            self._held_scope = (root_id, guard_id)
             self.held = True
         except (OSError, ValueError, ImportError) as exc:
             self.error = f"lock unavailable at {self.path}: {exc}"
@@ -353,6 +361,7 @@ class Lock:
         # The kernel also releases on process exit. Never unlink the guard or
         # lease: a second inode would create an independent exclusion domain.
         self._close()
+        self._held_scope = None
         self.held = False
 
 

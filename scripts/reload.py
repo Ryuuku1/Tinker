@@ -12,6 +12,8 @@ branches are untouched and nothing is pushed. --dry-run changes nothing but the 
 Exit 1 on invalid targets or required Git command failures. Standard library only.
 """
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -36,6 +38,17 @@ REPOSITORY_ENV = frozenset("""
     GIT_INTERNAL_SUPER_PREFIX GIT_NAMESPACE GIT_OBJECT_DIRECTORY GIT_PREFIX
     GIT_QUARANTINE_PATH GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE GIT_WORK_TREE
 """.split())
+_PROPAGATE_GIT_TIMEOUTS = ContextVar("reload_propagate_git_timeouts", default=False)
+
+
+@contextmanager
+def propagate_git_timeouts():
+    """Let the updater preserve its in-progress marker on an uncertain child exit."""
+    token = _PROPAGATE_GIT_TIMEOUTS.set(True)
+    try:
+        yield
+    finally:
+        _PROPAGATE_GIT_TIMEOUTS.reset(token)
 
 
 def git_environment(*, local_only=False):
@@ -57,6 +70,8 @@ def git_process(cwd, *args, local_only=False):
                               env=git_environment(local_only=local_only), timeout=300,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.TimeoutExpired) and _PROPAGATE_GIT_TIMEOUTS.get():
+            raise
         return subprocess.CompletedProcess(command, 1, b"", str(error).encode("utf-8", errors="replace"))
 
 

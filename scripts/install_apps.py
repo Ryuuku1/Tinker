@@ -731,7 +731,8 @@ class Installer:
         if app == "claude":
             off = f"; claude plugin disable {self.plugin_id} --scope user" if app in self.beside else ""
             return f"claude plugin marketplace add {bundle}; claude plugin install {self.plugin_id} --scope user{off}"
-        return f"codex plugin marketplace add {bundle}; codex plugin add {self.plugin_id}; then trust the hooks in /hooks"
+        return (f"codex plugin marketplace add {bundle}; codex plugin add {self.plugin_id}; then restart a compatible "
+                "Codex host, verify the Tinker hooks appear in /hooks, and trust them")
 
     def antigravity_recovery(self, registration):
         if registration == "disabled":
@@ -951,8 +952,10 @@ class Installer:
             elif registered:
                 self.step(app, "Next", {
                     "claude": "Start a new chat; skills appear as /tinker:<skill>, teammates as @agent-tinker:<role>.",
-                    "codex": "Restart Codex and trust the Tinker hooks in /hooks (needed after every install); "
-                             "skills appear as $<skill>, teammates as @tinker-<role>.",
+                    "codex": "Plugin registered; Agent Plugins hook discovery requires a supporting host "
+                             "(upstream stable Codex CLI 0.175.0 or later). Update older hosts, restart, and review/trust "
+                             "the Tinker hooks in /hooks after every install; if they do not appear, do not assume "
+                             "the gate is active. Skills appear as $<skill>, teammates as @tinker-<role>.",
                     "antigravity": "Restart Antigravity; the rule, skills and tinker-<role> agents load from the plugin."}[app])
         # A host not being reinstalled can still change its registration outside the installer. Record
         # the current Antigravity setting without promoting a previously render-only copy to active.

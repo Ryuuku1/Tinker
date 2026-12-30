@@ -138,6 +138,60 @@ class AgyParseTests(unittest.TestCase):
                          (10, 2, 1))  # each step once, though it streams ACTIVE then DONE or ERROR
         self.assertEqual(parsed["init"]["model"], "gemini-4-hydrogen-xhigh")
 
+    def test_latest_answer_must_complete_even_when_result_reports_success(self):
+        def response(index, state, text):
+            return {"event": "step_update", "step_update": {"step_index": index,
+                    "step_type": "agent_response", "state": state, "text_delta": text}}
+
+        result = {"event": "result", "result": {"status": "SUCCESS"}}
+        previous = response(1, "DONE", "earlier status")
+        for state, text in (("ACTIVE", "unfinished"), ("ERROR", "interrupted"),
+                            (None, "unverified"), ("DONE", "")):
+            with self.subTest(state=state, text=text):
+                events = [previous, response(2, state, text), result]
+                parsed = eval_hosts.parse_agy(events)
+                self.assertIsNotNone(parsed["error"])
+                self.assertEqual(parsed["final"], "")
+        tool_error = {"event": "step_update", "step_update": {"step_index": 0,
+                      "step_type": "tool", "state": "ERROR", "tool_name": "read_file"}}
+        parsed = eval_hosts.parse_agy([tool_error, previous, response(2, "ACTIVE", "hel"),
+                                       response(2, "DONE", "lo"), result])
+        self.assertIsNone(parsed["error"])
+        self.assertEqual(parsed["final"], "hello")
+        self.assertEqual(parsed["turns"], 2)
+
+    def test_out_of_order_and_malformed_step_indices_cannot_mask_incomplete_answer(self):
+        def response(index, state, text):
+            return {"event": "step_update", "step_update": {"step_index": index,
+                    "step_type": "agent_response", "state": state, "text_delta": text}}
+
+        result = {"event": "result", "result": {"status": "SUCCESS"}}
+        for events in (
+            [response(2, "ACTIVE", "unfinished"), response(1, "DONE", "earlier"), result],
+            [response(None, "ACTIVE", "partial"), response(None, "DONE", "another"), result],
+            [response(None, "DONE", "nameless"), result],
+            [response(True, "DONE", "bool"), result],
+            [response(-1, "DONE", "negative"), result],
+            [response("1", "DONE", "string"), result],
+        ):
+            with self.subTest(events=events):
+                self.assertIsNotNone(eval_hosts.parse_agy(events)["error"])
+        parsed = eval_hosts.parse_agy([response(2, "DONE", "latest"), response(1, "DONE", "earlier"), result])
+        self.assertIsNone(parsed["error"])
+        self.assertEqual(parsed["final"], "latest")
+
+    def test_recorded_final_step_without_done_is_invalid(self):
+        final_index = max(e["step_update"]["step_index"] for e in self.events
+                          if e.get("event") == "step_update" and
+                          e["step_update"].get("step_type") == "agent_response")
+        for state in ("ACTIVE", "ERROR", None):
+            with self.subTest(state=state):
+                events = [dict(e, step_update=dict(e["step_update"], state=state))
+                          if e.get("event") == "step_update" and
+                          e["step_update"].get("step_index") == final_index and
+                          e["step_update"].get("state") == "DONE" else e for e in self.events]
+                self.assertIsNotNone(eval_hosts.parse_agy(events)["error"])
+
     def test_a_run_without_a_good_result_fails(self):
         cut = [e for e in self.events if e.get("event") != "result"]
         self.assertEqual(eval_hosts.parse_agy(cut)["error"], "no result event")
@@ -1016,6 +1070,36 @@ class NativeProcessTests(TempCase):
                 f"time.sleep({delay})\nsys.exit({code})\n")
         eval_hosts.run_once([PYTHON, "-c", fake, str(folder / "answer.txt")], None, work, folder, timeout)
         return folder
+
+    def test_verified_agy_requires_stream_completion_not_unrequested_answer_file(self):
+        case = {"graders": [{"name": "text", "type": "regex", "pattern": "hello"},
+                            {"name": "judged", "type": "llm", "criteria": "answers"}]}
+        for state, expected in (("DONE", 1.0), ("ACTIVE", None), ("ERROR", None)):
+            with self.subTest(state=state):
+                folder = self.tmp / state
+                (folder / "work").mkdir(parents=True)
+                events = [{"event": "step_update", "step_update": {"step_index": 0,
+                           "step_type": "agent_response", "state": state, "text_delta": "hello"}},
+                          {"event": "result", "result": {"status": "SUCCESS"}}]
+                (folder / "events.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n", encoding="utf-8")
+                (folder / "answer.txt").write_text("unrequested answer", encoding="utf-8")
+                (folder / "process.json").write_text(json.dumps({"exitStatus": 0, "timedOut": False,
+                                                                   "timeoutSeconds": 5}), encoding="utf-8")
+                (folder / "stderr.txt").write_bytes(b"")
+                data = eval_hosts.snapshot_files(folder / "work")
+                eval_hosts.capture_workspace(folder, eval_hosts.file_hashes(data), data)
+                for strict in (True, False):  # regrading a captured receipt follows the same contract
+                    with mock.patch.object(eval_hosts, "grade_llm", return_value=(True, "ok", 0.1)) as judge:
+                        run = eval_hosts.grade_run("agy", case, folder, require_process_evidence=strict,
+                                                   require_workspace_evidence=strict)
+                        self.assertTrue(run["workspaceVerified"])
+                        self.assertEqual(run["score"], expected)
+                        if expected is None:
+                            self.assertIsNotNone(run["error"])
+                            judge.assert_not_called()
+                        else:
+                            self.assertIsNone(run["error"])
+                            judge.assert_called_once()
 
     def test_completion_and_answer_do_not_override_nonzero_native_exit(self):
         for host in ("codex", "agy"):

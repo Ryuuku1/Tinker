@@ -722,6 +722,17 @@ class ActivationTests(InstallCase):
         self.assertTrue((self.bundle() / ".claude-plugin" / "plugin.json").is_file())  # kept: recovery needs it
         self.assertFalse(self.steps("Next"))
 
+    def test_codex_registration_guidance_distinguishes_hooks_from_plugin_enablement(self):
+        self.fake_cli()
+        self.assertEqual(self.install(apps=("codex",)), 0, "\n".join(self.lines))
+        record = self.record()["apps"]["codex"]
+        self.assertEqual(record["registration"], "enabled")
+        self.assertEqual(record["activated"], record["rendered"])
+        guidance = "\n".join(self.steps("Next"))
+        self.assertIn("0.175.0", guidance)
+        self.assertIn("/hooks", guidance)
+        self.assertIn("do not assume", guidance)
+
     def test_registration_is_recorded_as_each_app_reports_it(self):
         self.fake_cli()
         self.assertEqual(self.install(), 0, "\n".join(self.lines))

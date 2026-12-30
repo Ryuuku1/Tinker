@@ -150,6 +150,7 @@ def parse_agy(events, answer=""):
     streams as ACTIVE updates (an answer's text_delta pieces) and ends DONE or ERROR, so each step_index counts once;
     the last answer step is the last message, as on Claude, and result.response joins every answer step."""
     init, result, steps = {}, None, {}
+    invalid_index = False
     trace_sequence, partial_positions, completed_responses, seen_tools = [], {}, set(), set()
     for event in events:
         kind = event.get("event")
@@ -160,6 +161,9 @@ def parse_agy(events, answer=""):
         elif kind == "step_update":
             step = event.get("step_update") or {}
             index = step.get("step_index")
+            if type(index) is not int or index < 0:  # a step has one nonnegative integer identity
+                invalid_index = True
+                continue
             seen = steps.setdefault(index, {"text": ""})
             seen["text"] += str(step.get("text_delta") or "")
             seen.update({k: v for k, v in step.items() if k != "text_delta"})
@@ -178,12 +182,13 @@ def parse_agy(events, answer=""):
                 elif index not in partial_positions:
                     partial_positions[index] = len(trace_sequence)
                     trace_sequence.append(("partial", index))
-    trace_blocks, tools, texts, turns = {}, [], [], 0
+    trace_blocks, tools, latest_response, latest_index, turns = {}, [], None, -1, 0
     for index, step in steps.items():
         if step.get("step_type") == "agent_response":
             turns += step.get("state") == "DONE"
+            if index > latest_index:
+                latest_index, latest_response = index, step
             if step["text"].strip():
-                texts.append(step["text"])
                 trace_blocks[index] = step["text"]
         elif step.get("step_type") in ("tool", "subagent"):
             info = step.get("tool_info") or {}
@@ -193,7 +198,11 @@ def parse_agy(events, answer=""):
                                    f"{info.get('output') or info.get('error') or ''}")
     trace = [("[response not yet complete]" if kind == "partial" else trace_blocks[index])
              for kind, index in trace_sequence if index in trace_blocks]
-    final = answer or (texts[-1] if texts else "")
+    # For native streams a partial or errored final response cannot be replaced by an earlier status message.
+    # The explicit answer argument is retained for legacy offline fixtures only.
+    completed_answer = (latest_response["text"] if latest_response is not None and
+                        latest_response.get("state") == "DONE" and latest_response["text"].strip() else "")
+    final = answer or completed_answer
     status = str((result or {}).get("status") or "")
     denied = [str(d.get("action") or d) for d in (result or {}).get("denied_actions") or [] if d]
     if result is None:
@@ -202,8 +211,11 @@ def parse_agy(events, answer=""):
         error = f"result status {status or 'missing'}: {str(result.get('error') or '')[:300]}".rstrip(": ")
     elif denied:  # a permission request print mode cannot answer ends the turn, and the status still says SUCCESS
         error = f"stopped on a permission request: {', '.join(denied)}"
+    elif invalid_index:
+        error = "invalid AGY step index"
     else:
-        error = None if final.strip() else "empty answer"
+        error = None if final.strip() else ("incomplete final answer step" if latest_response is not None and
+                                             latest_response.get("state") != "DONE" else "empty answer")
     return {"final": final, "trace": "\n\n".join(trace), "tools": tools, "usage": (result or {}).get("usage") or {},
             "turns": turns, "error": error,
             "init": {k: init.get(k) for k in ("model", "permission_mode", "cwd") if k in init}}
@@ -672,6 +684,10 @@ def grade_run(host, case, folder, claude=None, judge_model=None, *, require_proc
                         raise EvidenceError("malformed or ambiguous native event") from None
                     continue
         answer = answer_raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") if answer_raw else ""
+        # Unlike Codex -o, AGY's native command produces no answer.txt. A captured receipt binds artifacts,
+        # but cannot turn an unexpected file into proof of a completed AGY response.
+        if host == "agy" and strict_events:
+            answer = ""
         parsed = PARSERS[host](events, answer.strip() and answer)
         run_error = "; ".join(filter(None, (process_error, parsed["error"]))) or None
         raw_diff = regular_bytes(folder / "changes.json", limit=MAX_DIFF, missing=True)

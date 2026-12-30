@@ -30,16 +30,15 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import cleanup as tinker_cleanup  # noqa: E402
 import tinker_runtime  # noqa: E402
 import reload as tinker_reload  # noqa: E402
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # a windowless scheduled run must not open consoles for git
-LOCK_STALE = 15 * 60
 
 
 def record_path(root):
@@ -61,6 +60,10 @@ def git(root, *args, env=None, timeout=300):
         done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8",
                               errors="replace", stdin=subprocess.DEVNULL, env=env, timeout=timeout,
                               creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        # A timed-out process can have surviving children. Do not retry a
+        # fetch or clear the in-progress marker after uncertain termination.
+        raise
     except (OSError, subprocess.SubprocessError) as error:
         return False, [], str(error)
     lines = [line for line in done.stdout.splitlines() if line.strip()]
@@ -154,34 +157,64 @@ def save_record(root, state, scheduled=False):
         print(f"  could not record the result in {path}: {error}")
 
 
-class Lock:
-    """One update at a time per checkout: the scheduled check and a manual update may meet."""
+class Lock(tinker_cleanup.Lock):
+    """Keep fetch, installation and the status write serialized for this checkout."""
+    _guard_name = "update.lock"
+    _scope_name = "checkout state directory"
+    _operation_name = "update"
+    _legacy_owners = "updates"
 
     def __init__(self, root):
-        self.path, self.held = record_path(root).with_name("update.lock"), False
+        self.root = Path(root)
+        super().__init__(record_path(root).parent)
+        self.in_progress = self.path / "in-progress"
+        self.checkout_id = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        try:
+            self.checkout_id = tinker_cleanup.lock_identity(tinker_cleanup.managed_stat(self.root, self.root, "dir"))
+            if self.checkout_id is None:
+                raise ValueError("the checkout root is not an available real directory with a verifiable identity")
             try:
-                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-                self.held = True
-                break
+                os.mkdir(self.temp)
             except FileExistsError:
-                try:
-                    if time.time() - self.path.stat().st_mtime < LOCK_STALE:
-                        break
-                    self.path.unlink()  # left behind by a run that was killed
-                except OSError:
-                    break
-        return self
-
-    def __exit__(self, *_):
-        if self.held:
-            try:
-                self.path.unlink()
-            except OSError:
                 pass
+        except (OSError, ValueError) as exc:
+            self.error = f"lock unavailable at {self.path}: {exc}"
+            return self
+        return super().__enter__()
+
+    def _verify_scope(self, root_id, guard_id=None):
+        if tinker_cleanup.lock_identity(tinker_cleanup.managed_stat(self.root, self.root, "dir")) != self.checkout_id:
+            raise ValueError("the checkout root changed or is unavailable")
+        super()._verify_scope(root_id, guard_id)
+
+    def _verify_marker(self, identity):
+        self._verify_scope(*self._held_scope)
+        entry = tinker_cleanup.managed_stat(self.temp, self.in_progress, "file")
+        if identity is None or tinker_cleanup.lock_identity(entry) != identity or entry.st_nlink != 1:
+            raise ValueError("the update's in-progress marker changed or has no verifiable identity")
+
+    def begin_work(self):
+        # This marker outlives the process and its native lock. A killed
+        # updater can leave a Git or installer subprocess still running.
+        self._verify_scope(*self._held_scope)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.in_progress, flags, 0o600)
+        except FileExistsError as exc:
+            raise ValueError(f"an earlier update may have been interrupted; verify it and its subprocesses "
+                             f"have stopped before removing only {self.in_progress}") from exc
+        try:
+            identity = tinker_cleanup.lock_identity(os.fstat(fd))
+        finally:
+            os.close(fd)
+        self._verify_marker(identity)
+        return identity
+
+    def finish_work(self, identity):
+        self._verify_marker(identity)
+        self.in_progress.unlink()
 
 
 # ---------------------------------------------------------------- update and check
@@ -538,11 +571,25 @@ def main(argv=None):
     if args.schedule or args.unschedule:
         return schedule(ROOT, args.every_hours, remove=args.unschedule, dry_run=args.dry_run, name=args.task_name)
     with Lock(ROOT) as lock:
+        if lock.error is not None:
+            print(f"Tinker update: {lock.error}", file=sys.stderr)
+            return 1
         if not lock.held:
             print("Tinker update: another update of this checkout is running; skipped.")
             return 0
-        return update(ROOT, args.home, check=args.check, dry_run=args.dry_run, scheduled=args.scheduled,
-                      packages=not args.no_packages)
+        try:
+            marker = lock.begin_work()
+            with tinker_reload.propagate_git_timeouts():
+                code = update(ROOT, args.home, check=args.check, dry_run=args.dry_run, scheduled=args.scheduled,
+                              packages=not args.no_packages)
+            lock.finish_work(marker)
+            return code
+        except subprocess.TimeoutExpired as exc:
+            print(f"Tinker update: command timed out after {exc.timeout} seconds; verify the update and its "
+                  f"subprocesses have stopped before removing only {lock.in_progress}", file=sys.stderr)
+        except (OSError, ValueError) as exc:
+            print(f"Tinker update: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
