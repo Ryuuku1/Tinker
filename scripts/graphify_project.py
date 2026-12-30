@@ -42,11 +42,25 @@ TOO_LARGE_HTML = ('<!doctype html><meta charset="utf-8"><title>Graph too large</
                   "Query it with <code>graphify_project.py --action query</code>.</p>\n")
 
 
-def _run(args, cwd, *, env=None):
+class _CommandFailed(RuntimeError):
+    """Keep process evidence separate from the human-readable error."""
+
+    def __init__(self, message, returncode, stderr):
+        super().__init__(message)
+        self.returncode = returncode
+        lines = stderr.strip().splitlines()
+        self.stderr_last_line = lines[-1] if lines else ""
+
+
+def _run(args, cwd, *, env=None, fatal_stderr=None):
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, errors="replace", check=False)
     if result.returncode:
         detail = f"{result.stdout.strip()}\n{result.stderr.strip()}".strip()[-2000:]
-        raise RuntimeError(f"{' '.join(str(item) for item in args[:2])} failed (exit {result.returncode}): {detail}")
+        raise _CommandFailed(
+            f"{' '.join(str(item) for item in args[:2])} failed (exit {result.returncode}): {detail}",
+            result.returncode, result.stderr)
+    if fatal_stderr and any(line.startswith(fatal_stderr[0]) for line in result.stderr.splitlines()):
+        raise RuntimeError(fatal_stderr[1])
     return result.stdout.strip()
 
 
@@ -304,12 +318,23 @@ def _assert_private_files(graph_dir):
             raise ValueError(f"Graph output contains a linked graph file: {path}")
 
 
-def _valid_files(graph_dir):
+def _reject_json_constant(value):
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _valid_files(graph_dir, *, check_json=True):
     _assert_private_files(graph_dir)
     for name in ("graph.json", "manifest.json", "graph.html"):
         path = graph_dir / name
         if not path.is_file() or not path.stat().st_size:
             return False
+        if check_json and name.endswith(".json"):
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    if not isinstance(json.load(stream, parse_constant=_reject_json_constant), dict):
+                        return False
+            except (OSError, ValueError, RecursionError):
+                return False
     return True
 
 
@@ -342,7 +367,7 @@ def graph_status(project, package_root=PACKAGE_ROOT, *, worktree_path=None, tick
 
 
 def _graph_status(primary, selected, package_root, *, baseline_branch=None, graphify_bin=None,
-                  state=None, git=_git):
+                  state=None, git=_git, check_json=True):
     source = selected or primary
     scope = "worktrees" if selected else "baselines"
     graph_dir = _graph_dir(source, package_root, scope)
@@ -352,7 +377,7 @@ def _graph_status(primary, selected, package_root, *, baseline_branch=None, grap
         return result
     _identity(graph_dir, source, scope)
     data = _metadata(graph_dir)
-    if not data or not _valid_files(graph_dir):
+    if not data or not _valid_files(graph_dir, check_json=False):
         result["reason"] = "Graph files or revision metadata are missing"
         return result
     state = _state(source) if state is None else state
@@ -368,7 +393,8 @@ def _graph_status(primary, selected, package_root, *, baseline_branch=None, grap
     seed = data.get("baseline_head")
     if (not _same_path(data.get("source"), source) or data.get("head") != state["head"]
             or data.get("scope") != scope or not isinstance(seed, str)
-            or not re.fullmatch(r"[0-9a-f]{40,64}", seed)):
+            or not re.fullmatch(r"[0-9a-f]{40,64}", seed)
+            or (not selected and seed != state["head"])):
         result["reason"] = "Graph source, HEAD or seed baseline revision differs"
         return result
     version = graphify_version(graphify_bin) if graphify_bin else None
@@ -379,6 +405,9 @@ def _graph_status(primary, selected, package_root, *, baseline_branch=None, grap
         git(primary, "cat-file", "-e", data["baseline_head"] + "^{commit}")
     except RuntimeError:
         result["reason"] = "Seed baseline commit cannot be verified"
+        return result
+    if check_json and not _valid_files(graph_dir):
+        result["reason"] = "Graph files are missing, unreadable or invalid JSON"
         return result
     result.update({
         "verified": True,
@@ -438,9 +467,10 @@ def recommend_graph(project, package_root=PACKAGE_ROOT, *, worktree_path=None, t
     # Reuse the cache's source/revision checks, without calling any Graphify executable
     # or letting this advisory check authorize queries. Ensure/query reverify normally.
     cache = _graph_status(primary, selected, package_root, baseline_branch=branch,
-                          state={"head": head, "branch": branch, "dirty": False}, git=_probe_text)
+                          state={"head": head, "branch": branch, "dirty": False}, git=_probe_text,
+                          check_json=False)
     if cache["verified"]:
-        return result("skip", "A graph already matches this committed checkout")
+        return result("skip", "Graph metadata already matches this committed checkout")
     tree, complete = _probe_git(source, "ls-tree", "-r", "-z", head, allow_prefix=True)
     files, modules = _source_inventory(tree)
     details = {"source_files": files, "source_areas": modules, "inventory_complete": complete,
@@ -458,6 +488,12 @@ def _graphify(args, source, graph_dir, graphify_bin):
     # This helper's approved workflow is local code-only. Do not let a caller's
     # configured backend opt it into semantic extraction, label fallback or query logs.
     env.update(GRAPHIFY_OUT=str(graph_dir), GRAPHIFY_BACKEND="none", GRAPHIFY_QUERY_LOG_DISABLE="1")
+    if args and args[0] == "extract":
+        # Graphify can warn that writing the manifest failed but still exit zero.
+        # An old manifest is not evidence that the extraction completed.
+        return _run([graphify_bin, *args], source, env=env, fatal_stderr=(
+            "[graphify extract] warning: could not write manifest:",
+            "Graphify extraction could not write the manifest; graph is unavailable"))
     return _run([graphify_bin, *args], source, env=env)
 
 
@@ -500,9 +536,14 @@ def _extract(source, graph_dir, graphify_bin):
             raise RuntimeError(f"Graphify extraction did not produce {path}")
     try:
         _graphify(["export", "html", "--graph", str(graph_dir / "graph.json")], source, graph_dir, graphify_bin)
-    except RuntimeError as exc:
-        # Graphify refuses the interactive view of a very large graph; graph.json still answers queries.
-        if not re.search(r"too large for HTML viz", str(exc), re.IGNORECASE):
+    except _CommandFailed as exc:
+        # The known Graphify size-limit failure is an uncaught ValueError,
+        # exit 1 with the diagnostic on stderr. A signal, another exit code,
+        # stdout text or a later stderr error is not evidence of this failure.
+        if exc.returncode != 1 or not re.fullmatch(
+                r"(?:ValueError: )?Graph has \d+ nodes - too large for HTML viz "
+                r"\(limit: \d+\)\. Use --no-viz, raise GRAPHIFY_VIZ_NODE_LIMIT, or reduce input size\.",
+                exc.stderr_last_line, re.IGNORECASE):
             raise
         (graph_dir / "graph.html").write_text(TOO_LARGE_HTML, encoding="utf-8")
     if not _valid_files(graph_dir):

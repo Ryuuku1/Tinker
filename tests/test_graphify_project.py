@@ -30,6 +30,12 @@ def git(path, *args):
     return result.stdout.strip()
 
 
+def write_fixture_graph_files(graph_dir):
+    (graph_dir / "graph.json").write_text(json.dumps({"nodes": [], "links": []}), encoding="utf-8")
+    (graph_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    (graph_dir / "graph.html").write_text("<html></html>", encoding="utf-8")
+
+
 def labels(result):
     graph = json.loads(Path(result["graph_json"]).read_text(encoding="utf-8"))
     return {node.get("label") for node in graph["nodes"]}
@@ -121,8 +127,7 @@ class GraphifyProjectTests(unittest.TestCase):
         head = git(self.primary, "rev-parse", "HEAD")
         graph_dir = graph.graph_parent(self.primary, self.package, "baselines") / "graphify-out"
         graph._identity(graph_dir, self.primary.resolve(), "baselines", create=True)
-        for name in ("graph.json", "manifest.json", "graph.html"):
-            (graph_dir / name).write_text("present", encoding="utf-8")
+        write_fixture_graph_files(graph_dir)
         graph._write_revision(graph_dir, self.primary.resolve(), "baselines", head, head, "main",
                               graph.graphify_version())
         self.assertTrue(graph.graph_status(self.primary, self.package)["verified"])
@@ -157,8 +162,7 @@ class GraphifyProjectTests(unittest.TestCase):
         graph = helper()
         graph_dir = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out"
         graph._identity(graph_dir, self.alpha.resolve(), "worktrees", create=True)
-        for name in ("graph.json", "manifest.json", "graph.html"):
-            (graph_dir / name).write_text("present", encoding="utf-8")
+        write_fixture_graph_files(graph_dir)
         (graph_dir / "revision.json").write_text(json.dumps({
             "source": str(self.alpha.resolve()), "scope": "worktrees",
             "head": git(self.alpha, "rev-parse", "HEAD"), "baseline_head": "0" * 40,
@@ -303,6 +307,137 @@ class GraphifyProjectTests(unittest.TestCase):
         self.assertIn("DraftOnly", labels(refreshed))
         self.assertTrue(graph.graph_status(self.primary, self.package, worktree_path=self.alpha)["verified"])
 
+    def test_explicit_status_and_query_refuse_invalid_or_unreadable_graph_json(self):
+        graph = helper()
+        graph_dir = self.placeholder_graph(graph, self.alpha, "worktrees")
+        with mock.patch.object(graph, "graphify_version", return_value="1.0.0"), \
+                mock.patch.object(graph, "_graphify") as invoke:
+            for name in ("graph.json", "manifest.json"):
+                path = graph_dir / name
+                original = path.read_bytes()
+                for bad in (b'{"nodes":[', b'[]', b'null', b'{"value":NaN}', b'\xff'):
+                    with self.subTest(file=name, bad=bad):
+                        path.write_bytes(bad)
+                        status = graph.graph_status(self.primary, self.package, worktree_path=self.alpha)
+                        self.assertFalse(status["verified"])
+                        self.assertNotIn("graph_json", status)
+                        self.assertNotIn("graph_html", status)
+                        with self.assertRaisesRegex(RuntimeError, "No current, source-verified graph"):
+                            graph.query_graph(self.primary, "question", self.package, worktree_path=self.alpha)
+                path.write_bytes(original)
+                original_open = Path.open
+
+                def denied(candidate, *args, **kwargs):
+                    if candidate == path:
+                        raise PermissionError("fixture cannot be read")
+                    return original_open(candidate, *args, **kwargs)
+
+                with mock.patch.object(Path, "open", denied):
+                    status = graph.graph_status(self.primary, self.package, worktree_path=self.alpha)
+                    self.assertFalse(status["verified"])
+                    self.assertNotIn("graph_json", status)
+            invoke.assert_not_called()
+            self.assertTrue(graph.graph_status(self.primary, self.package, worktree_path=self.alpha)["verified"])
+
+    def test_baseline_seed_must_match_own_head_but_worktree_seed_can_differ(self):
+        graph = helper()
+        seed = git(self.primary, "rev-parse", "HEAD")
+        new_head = self.commit_file(self.primary, "newer.py", "class Newer: pass\n")
+        graph_dir = self.placeholder_graph(graph, self.primary, "baselines")
+        graph._write_revision(graph_dir, self.primary.resolve(), "baselines", new_head, seed, "main", "1.0.0")
+        with mock.patch.object(graph, "graphify_version", return_value="1.0.0"):
+            status = graph.graph_status(self.primary, self.package)
+            self.assertFalse(status["verified"])
+            self.assertNotIn("graph_json", status)
+            graph._write_revision(graph_dir, self.primary.resolve(), "baselines", new_head, new_head, "main", "1.0.0")
+            self.assertTrue(graph.graph_status(self.primary, self.package)["verified"])
+            self.placeholder_graph(graph, self.alpha, "worktrees")
+            selected = graph.graph_status(self.primary, self.package, worktree_path=self.alpha)
+            self.assertTrue(selected["verified"])
+            self.assertEqual((selected["head"], selected["baseline_head"]), (seed, new_head))
+
+    def test_successful_command_with_invalid_extraction_does_not_stamp_ready(self):
+        graph = helper()
+        graph_dir = self.placeholder_graph(graph, self.primary, "baselines")
+        self.commit_file(self.primary, "newer.py", "class Newer: pass\n")
+
+        def run(args, source, out, graphify_bin):
+            if args[0] == "extract":
+                (out / "graph.json").write_text('{"nodes":[', encoding="utf-8")
+            else:
+                (out / "graph.html").write_text("<html></html>", encoding="utf-8")
+
+        with mock.patch.object(graph, "graphify_version", return_value="1.0.0"), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph, "_graphify", side_effect=run):
+            with self.assertRaisesRegex(RuntimeError, "complete graph"):
+                graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify", baseline_branch="main")
+            self.assertIsNone(graph._metadata(graph_dir)["head"])
+            self.assertFalse(graph.graph_status(self.primary, self.package)["verified"])
+
+    def test_zero_exit_manifest_warning_cannot_stamp_a_stale_valid_manifest_ready(self):
+        graph = helper()
+        graph_dir = self.placeholder_graph(graph, self.primary, "baselines")
+        original = (graph_dir / "manifest.json").read_bytes()
+        new_head = self.commit_file(self.primary, "newer.py", "class Newer: pass\n")
+        real_run = graph.subprocess.run
+        calls = []
+        warning = ["[graphify extract] warning: could not write manifest: sensitive fixture path"]
+
+        def run(args, **kwargs):
+            if args[0] != "fake-graphify":
+                return real_run(args, **kwargs)
+            calls.append(args[1])
+            if args[1] == "extract":
+                (graph_dir / "graph.json").write_text(json.dumps({"nodes": [], "links": []}), encoding="utf-8")
+                if not warning[0].startswith("[graphify extract] warning: could not write manifest:"):
+                    (graph_dir / "manifest.json").write_text("{}", encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0, "wrote graph", warning[0])
+            (graph_dir / "graph.html").write_text("<html></html>", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "wrote HTML", "")
+
+        with mock.patch.object(graph, "graphify_version", return_value="1.0.0"), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph.subprocess, "run", side_effect=run):
+            with self.assertRaisesRegex(RuntimeError, "could not write the manifest") as raised:
+                graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify", baseline_branch="main")
+            self.assertNotIn("sensitive fixture path", str(raised.exception))
+            self.assertEqual(calls, ["extract"])
+            self.assertEqual((graph_dir / "manifest.json").read_bytes(), original)
+            self.assertIsNone(graph._metadata(graph_dir)["head"])
+            self.assertFalse(graph.graph_status(self.primary, self.package)["verified"])
+            warning[0] = "warning: optional plugin missing"
+            result = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify", baseline_branch="main")
+            self.assertEqual((result["status"], result["head"]), ("updated", new_head))
+            self.assertTrue(graph.graph_status(self.primary, self.package)["verified"])
+
+    def test_manifest_warning_handling_does_not_apply_to_other_commands(self):
+        graph = helper()
+        warning = "[graphify extract] warning: could not write manifest: fixture"
+        with mock.patch.object(graph.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "ok", warning)):
+            self.assertEqual(graph._graphify(["query", "question"], self.primary, self.package, "graphify"), "ok")
+            self.assertEqual(graph._run(["git", "status"], self.primary), "ok")
+
+    def test_recommendation_checks_only_metadata_and_does_not_authorize_invalid_graph(self):
+        graph = helper()
+        self.add_sources(self.primary, ("src", 199))
+        graph_dir = self.placeholder_graph(graph, self.primary, "baselines")
+        (graph_dir / "graph.json").write_text('{"nodes":[', encoding="utf-8")
+        original_open = Path.open
+
+        def guarded(candidate, *args, **kwargs):
+            if candidate in (graph_dir / "graph.json", graph_dir / "manifest.json"):
+                raise AssertionError("advisory read graph content")
+            return original_open(candidate, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", guarded), \
+                mock.patch.object(graph, "graphify_version", side_effect=AssertionError("Graphify ran")):
+            result = self.recommend(graph)
+        self.assertEqual(result["decision"], "skip")
+        self.assertNotIn("verified", result)
+        with mock.patch.object(graph, "graphify_version", return_value="1.0.0"):
+            self.assertFalse(graph.graph_status(self.primary, self.package)["verified"])
+
     def test_tinker_graphify_commands_keep_backend_and_query_logging_off(self):
         graph = helper()
         with mock.patch.dict(os.environ, {"GRAPHIFY_BACKEND": "claude-cli", "GRAPHIFY_QUERY_LOG_DISABLE": "0"}), \
@@ -336,22 +471,43 @@ class GraphifyProjectTests(unittest.TestCase):
         graph = helper()
         graph_dir = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out"
         graph_dir.mkdir(parents=True)
-        error = ["graphify export failed (exit 1): 6000 communities, too large for HTML viz"]
+        diagnostic = ("Graph has 6000 nodes - too large for HTML viz (limit: 5000). "
+                      "Use --no-viz, raise GRAPHIFY_VIZ_NODE_LIMIT, or reduce input size.")
+        traceback = "Traceback (most recent call last):\nValueError: " + diagnostic
+        completed = [(1, "", traceback)]
 
-        def run(args, source, out, graphify_bin):
-            if args[0] != "extract":
-                raise RuntimeError(error[0])
-            for name in ("graph.json", "manifest.json"):
-                (out / name).write_text("{}", encoding="utf-8")
-            return ""
+        def run(args, **kwargs):
+            if args[1] == "extract":
+                (graph_dir / "graph.json").write_text(json.dumps({"nodes": [], "links": []}), encoding="utf-8")
+                (graph_dir / "manifest.json").write_text("{}", encoding="utf-8")
+                return subprocess.CompletedProcess(args, 0, "wrote graph", "")
+            self.assertEqual(args[1], "export")
+            return subprocess.CompletedProcess(args, *completed[0])
 
-        with mock.patch.object(graph, "_graphify", run):
+        with mock.patch.object(graph.subprocess, "run", side_effect=run):
+            for stderr in (diagnostic, "ValueError: " + diagnostic, traceback):
+                with self.subTest(stderr=stderr):
+                    completed[0] = (1, "benign stdout", stderr)
+                    graph._extract(self.alpha, graph_dir, "graphify")
+                    self.assertIn("too large", (graph_dir / "graph.html").read_text(encoding="utf-8"))
+                    self.assertTrue(graph._valid_files(graph_dir))
+            for failure in ((1, "", "disk full"),
+                            (1, "", "PermissionError opening /fixture/too large for HTML viz/graph.json"),
+                            (1, "", traceback + "\nOSError: disk full"),
+                            (-9, "", traceback),
+                            (2, "", traceback),
+                            (1, "ValueError: " + diagnostic, ""),
+                            (1, "ValueError: " + diagnostic, "OSError: disk full")):
+                with self.subTest(failure=failure):
+                    completed[0] = failure
+                    with self.assertRaisesRegex(RuntimeError, f"failed \\(exit {failure[0]}\\)"):
+                        graph._extract(self.alpha, graph_dir, "graphify")
+                    self.assertFalse((graph_dir / "graph.html").exists())
+
+        # A RuntimeError without process evidence must not authorize the fallback.
+        with mock.patch.object(graph, "_graphify", side_effect=(None, RuntimeError(traceback))), \
+                self.assertRaisesRegex(RuntimeError, "too large"):
             graph._extract(self.alpha, graph_dir, "graphify")
-            self.assertIn("too large", (graph_dir / "graph.html").read_text(encoding="utf-8"))
-            self.assertTrue(graph._valid_files(graph_dir))
-            error[0] = "graphify export failed (exit 1): disk full"
-            with self.assertRaisesRegex(RuntimeError, "disk full"):
-                graph._extract(self.alpha, graph_dir, "graphify")
         self.assertFalse((graph_dir / "graph.html").exists())
 
     def test_a_new_graphify_release_rebuilds_from_scratch_and_reseeds_worktrees(self):
@@ -361,10 +517,10 @@ class GraphifyProjectTests(unittest.TestCase):
         def run(args, source, graph_dir, graphify_bin):
             manifest = graph_dir / "manifest.json"
             if args[0] == "extract":  # record the scope and the index an incremental run would start from
-                extracts.append((graph_dir.parts[-3], manifest.read_text(encoding="utf-8")
+                extracts.append((graph_dir.parts[-3], json.loads(manifest.read_text(encoding="utf-8"))["fixture_release"]
                                  if manifest.is_file() else None))
-                (graph_dir / "graph.json").write_text(json.dumps({"nodes": []}), encoding="utf-8")
-                manifest.write_text(release[0], encoding="utf-8")
+                (graph_dir / "graph.json").write_text(json.dumps({"nodes": [], "links": []}), encoding="utf-8")
+                manifest.write_text(json.dumps({"fixture_release": release[0]}), encoding="utf-8")
             else:
                 (graph_dir / "graph.html").write_text("<html></html>", encoding="utf-8")
             return ""
@@ -412,8 +568,7 @@ class GraphifyProjectTests(unittest.TestCase):
         seed = git(self.primary, "rev-parse", "HEAD")
         graph_dir = graph.graph_parent(source, self.package, scope) / "graphify-out"
         graph._identity(graph_dir, source.resolve(), scope, create=True)
-        for name in ("graph.json", "manifest.json", "graph.html"):
-            (graph_dir / name).write_text("present", encoding="utf-8")
+        write_fixture_graph_files(graph_dir)
         graph._write_revision(graph_dir, source.resolve(), scope, head, seed,
                               "main" if scope == "baselines" else None, "1.0.0")
         return graph_dir

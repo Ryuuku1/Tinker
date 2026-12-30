@@ -591,9 +591,13 @@ python scripts/graphify_project.py <absolute-primary-path> --action query --work
 python scripts/graphify_project.py <absolute-primary-path> --action cleanup --worktree-path <absolute-worktree-path>
 ```
 
-`status` returns graph and HTML paths only when the worktree graph matches its clean
-`HEAD` and recorded baseline commit; queries never fall back to an older graph.
-Cleanup removes only that worktree's transient `cache/`. Each graph records the
+`status` returns graph and HTML paths only when the recorded source and revision
+match the clean `HEAD` and recorded baseline commit (a baseline records its own
+`HEAD` as its seed). Explicit status and extraction also check that the graph and
+manifest are readable JSON objects. This is a revision and file-format check, not
+proof of semantic graph completeness. Recommendation remains metadata-only;
+queries do not fall back to an older graph. Cleanup removes only that worktree's
+transient `cache/`. Each graph records the
 Graphify release that built it; after an upgrade the baseline is extracted from scratch
 and worktree graphs reseed from it, because node ids change between releases. A graph
 too large for Graphify's interactive view gets a placeholder `graph.html` and still
