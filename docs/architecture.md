@@ -117,11 +117,19 @@ A typed grant binds to a versioned operation fingerprint: host, chat, tool, work
 directory and the complete tool input, including edit and patch contents, argv array
 boundaries and scheduler target, prompt and timing. Only a command call's
 `description` label (documented by Claude Code; the model rewrites it between
-retries) is excluded, for every host. Requests
-store the fingerprint and a bounded description, never file contents. A grant lasts
-30 minutes and is consumed once through an exclusive claim file, because concurrent
-renames of one file can all succeed on Windows. Records without a fingerprint, from
-earlier runtimes, are expired.
+retries) is excluded, for every host. Requests store the fingerprint (a digest,
+not a copy of the complete input) and a bounded description. File and patch tool
+descriptions show target paths instead of their content fields, but command
+arguments and schedule excerpts may include inline contents or sensitive data.
+Treat local approval records as sensitive and avoid putting secrets in command
+arguments or schedule prompts. The records may remain after approval expires or
+is consumed; expiration limits authority, not data retention. Global `status`
+shows pending request IDs, originating host/chat, recognized tool (or "unknown
+tool") and labels, without operation descriptions. Review the operation and
+approve only in the originating chat. A grant lasts 30 minutes and is consumed
+once through an exclusive claim file, because concurrent renames of one file can
+all succeed on Windows. Records without a fingerprint, from earlier runtimes,
+are expired.
 
 The gate classifies text and structured input; variables, encoded or generated
 commands can escape it, and any process an agent starts could forge state. It is a

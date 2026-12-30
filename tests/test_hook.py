@@ -836,6 +836,55 @@ class ApprovalTests(Fixture):
         self.assertIn("belongs to another chat", self.approve(request, session="s2"))
         self.assertEqual(self.hook("pre-tool", "codex", self.bash("git push --force origin feat", "s1"))[0], 2)
 
+    def test_originating_chat_retains_exact_approval_details_and_single_use(self):
+        # The hook merely judges these synthetic inputs; no command or schedule is executed.
+        for host, payload, field, marker in (
+                ("codex", self.bash("gh secret set FIXTURE_SECRET --body SYNTHETIC_COMMAND_42" + "x" * 350,
+                                    "command-origin"), "command", "SYNTHETIC_COMMAND_42"),
+                ("claude", dict(self.bash("", "schedule-origin", tool="mcp__scheduled-tasks__create_scheduled_task",
+                                          permission_mode="dontAsk"),
+                                tool_input={"taskId": "fixture", "prompt": "SYNTHETIC_PROMPT_42" + "x" * 150,
+                                            "cronExpression": "0 3 * * *"}), "prompt", "SYNTHETIC_PROMPT_42")):
+            with self.subTest(host=host):
+                session = payload["session_id"]
+                code, _, error = self.hook("pre-tool", host, payload)
+                self.assertEqual(code, 2, error)
+                request = re.search(r"approve (APR-[0-9a-f]{8})", error).group(1)
+                path = self.tb.approvals_dir() / (request + ".json")
+                original = json.loads(path.read_text(encoding="utf-8"))
+                self.assertIn(marker, original["operation"])
+
+                # New context excludes other chats and the same session id on a different host.
+                other_host = "claude" if host == "codex" else "codex"
+                for h, chat in ((host, "different-" + session), (other_host, session)):
+                    _, output, _ = self.hook("prompt-submit", h, {"session_id": chat, "cwd": str(self.repo),
+                                                                  "prompt": "ordinary user turn"})
+                    self.assertNotIn(marker, output)
+                    self.assertNotIn(request, output)
+                    denial = self.approve(request, session=chat, host=h)
+                    self.assertIn("belongs to another chat", denial)
+                    self.assertNotIn(marker, denial)
+
+                approval_context = self.approve(request, session=session, host=host)
+                self.assertIn("the user approved", approval_context)
+                self.assertIn(marker, approval_context)
+                granted = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(granted["operation"], original["operation"])
+                self.assertEqual(granted["fingerprint"], original["fingerprint"])
+
+                # Change text beyond the bounded description. Even the same
+                # displayed operation cannot authorize a different full input.
+                changed = dict(payload, tool_input=dict(payload["tool_input"]))
+                changed["tool_input"][field] += "different"
+                self.assertEqual(self.tb.describe(self.tb.normalize_call(host, changed)), original["operation"])
+                self.assertNotEqual(self.tb.fingerprint(self.tb.normalize_call(host, changed)), original["fingerprint"])
+                self.assertEqual(self.hook("pre-tool", host, changed)[0], 2)
+                self.assertEqual(self.hook("pre-tool", host, payload)[:2], (0, ""))
+                used = json.loads(path.with_suffix(".used").read_text(encoding="utf-8"))
+                self.assertEqual(used["operation"], original["operation"])
+                self.assertEqual(used["fingerprint"], original["fingerprint"])
+                self.assertEqual(self.hook("pre-tool", host, payload)[0], 2)
+
     def test_grant_matches_exact_case_and_directory(self):
         request = self.deny_id("git push origin :old")
         self.approve(request)
@@ -1682,6 +1731,65 @@ class CommandTests(Fixture):
         self.assertRegex(out, r"APR-[0-9a-f]{8} codex/c1 \(git\.forcePush\)")
         self.assertIn(f"{task} blocked", out)
 
+    def test_status_lists_approval_metadata_without_operation_details(self):
+        # Every operation below is only a disposable hook payload, never an executed tool.
+        cases = (
+            ("codex", self.bash("gh secret set FIXTURE_SECRET --body SYNTHETIC_INLINE_VALUE_42", "command-origin"),
+             "remote.mutate", "Bash", "SYNTHETIC_INLINE_VALUE_42"),
+            ("claude", dict(self.bash("", "schedule-origin",
+                                      tool="mcp__plugin_SYNTHETIC_PLUGIN_scheduled-tasks__create_scheduled_task",
+                                      permission_mode="dontAsk"),
+                            tool_input={"taskId": "SYNTHETIC_TASK_ID", "prompt": "SYNTHETIC_PROMPT_42",
+                                        "cronExpression": "0 3 * * *"}),
+             "schedule.unmarked", "schedule-create", "SYNTHETIC_PROMPT_42"),
+            ("codex", dict(self.bash("", "automation-origin", tool="automation_update"),
+                           tool_input={"name": "fixture", "prompt": "SYNTHETIC_CODEX_PROMPT_42",
+                                       "rrule": "FREQ=DAILY;BYHOUR=8;BYMINUTE=0"}),
+             "schedule.unmarked", "automation_update", "SYNTHETIC_CODEX_PROMPT_42"),
+            ("codex", self.bash("*** Begin Patch\n*** Update File: .codex/config.toml\n@@\n-a\n"
+                                "+model_reasoning_effort = 'SYNTHETIC_PATCH_CONTENT'\n*** End Patch\n",
+                                "patch-origin", tool="apply_patch"),
+             "host.config", "apply_patch", ".codex/config.toml"),
+            ("codex", self.bash("", "unknown-origin", tool="SYNTHETIC_UNKNOWN_NAME"),
+             "payload.incomplete", "unknown tool", "SYNTHETIC_UNKNOWN_NAME"),
+        )
+        expected_rows = []
+        for host, payload, label, tool, marker in cases:
+            code, _, error = self.hook("pre-tool", host, payload)
+            self.assertEqual(code, 2, error)
+            request = re.search(r"approve (APR-[0-9a-f]{8})", error).group(1)
+            record = json.loads((self.tb.approvals_dir() / (request + ".json")).read_text(encoding="utf-8"))
+            self.assertIn(marker, record["operation"])
+            self.assertIn(label, record["labels"])
+            expected_rows.append(f"- {request} {host}/{payload['session_id']} ({', '.join(record['labels'])}): {tool}")
+        folder = self.home / ".tinker" / "state"
+        before = {path: path.read_bytes() for path in folder.rglob("*.json")}
+
+        # The front-door skill invokes the runtime directly. The public terminal
+        # wrapper delegates to the same status_text function; keep it on this
+        # disposable checkout so neither path reads the real project's state.
+        wrapper = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+             "import tinker; tinker.ROOT = Path(sys.argv[2]); "
+             "sys.exit(tinker.main(['status', '--instance', '']))",
+             str(ROOT / "scripts"), str(self.root)], capture_output=True, env=self.env, timeout=30)
+        for entry, (code, output, error) in (
+                ("runtime", self.cli("status")),
+                ("terminal", (wrapper.returncode, wrapper.stdout.decode("utf-8"), wrapper.stderr.decode("utf-8")))):
+            with self.subTest(entry=entry):
+                self.assertEqual((code, error), (0, ""))
+                self.assertIn("Pending approvals (5):", output)
+                for marker in ("SYNTHETIC_INLINE_VALUE_42", "SYNTHETIC_PROMPT_42", "SYNTHETIC_TASK_ID",
+                               "SYNTHETIC_PLUGIN", "SYNTHETIC_UNKNOWN_NAME", ".codex/config.toml",
+                               "SYNTHETIC_PATCH_CONTENT", "SYNTHETIC_CODEX_PROMPT_42", "BYHOUR=8"):
+                    with self.subTest(marker=marker):
+                        self.assertNotIn(marker, output)
+                for row in expected_rows:
+                    self.assertIn(row, output.splitlines())
+                self.assertIn("Review operation details and approve only in the originating chat.", output)
+        self.assertEqual({path: path.read_bytes() for path in folder.rglob("*.json")}, before)
+
     def test_status_and_session_start_show_the_update_record(self):
         code, out, _ = self.cli("status")
         self.assertIn("Updates: never checked", out)
@@ -2130,9 +2238,11 @@ class StateCorruptionTests(Fixture):
         self.rewrite(path, cwd=cwd, operation=operation)
         record = json.loads(path.read_text(encoding="utf-8"))
         self.assertTrue(self.tb.valid_approval_record(path, record, time.time()))
-        self.assertIn(session, self.tb.status_text())
-        self.assertIn(operation, self.tb.status_text())
-        # Only the display is escaped; the persisted path is byte-for-byte unchanged.
+        status = self.tb.status_text()
+        self.assertIn(f"- {request} codex/{session} (payload.incomplete): Bash", status)
+        self.assertNotIn(operation, status)
+        # Only the originating chat displays the operation and escaped path;
+        # the persisted path is byte-for-byte unchanged.
         call = {"session": session, "host": "codex"}
         text = self.tb.grant(call, False, request)
         self.assertIn(operation, text)

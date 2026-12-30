@@ -1343,8 +1343,8 @@ COSMETIC_FIELDS = {"description"}  # a command's label, which the model rewrites
 
 
 def fingerprint(call):
-    """Versioned identity of one operation: host, chat, tool, directory and the complete tool input,
-    array boundaries included. Only the payload's hash is stored, never the payload."""
+    """Hash the versioned identity of one operation: host, chat, tool, directory and complete tool input,
+    array boundaries included. Requests also retain a separate bounded description (see describe)."""
     data = call["input"]
     if call["kind"] == "command" and isinstance(data, dict):
         data = {k: v for k, v in data.items() if k not in COSMETIC_FIELDS}
@@ -1355,7 +1355,8 @@ def fingerprint(call):
 
 
 def describe(call):
-    """A bounded account of the operation for prompts, requests and status; never file contents."""
+    """A bounded account for originating-chat prompts and approval records, not global status.
+    File and patch bodies are omitted; command arguments and schedule excerpts may contain sensitive data."""
     tool = call["tool"] or "an unnamed tool"
     data = call["input"] if isinstance(call["input"], dict) else {}
     if call["kind"] == "command" and call["command"]:
@@ -2177,9 +2178,14 @@ def status_text():
     bad_approvals = []
     requests = pending_requests(None, None, invalid=bad_approvals)
     lines.append(f"Pending approvals ({len(requests)}):")
-    lines.extend(f"- {r['id']} {r['app']}/{display_state_field(r['session'])} ({', '.join(r['labels'])}): "
-                 f"{display_state_field(one_line(r['operation'], 100))}"
-                 for r in requests)
+    for r in requests:
+        # Global status can be read from any chat. Keep operation details in the originating chat,
+        # and show only a known tool contract (not arbitrary tool-name text from a malformed call).
+        kind, contract = tool_contract(r["app"], r["tool"])
+        tool = contract if kind is not None else "unknown tool"
+        lines.append(f"- {r['id']} {r['app']}/{display_state_field(r['session'])} ({', '.join(r['labels'])}): {tool}")
+    if requests:
+        lines.append("Review operation details and approve only in the originating chat.")
     runs, bad_runs = [], 0
     folder = state_dir() / "state" / "runs"
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
