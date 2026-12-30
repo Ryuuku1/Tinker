@@ -54,7 +54,9 @@ discovery of new descriptors.
 
 Reader roles allow only Read, Grep and Glob; they have no web tools, so research
 that needs current documentation uses sources the Lead collects. Writers also allow
-Edit, Write and Bash, constrained by parent permissions and sole-writer assignment.
+Edit, Write, Bash and PowerShell, constrained by parent permissions and sole-writer
+assignment. This permits the host's available shell tool, including on native
+Windows where Claude Code may offer PowerShell without Bash.
 No helper descriptor receives Agent, external MCP tools, personal memory or hooks.
 Two model settings, both cost guards: the search-only Explorer (`tier: light` in its
 charter) runs on `haiku` and reads only its own charter; every other descriptor runs

@@ -135,6 +135,19 @@ class GeneratorTests(unittest.TestCase):
                 current = (ROOT / rel).read_bytes().decode("utf-8").replace("\r\n", "\n")
                 self.assertEqual(current, content, "regenerate with: python scripts/install_apps.py --write-descriptors")
 
+    def test_claude_engineer_has_both_shells_and_readers_have_neither(self):
+        rendered = install_apps.project_descriptors(ROOT)
+        _, bundled = install_apps.bundle_files(ROOT, ROOT / "synthetic-home", PYTHON, "0.0.0")
+        expected = {"engineer": "Read, Grep, Glob, Edit, Write, Bash, PowerShell",
+                    "explorer": "Read, Grep, Glob", "reviewer": "Read, Grep, Glob",
+                    "researcher": "Read, Grep, Glob"}
+        self.assertEqual(set(expected), set(install_apps.roles(ROOT)))
+        for role, tools in expected.items():
+            for kind, descriptor in (("project", rendered[f".claude/agents/tinker-{role}.md"]),
+                                     ("installed", bundled[f"agents/{role}.md"])):
+                with self.subTest(role=role, kind=kind):
+                    self.assertIn(f"tools: {tools}\n", descriptor)
+
     def test_rendered_charter_links_resolve_inside_the_copy(self):
         for lead in ("AGENTS.md", "rules/AGENTS.md"):
             tree = install_apps.charter_tree(ROOT, lead_path=lead)

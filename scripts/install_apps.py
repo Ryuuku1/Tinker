@@ -64,7 +64,7 @@ AUTHOR = {"name": "Tinker"}
 TOOLS = {
     "read": {"claude": "Read, Grep, Glob", "antigravity": ["view_file", "grep_search", "find_by_name", "list_dir"],
              "sandbox": "read-only", "policy": "off"},
-    "write": {"claude": "Read, Grep, Glob, Edit, Write, Bash",
+    "write": {"claude": "Read, Grep, Glob, Edit, Write, Bash, PowerShell",
               "antigravity": ["view_file", "grep_search", "replace_file_content", "write_to_file", "run_command"],
               "sandbox": "workspace-write", "policy": "sandbox"},
 }

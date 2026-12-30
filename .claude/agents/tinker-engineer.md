@@ -1,7 +1,7 @@
 ---
 name: tinker-engineer
 description: "Engineer: implement scoped features and investigate defects."
-tools: Read, Grep, Glob, Edit, Write, Bash
+tools: Read, Grep, Glob, Edit, Write, Bash, PowerShell
 model: opus
 ---
 
