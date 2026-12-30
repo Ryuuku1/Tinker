@@ -1,8 +1,10 @@
 import contextlib
 import errno
+import inspect
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import tinker_runtime  # noqa: E402
 import update  # noqa: E402
+
+
+def legacy_directory_access_denied(error, path, platform):
+    """Recognize the Windows CRT's refusal to open this real directory."""
+    if (platform != "nt" or not isinstance(error, PermissionError)
+            or error.errno != errno.EACCES or error.filename is None or Path(error.filename) != path):
+        return False
+    entry = path.lstat()
+    return stat.S_ISDIR(entry.st_mode) and not bool(getattr(entry, "st_file_attributes", 0) & 0x400)
 
 
 def run(cwd, *args):
@@ -501,7 +512,8 @@ class UpdateLockTests(unittest.TestCase):
     def test_old_exclusive_marker_protocol_cannot_acquire_new_guard(self):
         # Frozen behavior of update.py's old O_EXCL + stale unlink protocol.
         old = (
-            "import os,sys,time; from pathlib import Path\n"
+            "import errno,os,stat,sys,time; from pathlib import Path\n"
+            + inspect.getsource(legacy_directory_access_denied) + "\n"
             "path = Path(sys.argv[1]); held = False\n"
             "for _ in range(2):\n"
             "    try:\n"
@@ -512,21 +524,52 @@ class UpdateLockTests(unittest.TestCase):
             "            if time.time() - path.stat().st_mtime < 900: break\n"
             "            path.unlink()\n"
             "        except OSError: break\n"
+            "    except PermissionError as exc:\n"
+            # The old updater could raise instead of printing Skipped on
+            # Windows. Observe the denial without accepting unrelated errors.
+            "        if not legacy_directory_access_denied(exc, path, os.name): raise\n"
+            "        break\n"
             "print(held)\n"
         )
 
-        def legacy_held():
+        def identity(path):
+            st = path.lstat()
+            return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns)
+
+        def snapshot():
+            return identity(self.guard), [(p.name, identity(p)) for p in sorted(self.guard.iterdir())]
+
+        def assert_legacy_denied():
+            before = snapshot()
             result = subprocess.run([sys.executable, "-B", "-c", old, str(self.guard)],
-                                    capture_output=True, text=True, timeout=10, check=True)
-            return result.stdout.strip()
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "False")
+            self.assertEqual(snapshot(), before)
 
         with update.Lock(self.root) as lock:
             self.assertTrue(lock.held, lock.error)
-            self.assertEqual(legacy_held(), "False")
+            assert_legacy_denied()
             os.utime(self.guard, (time.time() - 3600,) * 2)
-            self.assertEqual(legacy_held(), "False")
-        self.assertEqual(legacy_held(), "False")
+            assert_legacy_denied()
+        assert_legacy_denied()
         self.assertTrue(self.guard.is_dir())
+
+    def test_legacy_directory_denial_is_specific_to_windows_eacces_on_that_directory(self):
+        self.guard.mkdir(parents=True)
+        expected = PermissionError(errno.EACCES, "fixture", str(self.guard))
+        self.assertTrue(legacy_directory_access_denied(expected, self.guard, "nt"))
+        for error, platform in (
+                (expected, "posix"),
+                (PermissionError(errno.EPERM, "fixture", str(self.guard)), "nt"),
+                (OSError(errno.EIO, "fixture", str(self.guard)), "nt"),
+                (PermissionError(errno.EACCES, "fixture", str(self.state)), "nt"),
+                (PermissionError(errno.EACCES, "fixture"), "nt")):
+            with self.subTest(error=error, platform=platform):
+                self.assertFalse(legacy_directory_access_denied(error, self.guard, platform))
+        self.guard.rmdir()
+        self.guard.write_bytes(b"fixture")
+        self.assertFalse(legacy_directory_access_denied(expected, self.guard, "nt"))
 
     def main(self, *args):
         out, err = io.StringIO(), io.StringIO()
