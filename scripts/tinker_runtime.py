@@ -2133,21 +2133,46 @@ def cron_to_rrule(cron):
 AGENT_NAMES = {"claude": "tinker:{role}", "codex": "tinker-{role}", "antigravity": "tinker-{role}"}
 
 
+def schedule_identity(app, role, repository, task):
+    """Stable identity of the generated task at this exact local checkout path."""
+    namespace = instance_names()["home"]
+    legacy_slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:40] or "task"
+    # Case-sensitive directories can exist on Windows too. The caller has
+    # already resolved the target; never fold distinct canonical spellings.
+    scope = ["tinker-schedule-v2", app, namespace, role, repository, task]
+    encoded = json.dumps(scope, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    suffix = hashlib.sha256(encoded).hexdigest()[:16]
+    slug = legacy_slug[:14].rstrip("-") or "task"
+    identity = {"format": scope[0], "task_id": f"tinker-{role}-{slug}-{suffix}",
+                "app": app, "role": role, "instance": namespace,
+                "repository": repository, "task": task}
+    return identity, f"tinker-{role}-{legacy_slug}"
+
+
 def schedule_plan(role, repo, cron, task, app):
     root = package_root()
     if app not in HOSTS:
         raise ValueError(f"Unknown app '{app}'.")
     if not root or not (root / "roles" / f"{role}.md").is_file() or not re.fullmatch(r"[a-z][a-z-]*", role):
         raise ValueError(f"Unknown role '{role}': use one of the charters in roles/.")
-    if not os.path.isabs(repo) or not git_location(repo):
+    try:
+        target = Path(repo).resolve(strict=True) if os.path.isabs(repo) else None
+    except (OSError, RuntimeError, ValueError):
+        target = None
+    if target is not None and re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", str(target)):
+        raise ValueError("Repository path contains an unsupported control character or line separator.")
+    if target is None or not git_location(target):
         raise ValueError(f"'{repo}' is not an absolute path inside a Git checkout.")
-    task = one_line(task, 500)
+    task = one_line(task, 500)  # identity and prompt describe the same normalized, bounded task
     if not task:
         raise ValueError("Describe the task.")
     rrule = cron_to_rrule(cron)  # validates the cron subset for every app
     agent = AGENT_NAMES[app].format(role=role)
-    slug = re.sub(r"[^a-z0-9]+", "-", task.lower()).strip("-")[:40] or "task"
-    prompt = (f"{MARKER} {role}: {task}\nRepository: {repo}\n"
+    identity, legacy_task_id = schedule_identity(app, role, str(target), task)
+    # Native scheduler IDs or display names alone cannot prove the instance.
+    # Preserve the exact identity in the stored marked prompt for later matching.
+    identity_line = json.dumps(identity, ensure_ascii=True, separators=(",", ":"))
+    prompt = (f"{MARKER} {role}: {task}\nRoutine identity: {identity_line}\nRepository: {target}\n"
               f"Delegate to the {agent} teammate or apply that role's charter yourself; follow the Tinker Lead charter.\n"
               "This run is unattended: consequential commands are denied; never commit, push, publish or change remote items.\n"
               "Prefer file read, search and write tools: a command or fetch that needs an approval nobody can give "
@@ -2155,7 +2180,8 @@ def schedule_plan(role, repo, cron, task, app):
               "End with a final message stating what you checked, the findings with evidence, and anything that needs the user. "
               + ("Antigravity's native Stop hook reports termination, but does not send that message to Tinker's `status`."
                  if app == "antigravity" else "Tinker stores that message as the run's outcome for `status`."))
-    plan = {"task_id": f"tinker-{role}-{slug}", "app": app, "role": role, "agent": agent, "cron": cron.strip(),
+    plan = {"task_id": identity["task_id"], "legacy_task_id": legacy_task_id, "routine_identity": identity,
+            "repository": str(target), "app": app, "role": role, "agent": agent, "cron": cron.strip(),
             "rrule": rrule if app == "codex" else None, "description": f"Tinker {role}: {task}"[:200], "prompt": prompt}
     if app == "antigravity":
         plan["manual"] = True

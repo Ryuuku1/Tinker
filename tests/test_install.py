@@ -1156,5 +1156,68 @@ class InstanceTests(InstallCase):
         self.assertTrue(any("tinker@tinker-personal" in line for line in self.steps("Refused")), "\n".join(self.lines))
 
 
+class CodexLiteralHookPathTests(InstallCase):
+    def test_codex_ordinary_paths_keep_the_exact_hook_definition(self):
+        # Changing a declaration for users whose hooks already work would create
+        # an unnecessary new trust review. Preserve their original spelling.
+        python = str(self.home / "Python with spaces" / "python.exe")
+        runtime = str(self.home / "O'Brien" / "tinker_runtime.py")
+        handler = install_apps.hook_commands(python, runtime, "stop", "codex")
+        self.assertEqual(handler, {"type": "command",
+                                   "command": f'"{Path(python).as_posix()}" -I -S "{Path(runtime).as_posix()}" stop --host codex',
+                                   "commandWindows": f'& "{python}" -I -S "{runtime}" stop --host codex; exit $LASTEXITCODE'})
+
+    def test_codex_powershell_windows_literal_path_spelling(self):
+        python = r"C:\budget $sum's\python.exe"
+        runtime = r"C:\smart “quotes” and ’apostrophe `tick\runtime.py"
+        handler = install_apps.hook_commands(python, runtime, "stop", "codex")
+        self.assertEqual(handler["commandWindows"],
+                         "& 'C:\\budget $sum''s\\python.exe' -I -S "
+                         "'C:\\smart “quotes” and ’’apostrophe `tick\\runtime.py' stop --host codex; exit $LASTEXITCODE")
+
+    def probe(self, label):
+        folder = self.tmp / label
+        folder.mkdir()
+        runtime = folder / "runtime $tinker_literal.py"
+        runtime.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\nraise SystemExit(7)\n", encoding="utf-8")
+        python = Path(PYTHON)
+        # Native Windows symlinks may need elevation; verify the interpreter
+        # spelling separately there. Native POSIX checks both executable and script.
+        if os.name != "nt":
+            alias = folder / "python $tinker_literal"
+            alias.symlink_to(python.resolve())
+            python = alias
+        return install_apps.hook_commands(python, runtime, "stop", "codex", "personal")
+
+    def run_probe(self, shell, command, *args):
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                   XDG_CONFIG_HOME=str(self.home / "config"), XDG_CACHE_HOME=str(self.home / "cache"),
+                   XDG_DATA_HOME=str(self.home / "data"), POWERSHELL_TELEMETRY_OPTOUT="1")
+        env.pop("tinker_literal", None)
+        done = subprocess.run([shell, *args, command], input="", capture_output=True, text=True,
+                              cwd=self.tmp, env=env, timeout=30)
+        self.assertEqual(done.returncode, 7, (done.stdout, done.stderr))
+        self.assertEqual(json.loads(done.stdout), ["stop", "--host", "codex", "--instance", "personal"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell execution is tested on native POSIX hosts")
+    def test_codex_posix_shells_launch_literally_named_files(self):
+        shells = list(dict.fromkeys(shell for name in ("sh", "bash", "zsh") if (shell := shutil.which(name))))
+        self.assertTrue(shells, "the native POSIX runner needs at least one POSIX shell")
+        for label in ("budget $tinker_literal's", 'quoted" path with back\\slash ` tick!'):
+            handler = self.probe(label)
+            for shell in shells:
+                with self.subTest(label=label, shell=shell):
+                    self.run_probe(shell, handler["command"], "-c")
+
+    def test_codex_powershell_launches_literally_named_files(self):
+        shells = list(dict.fromkeys(shell for name in ("pwsh", "powershell") if (shell := shutil.which(name))))
+        if not shells:
+            self.skipTest("PowerShell unavailable")
+        for label in ("budget $tinker_literal's", "smart “quotes” and ’apostrophe `tick"):
+            handler = self.probe(label)
+            for shell in shells:
+                with self.subTest(label=label, shell=shell):
+                    self.run_probe(shell, handler["commandWindows"], "-NoLogo", "-NoProfile", "-Command")
+
 if __name__ == "__main__":
     unittest.main()

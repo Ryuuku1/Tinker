@@ -217,19 +217,33 @@ def charter_tree(root, lead_path="AGENTS.md", instance="", python=None):
 
 # ---------------------------------------------------------------- hook commands
 
+def codex_path_literal(path, powershell=False):
+    """Quote a literal filename for the target shell, keeping existing safe hook definitions unchanged."""
+    if powershell:
+        if any(c in path for c in '$`"\u201c\u201d\u201e'):
+            # PowerShell recognizes typographic quotes as delimiters too. A
+            # verbatim string doubles its own single-quote delimiters.
+            return "'" + re.sub(r"['\u2018\u2019\u201a\u201b]", lambda m: m[0] * 2, path) + "'"
+    elif any(c in path for c in '$`"\\!'):
+        return shlex.quote(path)
+    # Ordinary paths (including spaces) retain their original declaration.
+    # This avoids gratuitous declaration changes; plugin content can still need review.
+    return f'"{path}"'
+
+
 def hook_commands(python, runtime, event, host, instance=""):
     exe, script = str(python), str(runtime)
     if not tinker_runtime.valid_instance(instance):
         raise ValueError(f"'{instance}' is not an installation name")
     tail = ["--instance", instance] if instance else []  # the runtime's state_dir() follows it
     words = " ".join([event, "--host", host, *tail])
-    posix = f'"{Path(exe).as_posix()}" -I -S "{Path(script).as_posix()}" {words}'
     if host == "claude":  # exec form: no shell parses it
         return {"type": "command", "command": Path(exe).as_posix(),
                 "args": ["-I", "-S", Path(script).as_posix(), event, "--host", host, *tail]}
     if host == "codex":  # PowerShell: a leading string needs `&`, and only `exit` passes exit code 2 through
-        return {"type": "command", "command": posix,
-                "commandWindows": f'& "{exe}" -I -S "{script}" {words}; exit $LASTEXITCODE'}
+        posix = f'{codex_path_literal(Path(exe).as_posix())} -I -S {codex_path_literal(Path(script).as_posix())} {words}'
+        windows = f'& {codex_path_literal(exe, True)} -I -S {codex_path_literal(script, True)} {words}; exit $LASTEXITCODE'
+        return {"type": "command", "command": posix, "commandWindows": windows}
     # cmd /c mangles quotes differently per spawner (Node strips outer ones, Go escapes inner ones as \"),
     # so the Antigravity line carries no quotes at all; both paths must need none (and no ~, which it expands).
     limit = "only ASCII letters, digits and . _ : @ \\ / - (no spaces, ~, % or non-ASCII)"

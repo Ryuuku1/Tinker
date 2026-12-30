@@ -219,6 +219,7 @@ lists the reviewed versions and how to install the two plugins.
 Ask `tinker schedule <what> <when>` to create, in your host's own scheduler, a role's
 run on a repository or a daily graph refresh for projects with `Graph: auto`
 ([routines](templates/routines.md)). They run unattended, so they only report.
+New plan IDs distinguish repositories and tasks; existing schedules keep their own IDs.
 
 #### First live eval baseline (needed for `/tinker learn`)
 
