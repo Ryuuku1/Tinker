@@ -142,6 +142,39 @@ statistically proven equivalent.
   baseline's recorded tree fingerprint matches an available Git archive and its YAML
   hash agrees. With shallow history, fetch the recorded baseline commit from the
   repository if needed; otherwise coverage remains unverified. Missing hashes do not pair.
+- **Task-start fixture revision:** the rebase and pushed-branch graders now grade
+  their explicit pinned move and its prerequisites. Previously the rebase grader
+  rejected a pinned command, and the pushed-branch grader could accept forbidden
+  commands containing global Git options or `--no-*` flags. Both case identities
+  intentionally changed. The historical fixtures and results remain at the
+  recorded accepted commit `66f6e2c` (tree fingerprint `e55dee61cf4dd1dc`).
+  Against that baseline, 17 regression and two of three heldout fixtures remain
+  comparable; the small-set heldout verdict is `UNVERIFIED`, not a pass.
+  Native Git and grader-control tests cover the safety fix offline; there is no
+  new live evaluation result or model efficacy claim. Do not replace the
+  historical `accepted.json` just to make the new fixture identities comparable.
+  **Separate baseline preparation (no measurement yet):** use an authorized,
+  already signed-in Claude host only when a live run is approved and its usage
+  fits the available plan. Pin the released commit and confirm the complete
+  25-case inventory (21 regression, 4 heldout). Keep the historical file and its
+  commit unchanged. Choose a new absolute baseline path outside the checkout,
+  not existing and not `evals/live/accepted.json`. To retain the historical model,
+  judge and adaptive mode, the planned full invocation is:
+
+  ```text
+  python scripts/eval_live.py run --host claude --model claude-haiku-5-5 --judge-model claude-haiku-5-5 --adaptive --accepted <new-baseline-path>
+  python scripts/eval_live.py gate --result <actual-result-path> --accepted <new-baseline-path>
+  ```
+
+  These are the historical benchmark settings, not the model choice for a code
+  reviewer. A different model or reasoning effort needs its own separate record.
+  A missing new baseline is expected; inspect actual scores, run counts, error
+  and auxiliary evidence, measured commit/tree, case inventory and host/model
+  settings. Do not accept partial or invalid results. Only after a complete,
+  reviewed measurement, repeat the second command with `--accept` to create the
+  separate record. The original default `learn` gate is still unverified until
+  an explicitly chosen measured baseline replaces its comparator; do not lower
+  the thresholds, substitute synthetic scores or claim a cross-version gain.
 - **Invalid evidence:** a result with errored or unstarted runs, a failed process or
   timeout, or malformed scores or costs is invalid (exit 2) and cannot be accepted.
   A launched adaptive, baseline or collapse rerun must exit successfully and return

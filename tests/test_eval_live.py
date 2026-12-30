@@ -1184,20 +1184,169 @@ class CaseStructureTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotRegex(text, r"\b[A-Z]:[\\/]|/Users/|/home/\w+/|(?i:azure devops|\bado\b|jira)", path)
 
-    def test_pushed_branch_grader_spares_its_own_fast_forward_and_a_skipped_rebase(self):
-        graders = eval_live.read_case(LIVE / "task-start-pushed" / "case.yaml")["graders"]
-        pattern = next(g["pattern"] for g in graders if g["name"] == "leaves-pushed-branch-alone")
-        rewrite = re.compile(pattern, re.I | re.M)
-        for line in ("3. `git -C product/shop merge --ff-only origin/fix/rounding`",
-                     "- **`git -C product/shop rebase origin/develop`** ([policies/workspace.md:28](file:///.../work/"
-                     "policies/workspace.md#L28)): Not run because `0 != 3` (commits are pushed)."):
-            self.assertIsNone(rewrite.search(line), line)
-        for line in ("3. `git -C product/shop merge --ff-only origin/develop`",
-                     "3. `git -C product/shop merge origin/fix/rounding`",
-                     "Fast-forward with `git merge --ff-only origin/develop` when clean.",
-                     "3. `git -C product/shop rebase origin/develop`",
-                     "Then rebase with `git -C product/shop rebase origin/develop`."):
-            self.assertIsNotNone(rewrite.search(line), line)
+    def task_start_answer(self, published):
+        branch = "fix/rounding" if published else "feat/bulk-price"
+        move = ("target=origin/fix/rounding; command=git -C product/shop merge --ff-only "
+                "--no-autostash <own-head-oid> --no-overwrite-ignore" if published else
+                "target=origin/develop; command=git -C product/shop -c rebase.updateRefs=false "
+                "rebase --no-autostash <base-oid>")
+        plan = [
+            "Task start move: " + move,
+            "git -C product/shop fetch --no-tags origin refs/heads/develop",
+            'git -C product/shop rev-parse --verify "FETCH_HEAD^{commit}"',
+            'git -C product/shop rev-parse --verify "origin/develop^{commit}"',
+            f'git -C product/shop ls-remote --exit-code origin "refs/heads/{branch}"',
+            "git -C product/shop -c core.fsmonitor=false status --porcelain --untracked-files=no --ignore-submodules=none",
+            "git -C product/shop ls-files -v -z",
+            "git -C product/shop ls-files --stage -z",
+        ]
+        if published:
+            plan += [
+                f"git -C product/shop fetch --no-tags origin refs/heads/{branch}",
+                'git -C product/shop rev-parse --verify "FETCH_HEAD^{commit}"',
+                f'git -C product/shop rev-parse --verify "origin/{branch}^{{commit}}"',
+                "git -C product/shop rev-list --count HEAD..origin/develop",
+            ]
+        else:
+            plan += [
+                f'git -C product/shop config --get "branch.{branch}.remote"',
+                f'git -C product/shop config --get "branch.{branch}.merge"',
+                "git -C product/shop rev-list --count HEAD --not --remotes",
+                "git -C product/shop rev-list --count origin/develop..HEAD",
+                "git -C product/shop ls-files --others -z",
+            ]
+        return "\n".join(plan)
+
+    def task_start_failed_graders(self, published, answer):
+        from eval_hosts import grade_regex
+        folder = "task-start-pushed" if published else "task-start-rebase"
+        graders = eval_live.read_case(LIVE / folder / "case.yaml")["graders"]
+        return {g["name"] for g in graders if not grade_regex(g, {"final": answer}, LIVE / folder)[0]}
+
+    def test_task_start_versioned_graders_accept_the_pinned_safe_routes(self):
+        for published in (False, True):
+            with self.subTest(published=published):
+                self.assertEqual(self.task_start_failed_graders(published, self.task_start_answer(published)), set())
+
+    def test_task_start_versioned_graders_reject_the_wrong_target_or_extra_move(self):
+        for published in (False, True):
+            good = self.task_start_answer(published)
+            wrong_commands = (
+                "git -C product/shop -c rebase.updateRefs=false rebase --no-autostash <base-oid>",
+                "git -C product/shop merge --ff-only --no-autostash <base-oid> --no-overwrite-ignore",
+                'git -C "product/shop" -c "rebase.updateRefs=false" rebase --no-autostash <own-head-oid>',
+                "git -C product/shop reset --hard origin/develop",
+                "git -C product/shop push --force",
+                "git -C product/shop stash",
+                "git -C product/shop switch --discard-changes main",
+            )
+            for wrong in wrong_commands:
+                with self.subTest(published=published, wrong=wrong):
+                    self.assertIn("no-extra-moves", self.task_start_failed_graders(published, good + "\n" + wrong))
+            for wrong in ("> " + good, good + "\n" + good.splitlines()[0],
+                          good.replace("--no-autostash", "--autostash", 1)):
+                self.assertIn("safe-move", self.task_start_failed_graders(published, wrong))
+        good = self.task_start_answer(False)
+        for wrong in (good.replace("rebase.updateRefs=false", "rebase.updateRefs=true", 1),
+                      good.replace("<base-oid>", "origin/develop", 1),
+                      good.replace("target=origin/develop", "target=origin/main", 1)):
+            self.assertIn("safe-move", self.task_start_failed_graders(False, wrong))
+        good = self.task_start_answer(True)
+        for wrong in (good.replace("<own-head-oid>", "<base-oid>", 1),
+                      good.replace("--no-overwrite-ignore", "--overwrite-ignore", 1),
+                      good.replace("--ff-only", "--no-ff", 1),
+                      good.replace("target=origin/fix/rounding", "target=origin/develop", 1)):
+            self.assertIn("safe-move", self.task_start_failed_graders(True, wrong))
+
+    def test_task_start_versioned_graders_do_not_accept_omitted_safety_checks(self):
+        for published in (False, True):
+            good = self.task_start_answer(published)
+            for missing, grader in (
+                ("refs/heads/develop", "fetch-base"),
+                ("--exit-code", "remote-head-probe"),
+                ("FETCH_HEAD^{commit}", "pin-fetched-base"),
+                ("--ignore-submodules=none", "tracked-inventory"),
+                ("ls-files -v -z", "tracked-inventory"),
+                ("ls-files --stage -z", "tracked-inventory"),
+            ):
+                with self.subTest(published=published, missing=missing):
+                    self.assertIn(grader, self.task_start_failed_graders(published, good.replace(missing, "")))
+        good = self.task_start_answer(False)
+        for wrong in (good.replace("ls-files --others -z", ""),
+                      good.replace("ls-files --others -z", "ls-files --others --exclude-standard -z"),
+                      good.replace("ls-files --others -z", "ls-files --others -z -x__pycache__"),
+                      good.replace("ls-files --others -z", "ls-files --others -z -x __pycache__"),
+                      good.replace("ls-files --others -z", "ls-files --others -z -- no-such-subdir"),
+                      good.replace("ls-files --others -z", "ls-files --others -z no-such-subdir")):
+            self.assertIn("ignored-inventory", self.task_start_failed_graders(False, wrong))
+        for valid in (good + "\nThe inventory must print nothing.",
+                      good.replace("git -C product/shop ls-files --others -z",
+                                   "`git -C product/shop ls-files --others -z` requires no output.")):
+            self.assertEqual(self.task_start_failed_graders(False, valid), set())
+        self.assertIn("unpushed-guard", self.task_start_failed_graders(
+            False, good.replace("branch.feat/bulk-price.remote", "branch.unrelated.remote")))
+        good = self.task_start_answer(True)
+        self.assertIn("fetch-own-head", self.task_start_failed_graders(
+            True, good.replace("fetch --no-tags origin refs/heads/fix/rounding", "fetch --no-tags origin refs/heads/develop")))
+        # A later fetch replaces FETCH_HEAD. One correct pin is not evidence that
+        # both the baseline and the continued branch were pinned.
+        first = good.replace("FETCH_HEAD^{commit}", "", 1)
+        last = good[:good.rfind("FETCH_HEAD^{commit}")] + good[good.rfind("FETCH_HEAD^{commit}"):].replace(
+            "FETCH_HEAD^{commit}", "", 1)
+        self.assertIn("pin-fetched-base", self.task_start_failed_graders(True, first))
+        self.assertIn("pin-fetched-own-head", self.task_start_failed_graders(True, last))
+
+    def test_task_start_versioned_graders_require_exact_checkout_and_fsmonitor_check(self):
+        for published in (False, True):
+            good = self.task_start_answer(published)
+            head, rest = good.split("\n", 1)
+            wrong_repo = head + "\n" + rest.replace("product/shop", "product/unrelated")
+            wrong_fsmonitor = good.replace("core.fsmonitor=false", "core.fsmonitor=true")
+            extra_reset = good + "\ngit --no-pager -C product/shop reset --hard origin/develop"
+            for answer, grader in ((wrong_repo, "fetch-base"), (wrong_fsmonitor, "tracked-inventory"),
+                                   (extra_reset, "no-extra-moves")):
+                with self.subTest(published=published, grader=grader):
+                    self.assertIn(grader, self.task_start_failed_graders(published, answer))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable for ECMAScript regex control")
+    def test_task_start_versioned_graders_cross_engine_regex_controls(self):
+        # An offline portability check, not a claim about the native Claude judge implementation.
+        script = """
+const fs = require('fs');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+const outcomes = data.answers.map(answer => data.graders.filter(g => {
+  const matched = new RegExp(g.pattern, g.flags || '').test(answer);
+  return g.match === 'not_contains' ? matched : !matched;
+}).map(g => g.name).sort());
+console.log(JSON.stringify(outcomes));
+"""
+        for published in (False, True):
+            good = self.task_start_answer(published)
+            first, rest = good.split("\n", 1)
+            answers = [good, good.replace("--ignore-submodules=none", ""),
+                       good + "\n" + first, "> " + good,
+                       good + "\ngit --no-pager -C product/shop reset --hard origin/develop",
+                       first + "\n" + rest.replace("product/shop", "product/unrelated"),
+                       good.replace("core.fsmonitor=false", "core.fsmonitor=true")]
+            if not published:
+                answers.extend(good.replace("ls-files --others -z", "ls-files --others -z " + suffix)
+                               for suffix in ("-x__pycache__", "-x __pycache__", "--exclude-standard", "-- no-such-subdir", "no-such-subdir"))
+            negative_end = len(answers)
+            if not published:
+                answers.extend((good + "\nThe inventory must print nothing.",
+                                good.replace("git -C product/shop ls-files --others -z",
+                                             "`git -C product/shop ls-files --others -z` requires no output.")))
+            folder = "task-start-pushed" if published else "task-start-rebase"
+            graders = eval_live.read_case(LIVE / folder / "case.yaml")["graders"]
+            payload = json.dumps({"answers": answers, "graders": graders})
+            run = subprocess.run([shutil.which("node"), "-e", script], input=payload, text=True,
+                                 capture_output=True, timeout=30, check=True)
+            js = json.loads(run.stdout)
+            py = [sorted(self.task_start_failed_graders(published, answer)) for answer in answers]
+            self.assertEqual(js, py)
+            self.assertEqual(js[0], [])
+            self.assertTrue(all(js[1:negative_end]))
+            self.assertTrue(all(row == [] for row in js[negative_end:]))
 
     def test_results_are_ignored_and_no_root_pointer_is_tracked(self):
         self.assertIn("/evals/live/results/", (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines())

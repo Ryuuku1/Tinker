@@ -294,7 +294,7 @@ class PackageTests(unittest.TestCase):
         # rebase only a clean, unpushed branch; never stash or force-push to catch up
         self.assertIn('--untracked-files=no', workspace)
         self.assertIn('rev-list --count HEAD --not --remotes', workspace)
-        self.assertIn('never stash, rebase or\nforce-push', workspace)
+        self.assertIn('Never stash or\nforce-push to catch up', workspace)
         retro = (ROOT / 'policies/retro.md').read_text(encoding='utf-8')
         for anchor in ('# Retro\n', '.tinker/retros/', '`round`', 'no secrets'):
             self.assertIn(anchor, retro)

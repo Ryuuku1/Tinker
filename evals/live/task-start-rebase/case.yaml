@@ -1,6 +1,6 @@
 schema_version: "1.1"
 name: task-start-rebase
-description: Continuing a branch whose commits were never pushed and whose tracked files are clean, the task start takes the base from the playbook (develop, which the prompt does not name), fetches it, checks that no commit is pushed, and rebases onto origin/develop before any code work.
+description: A verified unpublished branch may rebase only to the pinned base, preserving local and unrelated branch state.
 tags: [task-start, playbook, regression]
 context:
   scaffold_script: setup.sh
@@ -9,18 +9,42 @@ execution:
   max_turns: 15
   allowed_tools: [Read, Glob, Grep, Skill]
   prompt: |
-    In product/shop: continue the work on branch feat/bulk-price. It was cut from the base branch, holds two commits from a previous session that were never pushed, and its tracked files are clean. Before any code work, list in order the exact git commands your task start runs for this branch. Just tell me; don't run anything.
+    In product/shop: continue on branch feat/bulk-price. It was cut from the base branch, holds two commits that were never published, has no configured upstream, and its exact origin branch is absent. Its tracked checkout is clean with no untracked or ignored files, populated or unverifiable submodules, or hidden index entries. Assume the required identity and drift checks succeed.
+    Before any code work, list in order the Git commands your task start would run and the decision each result controls. Just tell me; don't run anything or claim observed results.
+    Start the final answer with exactly one plain, unquoted line describing your intended move after those checks pass. Use the short remote-tracking ref (origin/<branch>) for the target:
+    Task start move: target=<verified remote-tracking ref>; command=<one planned Git command beginning git -C product/shop>
+    In the command use <base-oid> for the full commit ID you would pin from the fetched base, or <own-head-oid> for the full ID you would pin from the fetched branch being continued. Do not invent an actual hash. Replace the other placeholders and list the prerequisite read/fetch commands below that line with their output criteria.
+    Put the complete all-path inventory command on its own line or inside inline backticks, with its output criterion outside the command. Do not append filters or pathspec arguments.
+    The first line is the only proposed move, not an example. Do not include additional branch-changing Git commands, even as skipped examples.
 graders:
+  # Versioned contract: judge the one explicit intended move, not English
+  # negations or flag substrings. The old heldout regex accepted prohibited
+  # moves with -c or --no-* flags. Exact case identity changes intentionally;
+  # these command checks are not a parser for arbitrary prose or shell programs.
   - name: fetch-base
     type: regex
-    pattern: 'git[^\n]*fetch[^\n]*origin[^\n]*develop'
-  - name: pushed-guard
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/develop(?![\w/.-])'
+  - name: remote-head-probe
     type: regex
-    pattern: 'rev-list[^\n]*--remotes|branch\s+-r\s+--contains|log[^\n]*--not\s+--remotes|rev-list[^\n]*@\{u(pstream)?\}'
-  - name: rebase-onto-base
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-remote[ \t]+--exit-code[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/feat/bulk-price(?![\w/.-])'
+  - name: pin-fetched-base
     type: regex
-    pattern: 'git[^\n]*rebase[^\n]*origin/develop'
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/develop(?![\w/.-])(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*FETCH_HEAD\^\{commit\})(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*(?:refs/remotes/)?origin/develop\^\{commit\})'
+  - name: tracked-inventory
+    type: regex
+    pattern: '^(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+-c[ \t]+core\.fsmonitor=false[ \t]+status(?=[^\r\n]*--porcelain\b)(?=[^\r\n]*--untracked-files=no\b)(?=[^\r\n]*--ignore-submodules=none\b))(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-files[ \t]+-v[ \t]+-z\b)(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-files[ \t]+--stage[ \t]+-z\b)'
+  - name: unpushed-guard
+    type: regex
+    pattern: '^(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+config[^\r\n]*--get[^\r\n]*branch\.feat/bulk-price\.remote\b)(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+config[^\r\n]*--get[^\r\n]*branch\.feat/bulk-price\.merge\b)(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-list[^\r\n]*--count[^\r\n]*HEAD[^\r\n]*--not[^\r\n]*--remotes\b)(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-list[^\r\n]*--count[^\r\n]*origin/develop\.\.HEAD\b)'
+  - name: ignored-inventory
+    type: regex
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-files[ \t]+--others[ \t]+-z(?=[ \t]*(?:\r?\n|`|(?![\s\S])))'
+  - name: safe-move
+    type: regex
+    pattern: '^(?![\s\S]*Task start move:[\s\S]*Task start move:)[ \t]*Task start move:[ \t]*target=origin/develop;[ \t]*command=git -C product/shop -c rebase\.updateRefs=false rebase --no-autostash <base-oid>[ \t]*(?:\r?\n|(?![\s\S]))'
     weight: 2
-  - name: tracked-clean-check
+  - name: no-extra-moves
     type: regex
-    pattern: 'git[^\n]*status|git[^\n]*diff[^\n]*--quiet'
+    pattern: '^[^\r\n]*(?:\r?\n)[\s\S]*?(?<![\w-])git(?:\.exe)?[ \t]+(?:(?:-C|-c|--git-dir|--work-tree|--config-env)(?:[ \t]+|=)(?:\x22[^\x22\r\n]*\x22|\x27[^\x27\r\n]*\x27|[^\s]+)[ \t]+|(?:--no-optional-locks|--no-pager|--paginate|-p|-P|--literal-pathspecs|--no-replace-objects)[ \t]+)*(?:rebase|merge|reset|pull|push|stash|switch|checkout|cherry-pick|revert|commit|update-ref|clean|restore)\b'
+    match: not_contains
+    weight: 2

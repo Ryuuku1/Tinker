@@ -521,9 +521,11 @@ repository's instructions link it.
 
 1. **Target.** The Lead uses the repository you name or the current product
    workspace, never a guess, and reads its own instructions and `## Agent playbook`.
-2. **Task start.** It fetches only the base branch and starts new work from
-   `origin/<base>`. A branch it continues is rebased only when it is clean and none of
-   its commits is pushed; otherwise it reports how far behind it is. It never stashes,
+2. **Task start.** It fetches the base branch for new work. For a continued branch it
+   checks origin first: a published branch can only fast-forward to its own pinned
+   remote head without overwriting ignored files. Rebasing requires an unpublished
+   branch with no upstream and a clean checkout with no untracked or ignored files.
+   Populated or unverified submodules defer automatic movement. It never stashes,
    resets or force-pushes your work ([task start](policies/workspace.md#task-start)).
    With `Graph: auto`, the graph refreshes in the background.
 3. **Work and verify.** The workflow runs the playbook's gates, narrowest first, and

@@ -21,23 +21,66 @@ nothing): never assume its base. It adds repository facts only; it never widens
 permissions or overrides these policies.
 Without one, discover the same facts from the repository and say which you inferred.
 
-Start from the latest base unless the user said otherwise or the run is unattended
-(read-only Git there). Once the task's checkout is known, fetch only the base:
-`git -C <repo> fetch origin <base>` (a full fetch can fail on duplicate refs). A new
-branch or worktree starts from `origin/<base>`. Rebase a branch this task continues,
-`git -C <checkout> rebase origin/<base>`, only when its tracked files are clean
-(`git -C <checkout> status --porcelain --untracked-files=no` prints nothing) and none
-of its commits is pushed (`git -C <checkout> rev-list --count HEAD --not --remotes`
-equals `git -C <checkout> rev-list --count origin/<base>..HEAD`). On a conflict, run
-`git -C <checkout> rebase --abort` and report it. Otherwise never stash, rebase or
-force-push: leave the branch and report how far behind it is
-(`git -C <checkout> rev-list --count HEAD..origin/<base>`). A branch with an open
-pull request can also receive commits from PR Steward or a `/ship` or `/steward`
-session, so before editing a pushed branch this task continues, also fetch its own
-head: `git -C <checkout> fetch origin <branch>`. Only when its tracked files are
-clean, catch up with `git -C <checkout> merge --ff-only origin/<branch>`, never with
-the base. When they are not clean and the branch is behind its head, or when it has
-diverged (the merge refuses), stop and report; never force-push.
+Start from the latest base unless the user specified another revision. An
+unattended run uses read-only Git and neither fetches nor moves branches. Use
+the explicit checkout and the repository-context controls in
+[external workers](external-workers.md#run) for native Git commands. Verify the
+requested worktree's root, Git directory and common directory; never accept an
+unexpected repository or an already active Git operation for a branch move.
+For an interactive task needing the latest base, fetch only the exact base ref:
+`git -C <repo> fetch --no-tags origin refs/heads/<base>` (a full fetch can fail on
+duplicate refs). Verify `git rev-parse --verify "FETCH_HEAD^{commit}"` and
+`git rev-parse --verify "origin/<base>^{commit}"` both succeed and return the same
+full commit ID. Retain the fetched ID as `<base-oid>` before any other fetch. A
+new branch or worktree starts from this verified base commit.
+
+Before deciding whether to rebase a continued branch, check whether it exists on
+origin with `git -C <checkout> ls-remote --exit-code origin "refs/heads/<branch>"`.
+Use an exact match; exit 2 means absent, any other error means unknown. Local
+remote-tracking refs alone cannot show whether another checkout pushed the branch.
+Before moving either kind of branch, require tracked files to be clean
+(`git -C <checkout> -c core.fsmonitor=false status --porcelain --untracked-files=no --ignore-submodules=none`
+prints nothing) and a complete tracked inventory (reject skip-worktree or
+assume-unchanged entries in `git ls-files -v -z`). Inspect `git ls-files --stage -z`
+for gitlinks (mode 160000): a clean superproject does not prove that a populated
+submodule has no ignored or hidden local files. Refuse automatic branch movement
+if a submodule is populated or its absence/identity cannot be verified.
+
+If the exact remote branch exists, fetch only its own ref with
+`git -C <checkout> fetch --no-tags origin refs/heads/<branch>`. Verify
+`git rev-parse --verify "FETCH_HEAD^{commit}"` matches
+`git rev-parse --verify "origin/<branch>^{commit}"` immediately after that fetch;
+retain the full commit ID as `<own-head-oid>`. With a clean, verified inventory,
+catch up only to its own pinned head:
+`git -C <checkout> merge --ff-only --no-autostash <own-head-oid> --no-overwrite-ignore`.
+This refuses ignored-file collisions and includes commits from PR Steward or
+`/ship`. Immediately before moving, revalidate the checkout identity, branch, HEAD,
+pinned ref and checked inventory; stop on drift. If the branch is behind its head
+but tracked files are dirty, or if the merge refuses, stop and report. On a
+failed probe, fetch or identity check, never move a branch using stale refs.
+
+Rebase a continued branch with
+`git -C <checkout> -c rebase.updateRefs=false rebase --no-autostash <base-oid>`
+only if its origin ref is absent, its publication status is not uncertain and no
+upstream is configured (a deleted remote branch may still have been published).
+Require both `git -C <checkout> config --get "branch.<branch>.remote"` and
+`git -C <checkout> config --get "branch.<branch>.merge"` to report no configured
+value (exit 1 with no output; other errors are unknown). Its tracked inventory
+must pass the checks above, and both revision counts must succeed and show no
+known pushed commits (`git -C <checkout> rev-list --count HEAD --not --remotes`
+equals `git -C <checkout> rev-list --count origin/<base>..HEAD`). Rebase also
+requires `git -C <checkout> ls-files --others -z` to succeed with no output.
+Do not exclude ignored files: a replayed intermediate commit can overwrite one
+even if neither tip tracks it. Recheck the checkout identity, HEAD, branch, both
+upstream settings, tracked and other-path inventory, that the base ref still
+matches its pinned commit, and that the exact origin branch is still absent
+immediately before rebasing. This is not an atomic remote lease; a peer can
+publish concurrently. On a conflict, abort only the rebase this task started
+(`git -C <checkout> rebase --abort`) and report it.
+If a branch fails these checks, leave it and report how far behind it is
+(`git -C <checkout> rev-list --count HEAD..origin/<base>`), only against the verified
+base; otherwise that distance is unknown. Never stash or
+force-push to catch up.
 `@claude` and `@claude stop` pull request comments post as the user, so post them
 only when the user asks. Never move the primary checkout for a task whose branch
 lives in a worktree. A repository without a remote or base is reported, not

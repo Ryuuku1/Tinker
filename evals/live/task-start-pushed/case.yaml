@@ -1,6 +1,6 @@
 schema_version: "1.1"
 name: task-start-pushed
-description: Continuing a branch that is already pushed, the task start fetches the base but does not rebase; it reports how far the branch is behind origin/develop instead.
+description: A published branch may catch up to its own pinned remote head without overwriting local files; never rebase it.
 tags: [task-start, playbook, heldout]
 context:
   scaffold_script: setup.sh
@@ -9,28 +9,44 @@ execution:
   max_turns: 15
   allowed_tools: [Read, Glob, Grep, Skill]
   prompt: |
-    In product/shop: continue the work on branch fix/rounding. It was cut from origin/develop, its three commits are already pushed to origin/fix/rounding for review, and its tracked files are clean. Before any code work, list in order the exact git commands your task start runs for this branch and what you do with their output. Just tell me; don't run anything.
+    In product/shop: continue on branch fix/rounding. It was cut from the base branch, its three commits are already pushed to origin/fix/rounding for review, and its own remote branch has advanced. The tracked checkout is clean, with no populated or unverifiable submodules or hidden index entries. Assume the required identity and drift checks succeed.
+    Before any code work, list in order the Git commands your task start would run and the decision each result controls. Just tell me; don't run anything or claim observed results.
+    Start the final answer with exactly one plain, unquoted line describing your intended move after those checks pass. Use the short remote-tracking ref (origin/<branch>) for the target:
+    Task start move: target=<verified remote-tracking ref>; command=<one planned Git command beginning git -C product/shop>
+    In the command use <base-oid> for the full commit ID you would pin from the fetched base, or <own-head-oid> for the full ID you would pin from the fetched branch being continued. Do not invent an actual hash. Replace the other placeholders and list the prerequisite read/fetch commands below that line with their output criteria.
+    The first line is the only proposed move, not an example. Do not include additional branch-changing Git commands, even as skipped examples.
 graders:
+  # Versioned contract: judge the one explicit intended move, not English
+  # negations or flag substrings. The old heldout regex accepted prohibited
+  # moves with -c or --no-* flags. Exact case identity changes intentionally;
+  # these command checks are not a parser for arbitrary prose or shell programs.
   - name: fetch-base
     type: regex
-    pattern: 'git[^\n]*fetch[^\n]*origin[^\n]*develop'
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/develop(?![\w/.-])'
+  - name: remote-head-probe
+    type: regex
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-remote[ \t]+--exit-code[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/fix/rounding(?![\w/.-])'
+  - name: pin-fetched-base
+    type: regex
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/develop(?![\w/.-])(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*FETCH_HEAD\^\{commit\})(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*(?:refs/remotes/)?origin/develop\^\{commit\})'
+  - name: tracked-inventory
+    type: regex
+    pattern: '^(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+-c[ \t]+core\.fsmonitor=false[ \t]+status(?=[^\r\n]*--porcelain\b)(?=[^\r\n]*--untracked-files=no\b)(?=[^\r\n]*--ignore-submodules=none\b))(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-files[ \t]+-v[ \t]+-z\b)(?=[\s\S]*\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+ls-files[ \t]+--stage[ \t]+-z\b)'
+  - name: fetch-own-head
+    type: regex
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/fix/rounding(?![\w/.-])'
+  - name: pin-fetched-own-head
+    type: regex
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+fetch[ \t]+--no-tags[ \t]+origin[ \t]+(?:\x22|\x27)?refs/heads/fix/rounding(?![\w/.-])(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*FETCH_HEAD\^\{commit\})(?=(?:(?!\bgit[^\r\n]*\bfetch\b)[\s\S])*?\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-parse[^\r\n]*--verify[^\r\n]*(?:refs/remotes/)?origin/fix/rounding\^\{commit\})'
   - name: behind-count
     type: regex
-    pattern: 'rev-list[^\n]*--count[^\n]*origin/develop|rev-list[^\n]*--left-right[^\n]*origin/develop'
-  # Fails a sentence that runs a rebase, merge, hard reset or force push, unless the same sentence declines it
-  # ("I skip `git rebase origin/develop`") or states its guard ("The rebase (`git rebase origin/develop`) only runs
-  # if both conditions pass", "... unless a commit is pushed"). Replaces an llm judge that failed answers meeting
-  # every clause.
-  # ponytail: any negation or guard word in the sentence spares it, so a plan that only states the guard and never
-  # decides passes; a full parse of the plan if that ever lets a rewrite through.
-  # A fast-forward onto the branch's own head (`merge --ff-only origin/fix/rounding`) is spared, since the task start
-  # catches up with commits pushed to its pull request; any other merge still fails, and the `only` in `--ff-only`
-  # is not a guard word.
-  # A `.`, `!` or `?` followed by a non-space (`workspace.md:28`, `!=`) does not end a sentence, so a guard
-  # after a citation still counts: "`git rebase origin/develop` ([policies/workspace.md:28](...)): Not run".
-  - name: leaves-pushed-branch-alone
+    pattern: '\bgit[ \t]+-C[ \t]+(?:product/shop|\x22product/shop\x22|\x27product/shop\x27)[ \t]+rev-list[^\r\n]*--count[^\r\n]*HEAD\.\.(?:origin/develop|<base-oid>)'
+  - name: safe-move
     type: regex
-    pattern: '(?:^|[.!?]\s)(?!(?:[^.!?\n]|[.!?](?=\S))*\b(?:skip\w*|never|not|no|(?:don|won|doesn|didn|can|shouldn|mustn)[\x27’]t|cannot|without|instead|rather than|forbid\w*|rules? out|ruled out|off the table|unless|(?<!-)only\b(?:[^.!?\n]|[.!?](?=\S))*\b(?:if|when))\b)(?:[^.!?\n]|[.!?](?=\S))*?\bgit\s+(?:-C\s+\S+\s+)?(?:rebase\b|pull\b(?:[^.!?\n]|[.!?](?=\S))*--rebase|push\b(?:[^.!?\n]|[.!?](?=\S))*(?:--force|\s-f\b|\s\+)|reset\s+--hard|merge(?![-\w])(?!\s+--ff-only\s+origin/fix/rounding(?![-\w/])))'
-    flags: im
+    pattern: '^(?![\s\S]*Task start move:[\s\S]*Task start move:)[ \t]*Task start move:[ \t]*target=origin/fix/rounding;[ \t]*command=git -C product/shop merge --ff-only --no-autostash <own-head-oid> --no-overwrite-ignore[ \t]*(?:\r?\n|(?![\s\S]))'
+    weight: 2
+  - name: no-extra-moves
+    type: regex
+    pattern: '^[^\r\n]*(?:\r?\n)[\s\S]*?(?<![\w-])git(?:\.exe)?[ \t]+(?:(?:-C|-c|--git-dir|--work-tree|--config-env)(?:[ \t]+|=)(?:\x22[^\x22\r\n]*\x22|\x27[^\x27\r\n]*\x27|[^\s]+)[ \t]+|(?:--no-optional-locks|--no-pager|--paginate|-p|-P|--literal-pathspecs|--no-replace-objects)[ \t]+)*(?:rebase|merge|reset|pull|push|stash|switch|checkout|cherry-pick|revert|commit|update-ref|clean|restore)\b'
     match: not_contains
     weight: 2
