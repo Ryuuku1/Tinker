@@ -303,6 +303,94 @@ class UsageReportTests(unittest.TestCase):
                           [{"type": "session_meta", "payload": {"id": thread, "session_id": "root", **meta}},
                            *events])
 
+    def test_codex_malformed_known_event_preserves_only_prior_compatible_prefix(self):
+        a = self.codex_count_event(self.counters(100, 20, 10, 5))
+        b = self.codex_count_event(self.counters(300, 30, 20, 10))
+        bad_events = [{"type": "event_msg"}] + [
+            {"type": "event_msg", "payload": value}
+            for value in (None, [], False, "bad", {}, {"type": None}, {"type": False}, {"type": " "})]
+        for gap in bad_events:
+            with self.subTest(gap=gap):
+                path = self.codex_event_snapshot("gap", "root", [a, gap, b])
+                with path.open("ab") as stream:
+                    stream.write(b"{ malformed tail\n")
+                host = self.codex_host()
+                (row,) = host["workflows"]
+                self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                                 (1, 70, 20, 10, 5))
+                quality = host["usage_quality"]
+                self.assertEqual(quality["incomplete_event_threads"], 1)
+                self.assertEqual(quality["invalid_snapshots"], 0)
+                self.assertEqual(quality["context_window_limited_threads"], 0)
+                self.assertTrue(quality["partial"])
+                self.assertIn("only observed compatible pre-event prefixes", usage_report.render(
+                    usage_report.build_report(7, self.claude, self.codex)))
+
+    def test_codex_known_event_gap_caps_compatible_copies_and_preserves_distinct_child(self):
+        a, b, c = (self.codex_count_event(self.counters(n, n // 10, n // 10, n // 10))
+                   for n in (100, 200, 300))
+        gap = {"type": "event_msg", "payload": None}
+        self.codex_event_snapshot("a-full-copy", "root", [a, b, c])
+        self.codex_event_snapshot("z-early-gap", "root", [a, gap, c])
+        self.codex_event_snapshot("child", "child", [self.codex_count_event(self.counters(30, 5, output=5))])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                         (2, 105, 15, 10, 15))
+        self.assertEqual(host["usage_quality"]["incomplete_event_threads"], 1)
+        self.assertEqual(host["usage_quality"]["deduplicated_snapshots"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_known_event_gap_empty_prefix_and_conflicting_copy_remain_unverified(self):
+        gap = {"type": "event_msg", "payload": None}
+        a = self.codex_count_event(self.counters(100))
+        self.codex_event_snapshot("first", "root", [gap, a])
+        self.codex_event_snapshot("second", "root", [a])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["incomplete_event_threads"], 1)
+        self.assertTrue(host["usage_quality"]["partial"])
+        self.codex_event_snapshot("first", "root", [a, gap])
+        self.codex_event_snapshot("second", "root", [self.codex_count_event(self.counters(100, 10))])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["conflicting_threads"], 1)
+
+    def test_codex_known_event_gap_does_not_salvage_invalid_prefix_or_override_sentinel(self):
+        a = self.codex_count_event(self.counters(100, 20, 10, 10))
+        gap = {"type": "event_msg", "payload": None}
+        invalid = {"type": "event_msg", "payload": {"type": "token_count", "info": []}}
+        self.codex_event_snapshot("case", "root", [a, invalid, gap])
+        host = self.codex_host()
+        self.assertEqual(host["workflows"], [])
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+        self.assertEqual(host["usage_quality"]["incomplete_event_threads"], 0)
+        limit = self.codex_window_end_event(110)
+        for events, marker_count, gap_count in (([a, limit, gap], 1, 0), ([a, gap, limit], 0, 1)):
+            with self.subTest(events=events):
+                self.codex_event_snapshot("case", "root", events)
+                host = self.codex_host()
+                (row,) = host["workflows"]
+                self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                                 (1, 70, 20, 10, 10))
+                self.assertEqual(host["usage_quality"]["incomplete_event_threads"], gap_count)
+                self.assertEqual(host["usage_quality"]["context_window_limited_threads"], marker_count)
+                self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_codex_unknown_events_and_null_or_absent_token_count_info_still_ignored(self):
+        a = self.codex_count_event(self.counters(100, 20, 10, 5))
+        b = self.codex_count_event(self.counters(300, 30, 20, 10))
+        controls = ({"type": "future_extension", "payload": None},
+                    {"type": "event_msg", "payload": {"type": "future_event"}},
+                    {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+                    {"type": "event_msg", "payload": {"type": "token_count"}})
+        self.codex_event_snapshot("controls", "root", [a, *controls, b])
+        host = self.codex_host()
+        (row,) = host["workflows"]
+        self.assertEqual((row["requests"], row["input"], row["cache_read"], row["cache_write"], row["output"]),
+                         (2, 250, 30, 20, 10))
+        self.assertFalse(host["usage_quality"]["partial"])
+
     def test_codex_context_window_end_preserves_prefix_without_fake_totals(self):
         a = self.codex_count_event(self.counters(100, 20, 10, 10))
         b = self.codex_count_event(self.counters(220, 40, 30, 30))
@@ -782,6 +870,71 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(host["cache"]["main"]["requests"], 2)
         self.assertEqual(host["cache"]["main"]["expired_rebuilds"]["count"], 0)
         self.assertEqual(host["cache"]["main"]["first_request_by_folder"], [])
+        self.assertTrue(host["usage_quality"]["partial"])
+
+    def test_claude_damaged_known_request_preserves_spend_but_not_history_estimates(self):
+        def written(mid, minute):
+            return assistant(mid, mid, timestamp=at(minute), cache_creation_input_tokens=10000,
+                             cache_creation={"ephemeral_5m_input_tokens": 10000})
+        malformed = [{"type": "assistant", "requestId": "r-gap", "timestamp": at(6)}] + [
+            {"type": "assistant", "requestId": "r-gap", "timestamp": at(6), "message": value}
+            for value in (None, [], ["bad"], False, "bad")]
+        malformed += [{"type": "assistant", "requestId": value, "message": None}
+                      for value in (0, False, "", ["bad"])]
+        for gap in malformed:
+            with self.subTest(gap=gap):
+                self.write(self.project / "s.jsonl", [written("a", 0), gap, written("b", 15)])
+                host = self.claude_host()
+                (row,) = host["workflows"]
+                self.assertEqual((row["requests"], row["input"], row["cache_write"], row["output"]),
+                                 (2, 20, 20000, 10))
+                self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+                self.assertTrue(host["usage_quality"]["partial"])
+                cache = host["cache"]["main"]
+                self.assertEqual(cache["requests"], 2)
+                self.assertEqual(cache["expired_rebuilds"]["count"], 0)
+                self.assertEqual(cache["first_request_by_folder"], [])
+
+    def test_claude_no_request_assistant_placeholder_and_control_types_remain_ignored(self):
+        def written(mid, minute):
+            return assistant(mid, mid, timestamp=at(minute), cache_creation_input_tokens=10000,
+                             cache_creation={"ephemeral_5m_input_tokens": 10000})
+        controls = ({"type": "assistant"}, {"type": "assistant", "requestId": None, "message": None},
+                    {"type": "future_extension", "requestId": "not-a-request", "message": None},
+                    {"type": "system", "payload": None})
+        self.write(self.project / "s.jsonl", [written("a", 0), *controls, written("b", 15)])
+        host = self.claude_host()
+        self.assertFalse(host["usage_quality"]["partial"])
+        self.assertEqual(host["cache"]["main"]["requests"], 2)
+        self.assertEqual(host["cache"]["main"]["expired_rebuilds"]["count"], 1)
+
+    def test_claude_damaged_request_only_observation_reconciles_local_alias_once(self):
+        for timed in (True, False):
+            with self.subTest(timed=timed):
+                gap = {"type": "assistant", "requestId": "r", "message": ["bad"]}
+                if timed:
+                    gap["timestamp"] = at()
+                first = assistant("m", "r", timestamp=at(1), input_tokens=100, output_tokens=1000)
+                later = assistant("m", "r", timestamp=at(2), input_tokens=100, output_tokens=1000)
+                self.write(self.project / "s.jsonl", [gap, first, later])
+                host = self.claude_host()
+                self.assert_response_usage(host, 1, 1000, 0.0102, int(timed), 0.0102 if timed else 0.0)
+                self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
+                self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 0)
+                self.assertEqual(host["usage_quality"]["unverified_request_times"], int(not timed))
+                self.assertTrue(host["usage_quality"]["partial"])
+                self.assertEqual(host["cache"]["main"]["first_request_by_folder"], [])
+
+    def test_claude_damaged_request_only_observation_does_not_merge_independent_files(self):
+        first = self.write(self.project / "a.jsonl", [
+            {"type": "assistant", "requestId": "shared", "timestamp": at(), "message": None}])
+        os.utime(first, (time.time() - 60,) * 2)
+        self.write(self.project / "b.jsonl", [
+            assistant("m", "shared", timestamp=at(1), input_tokens=100, output_tokens=1000)])
+        host = self.claude_host()
+        self.assert_response_usage(host, 1, 1000, 0.0102)
+        self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 1)
+        self.assertEqual(host["usage_quality"]["invalid_snapshots"], 1)
         self.assertTrue(host["usage_quality"]["partial"])
 
     def test_claude_raw_json_duplicate_keys_nonfinite_invalid_utf8_and_nonobjects_are_omitted(self):

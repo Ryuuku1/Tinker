@@ -357,7 +357,9 @@ from cache metrics when any of its timestamps is missing, malformed or future, o
 its main/helper attribution is inconsistent. Tool-call counts and shares use observed
 lower-bound counts (anonymous tool blocks are not summed across repeated snapshots).
 Malformed JSON, duplicate keys, invalid UTF-8 and nonfinite numbers are rejected;
-unreadable eligible files are flagged. Missing records cannot be inventoried.
+unreadable eligible files are flagged. An explicit Claude request with a damaged
+message is an incomplete observation, even if its usage fields are unavailable.
+Missing records cannot be inventoried.
 Codex counts each compatible
 cumulative thread trajectory once, sums distinct workers under their root session,
 and separates gross input into ordinary, cache-read and cache-write tokens. Ambiguous
@@ -366,6 +368,8 @@ Codex's exact native context-window limit marker replaces cumulative counters wi
 synthetic context counts. When its shape and preceding observed total agree, only
 the compatible observed prefix before the earliest such marker is counted and
 flagged as partial; later cumulative records are not interpreted as spend.
+A damaged known event envelope is similarly an unverified boundary, flagged
+separately rather than assumed to be a token-count or context-window event.
 Observed counter changes are not verified billable requests or complete provider spend.
 Below the table, a few cache lines count
 only requests made in the window: the share read from the prompt cache, the cost split,

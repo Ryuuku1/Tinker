@@ -17,8 +17,8 @@ Cache heuristics exclude unverifiable timestamps/side attribution and incomplete
 based on the prior observed pure TTL and model, not proven eviction. Tool counts are observed lower bounds.
 Codex: last observed valid cumulative token trajectory per distinct thread, grouped by root session, tokens only.
 Compatible copied snapshots count once; ambiguous or invalid observed counters are omitted and flagged.
-A native context-window limit marker ends the usable trajectory; only a compatible, observed pre-limit prefix is counted
-and flagged as partial. This is not a
+A native context-window limit marker or malformed known event envelope ends the usable trajectory; only a compatible,
+observed prior prefix is counted and flagged as partial. This is not a
 complete transcript inventory or verified provider billing. Antigravity is not supported. Message content is never
 printed. Standard library only.
 """
@@ -265,10 +265,21 @@ def claude_ledger(paths, directory=None):
         for entry in read_jsonl(path, invalid):
             if not record["workflow"]:
                 record["workflow"] = claude_workflow(entry)
-            message = entry.get("message")
-            if entry.get("type") != "assistant" or not isinstance(message, dict):
+            if entry.get("type") != "assistant":
                 continue
-            mid, rid = claude_key(entry)
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                # An explicit requestId is evidence of an observation even if
+                # its message/usage is damaged. No-request control entries still
+                # do not establish an API response.
+                mid, rid = None, codex_id(entry.get("requestId"))
+                if not rid:
+                    if entry.get("requestId") is not None:
+                        invalid("invalid_snapshots")
+                    continue
+                message = {}
+            else:
+                mid, rid = claude_key(entry)
             if "usage" not in message and not (mid or rid):
                 continue
             if mid and rid:
@@ -606,17 +617,22 @@ def codex_id(value):
 
 def read_codex_file(path):
     """Canonical first thread metadata and distinct valid cumulative counter trajectory, not billing receipts."""
-    meta, workflow, history, invalid, limited = None, None, [], False, False
+    meta, workflow, history, invalid, limited, incomplete_event = None, None, [], False, False, False
 
     def malformed(_reason):
         nonlocal invalid
         invalid = True
 
     for entry in read_jsonl(path, malformed):
-        payload = entry.get("payload")
+        kind, payload = entry.get("type"), entry.get("payload")
+        if kind == "event_msg" and (not isinstance(payload, dict) or not codex_id(payload.get("type"))):
+            # A damaged event envelope could conceal a counter reset. Retain
+            # only the observed compatible prefix, without identifying it as a
+            # context-window marker or interpreting the unknown suffix.
+            incomplete_event = not invalid
+            break
         if not isinstance(payload, dict):
             continue
-        kind = entry.get("type")
         if kind == "session_meta" and meta is None:
             meta = payload
         elif kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user" and not workflow:
@@ -650,19 +666,20 @@ def read_codex_file(path):
     meta = meta or {}
     thread_id = codex_id(meta.get("id"))
     return (thread_id, codex_id(meta.get("session_id")) or thread_id, workflow, tuple(history),
-            invalid, bool(meta.get("forked_from_id")), limited)
+            invalid, bool(meta.get("forked_from_id")), limited, incomplete_event)
 
 
 def codex_sessions(directory, days, quality=None):
     """Sum distinct thread counters once per root session; exclude unverifiable fork/overlap trajectories."""
     observed = dict.fromkeys(("invalid_snapshots", "unidentified_snapshots", "unverified_fork_threads",
-                             "conflicting_threads", "deduplicated_snapshots", "context_window_limited_threads"), 0)
+                             "conflicting_threads", "deduplicated_snapshots", "context_window_limited_threads",
+                             "incomplete_event_threads"), 0)
     by_thread, forked, observed_threads = {}, set(), set()
     for path in recent(directory, "rollout-*.jsonl", days):
-        thread, root, workflow, history, invalid, fork, limited = read_codex_file(path)
+        thread, root, workflow, history, invalid, fork, limited, incomplete_event = read_codex_file(path)
         if thread and fork:
             forked.add(thread)
-        if not history and not invalid and not limited:
+        if not history and not invalid and not limited and not incomplete_event:
             continue
         if not thread:
             observed["unidentified_snapshots"] += 1
@@ -671,23 +688,25 @@ def codex_sessions(directory, days, quality=None):
         if invalid:
             observed["invalid_snapshots"] += 1
             continue
-        by_thread.setdefault(thread, []).append((root, workflow, history, limited))
+        by_thread.setdefault(thread, []).append((root, workflow, history, limited, incomplete_event))
     groups = {}
     observed["unverified_fork_threads"] = len(forked & observed_threads)
     for thread, snapshots in sorted(by_thread.items()):
-        limits = [len(history) for _, _, history, limited in snapshots if limited]
-        observed["context_window_limited_threads"] += bool(limits)
+        limits = [len(history) for _, _, history, limited, incomplete_event in snapshots
+                  if limited or incomplete_event]
+        observed["context_window_limited_threads"] += any(limited for _, _, _, limited, _ in snapshots)
+        observed["incomplete_event_threads"] += any(incomplete_event for _, _, _, _, incomplete_event in snapshots)
         if thread in forked:
             continue
-        root, workflow, latest, _ = max(snapshots, key=lambda row: len(row[2]))
-        labels = {label for _, label, _, _ in snapshots if label}
+        root, workflow, latest, _, _ = max(snapshots, key=lambda row: len(row[2]))
+        labels = {label for _, label, _, _, _ in snapshots if label}
         if len(labels) > 1 or any(group != root or history != latest[:len(history)]
-                                  for group, _, history, _ in snapshots):
+                                  for group, _, history, _, _ in snapshots):
             observed["conflicting_threads"] += 1
             continue
         if limits:
-            # Even a compatible copy may omit the marker. Never use a later point
-            # than the earliest verified pre-limit prefix observed across copies.
+            # Even a compatible copy may omit a marker or damaged event. Never use
+            # a later point than the earliest verified prefix boundary across copies.
             latest = latest[:min(limits)]
         if not latest:
             continue
@@ -803,6 +822,9 @@ def render(report, cache_detail=False):
             if quality.get("context_window_limited_threads"):
                 out.append(f"Context-window limit in {quality['context_window_limited_threads']} thread(s): "
                            "only observed compatible pre-limit prefixes are counted.")
+            if quality.get("incomplete_event_threads"):
+                out.append(f"Malformed event envelope in {quality['incomplete_event_threads']} thread(s): "
+                           "only observed compatible pre-event prefixes are counted.")
             if quality.get("deduplicated_snapshots"):
                 out.append(f"Deduplicated {quality['deduplicated_snapshots']} compatible thread snapshot(s).")
         out.append("| Workflow | Sessions | Requests | Avg context | Output | Est. USD | USD/session |")
