@@ -38,7 +38,7 @@ launcher.
 | `scripts/graphify_project.py` | Graph recommendations and clean-commit graphs | Advisory on eligible cross-area tasks; refresh on graph request or `Graph: auto` |
 | `scripts/filter_test_log.py` | Command line for the runtime's test-log filter: keeps failures and totals of a noisy log, states what it trimmed | By the Lead, on noisy output |
 | `scripts/reload.py` | Fetches, removes worktrees and branches proven merged, fast-forwards the default branch | By the user, or `/tinker reload` (ungated in attended chats; denied without `--dry-run` in unattended runs) |
-| `scripts/cleanup.py` | Deletes idle leftovers only: Tinker temp folders (3 days), Claude session scratchpads (7 days), graphify backups (1 day); reports evidence build output and Docker space | By a Lead that started side sessions, when they are done, or by the user (ungated in attended chats; denied without `--dry-run` in unattended runs) |
+| `scripts/cleanup.py` | Deletes idle leftovers only: Tinker temp folders (3 days), Claude session scratchpads (7 days); reports Graphify rollback backups, evidence build output and Docker space | By a Lead that started side sessions, when they are done, or by the user (ungated in attended chats; denied without `--dry-run` in unattended runs) |
 | `scripts/usage_report.py` | Tokens and estimated cost per workflow from Claude Code and Codex session logs, plus prompt-cache and advisor lines by request time | By the user and `status` |
 | `scripts/eval_live.py` | Live Claude Code eval runner and gate | By the user, or `/tinker eval` and `learn` |
 | `scripts/eval_hosts.py` | The same live cases on Codex or Antigravity, graded locally, one baseline per host | Through `eval_live.py run --host codex\|agy` |

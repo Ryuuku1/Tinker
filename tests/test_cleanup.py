@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -112,7 +113,9 @@ class CleanupTests(unittest.TestCase):
         self.fixture()
         code, out = self.run_main("--dry-run")
         self.assertEqual(code, 0, out)
-        self.assertIn("Would remove: 5,", out)
+        self.assertIn("Would remove: 4,", out)
+        self.assertIn("Graph rollback backup", out)
+        self.assertIn("swap completion is unverified", out)
         self.assertFalse((self.temp / "tinker-cleanup.lock").exists())
         for path in self.gone + self.stay + [self.cache / ".gfy-replace-bak-1.tmp"]:
             self.assertTrue(os.path.lexists(path), path)
@@ -121,13 +124,15 @@ class CleanupTests(unittest.TestCase):
         self.fixture()
         code, out = self.run_main()
         self.assertEqual(code, 0, out)
-        self.assertIn("Removed: 5,", out)
+        self.assertIn("Removed: 4,", out)
         for path in self.gone:
             self.assertFalse(os.path.lexists(path), path)
         for path in self.stay:
             self.assertTrue(path.exists(), path)
         self.assertTrue((self.outside / "keep.txt").exists())
-        self.assertFalse((self.cache / ".gfy-replace-bak-1.tmp").exists())
+        self.assertIn("Graph rollback backup", out)
+        self.assertIn("swap completion is unverified", out)
+        self.assertTrue((self.cache / ".gfy-replace-bak-1.tmp").exists())
         self.assertTrue((self.cache / ".gfy-replace-bak-2.tmp").exists())
         self.assertTrue((self.cache / "ast" / "v1" / "entry.json").exists())
 
@@ -158,6 +163,7 @@ class CleanupTests(unittest.TestCase):
                 for dry in (True, False):
                     result = cleanup.sweep(root, self.temp, 3, 7, dry, docker=False)
                     self.assertEqual(result["removed"], [], result)
+                    self.assertEqual(result["reported"], [], result)
                     self.assertTrue(original.is_file())
 
     def test_linked_evidence_roots_are_not_reported(self):
@@ -210,22 +216,22 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(result["removed"], [], result)
                     self.assertTrue(original.is_file())
 
-    def test_graph_scope_changed_after_activity_is_not_removed(self):
+    def test_claude_scope_changed_after_activity_is_not_removed(self):
         self.temp.mkdir(parents=True)
-        graph = self.root / ".tinker" / "graphs"
-        current = graph / "project" / ".gfy-replace-bak-1.tmp"
-        original = self.outside / "project" / current.name
+        claude = self.temp / "claude"
+        current = claude / "project" / "session" / "scratch.md"
+        original = self.outside / "project" / "session" / current.name
         put(current)
         put(original)
-        age(current, 5)
-        age(original, 5)
-        parked = graph.with_name("parked")
+        age(current.parent, 10)
+        age(original.parent, 10)
+        parked = claude.with_name("parked")
         measure = cleanup.activity
 
         def changed(path, cutoff, base=None):
             result = measure(path, cutoff, base=base)
-            graph.rename(parked)
-            link(graph, self.outside)
+            claude.rename(parked)
+            link(claude, self.outside)
             return result
 
         with mock.patch.object(cleanup, "activity", side_effect=changed), \
@@ -234,7 +240,7 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(result["removed"], [], result)
         remove.assert_not_called()
         self.assertTrue(original.exists())
-        self.assertTrue((parked / "project" / current.name).exists())
+        self.assertTrue((parked / "project" / "session" / current.name).exists())
 
     def test_idle_file_changed_after_activity_is_kept(self):
         current = self.temp / "tinker-task-recent.log"
@@ -269,6 +275,7 @@ class CleanupTests(unittest.TestCase):
         for dry in (True, False):
             result = cleanup.sweep(self.root, self.temp, 3, 7, dry, docker=False)
             self.assertEqual(result["removed"], [], result)
+            self.assertEqual(result["reported"], [], result)
             self.assertTrue(entry.is_symlink())
             self.assertTrue(original.is_file())
 
@@ -391,7 +398,7 @@ class CleanupTests(unittest.TestCase):
         guard.mkdir()
         code, out = self.run_main("--dry-run")
         self.assertEqual(code, 0, out)
-        self.assertIn("Would remove: 5,", out)
+        self.assertIn("Would remove: 4,", out)
         self.assertEqual(list(guard.iterdir()), [])
         self.assertTrue((self.temp / "tinker_eval_old").exists())
 
@@ -483,13 +490,146 @@ class CleanupTests(unittest.TestCase):
                     time.sleep(0.02)
         code, out = self.run_main()
         self.assertEqual(code, 0, out)
-        self.assertIn("Removed: 5,", out)
+        self.assertIn("Removed: 4,", out)
         self.assertTrue(guard.is_dir())
 
 
     def test_refuses_limits_that_would_reach_live_sessions(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cleanup.main(["--claude-days", "1", "--temp", str(self.temp), "--root", str(self.root)])
+
+
+class MockedCleanupTests(unittest.TestCase):
+    # All paths and mutations in these regressions are synthetic. No deletion touches the filesystem.
+    @staticmethod
+    def info(ino=1, mode=stat.S_IFREG | stat.S_IREAD, nlink=1, mtime=1, size=4):
+        return SimpleNamespace(st_dev=1, st_ino=ino, st_mode=mode, st_nlink=nlink, st_size=size,
+                               st_mtime=mtime, st_mtime_ns=mtime * 10**9, st_ctime_ns=mtime * 10**9)
+
+    def test_graph_rollback_backups_are_report_only_in_preview_and_apply(self):
+        root, temp = Path("synthetic-root"), Path("synthetic-temp")
+        graphs = root / ".tinker" / "graphs"
+        folder = graphs / "scope" / "project" / "cache"
+        recent = ".gfy-replace-bak-recent.tmp"
+        old = ".gfy-replace-bak-old.tmp"
+        now = 10 * DAY
+        directory = self.info(mode=stat.S_IFDIR | stat.S_IREAD, mtime=now - 1)
+        entries = {graphs: directory, folder: directory,
+                   # A newly renamed backup can have a content modification time days earlier.
+                   folder / recent: self.info(ino=2, mtime=now - 3 * DAY),
+                   folder / old: self.info(ino=3, mtime=now - 5 * DAY)}
+        entries[folder / recent].st_ctime_ns = (now - 1) * 10**9
+        with mock.patch.object(cleanup, "managed_stat", side_effect=lambda base, path, kind=None:
+                              entries.get(Path(path))), \
+             mock.patch.object(cleanup.os, "walk", return_value=[(str(folder), [], [recent, old])]), \
+             mock.patch.object(cleanup, "remove", return_value=True) as remove:
+            for dry in (True, False):
+                with self.subTest(dry=dry):
+                    result = cleanup.sweep(root, temp, 3, 7, dry, docker=False, now=now)
+                    self.assertEqual(result["removed"], [])
+                    self.assertEqual(result["freed"], 0)
+                    self.assertEqual(len(result["reported"]), 2)
+                    output = "\n".join(cleanup.render(result, dry, 3, 7))
+                    self.assertIn("graph rollback backups report-only", output)
+                    for name in (recent, old):
+                        self.assertIn(name, output)
+                    self.assertIn("swap completion is unverified", output)
+                    self.assertIn("Would remove: nothing" if dry else "Removed: nothing", output)
+            remove.assert_not_called()
+
+    def test_chmod_retry_validates_link_count_identity_and_drift(self):
+        parent = Path("synthetic-temp")
+        path = parent / "tinker-task-old.log"
+        folder = self.info(mode=stat.S_IFDIR | stat.S_IREAD)
+        good = self.info(ino=2)
+        drifted = self.info(ino=3)
+        missing_count = self.info(ino=2)
+        del missing_count.st_nlink
+        cases = {
+            "multiple": [self.info(ino=2, nlink=2)],
+            "unknown zero": [self.info(ino=2, nlink=0)],
+            "unknown missing": [missing_count],
+            "unknown identity": [self.info(ino=0)],
+            "drift after remove failure": [good, drifted],
+            "drift before chmod": [good, good, drifted],
+            "became shared before chmod": [good, good, self.info(ino=2, nlink=2)],
+            "became linked before chmod": [good, good, self.info(ino=2, mode=stat.S_IFLNK)],
+        }
+        for scenario, snapshots in cases.items():
+            with self.subTest(case=scenario):
+                reads = iter(snapshots)
+                last = snapshots[-1]
+
+                def current(base, target, kind=None):
+                    return folder if target == parent else next(reads, last)
+
+                with mock.patch.object(cleanup, "managed_stat", side_effect=current), \
+                     mock.patch.object(cleanup.os.path, "isdir", return_value=False), \
+                     mock.patch.object(cleanup.os.path, "lexists", return_value=True), \
+                     mock.patch.object(cleanup.os, "remove", side_effect=[PermissionError(), None]) as remove, \
+                     mock.patch.object(cleanup.os, "chmod") as chmod:
+                    self.assertFalse(cleanup.remove(path, base=parent))
+                    remove.assert_called_once_with(path)
+                    chmod.assert_not_called()
+
+    def test_chmod_retry_and_ordinary_unlink_controls(self):
+        parent = Path("synthetic-temp")
+        path = parent / "tinker-task-old.log"
+        folder = self.info(mode=stat.S_IFDIR | stat.S_IREAD)
+        for scenario, nlink, failures in (("single link retry", 1, [PermissionError(), None]),
+                                           ("ordinary hardlink unlink", 2, [None])):
+            with self.subTest(case=scenario):
+                entry = self.info(ino=2, nlink=nlink)
+                with mock.patch.object(cleanup, "managed_stat", side_effect=lambda base, target, kind=None:
+                                       folder if target == parent else entry), \
+                     mock.patch.object(cleanup.os.path, "isdir", return_value=False), \
+                     mock.patch.object(cleanup.os.path, "lexists", return_value=False), \
+                     mock.patch.object(cleanup.os, "remove", side_effect=failures) as remove, \
+                     mock.patch.object(cleanup.os, "chmod") as chmod:
+                    self.assertTrue(cleanup.remove(path, base=parent))
+                    self.assertEqual(remove.call_count, len(failures))
+                    self.assertEqual(chmod.call_count, int(nlink == 1))
+
+    def test_chmod_recheck_does_not_retry_a_replaced_file(self):
+        parent = Path("synthetic-temp")
+        path = parent / "tinker-task-old.log"
+        folder = self.info(mode=stat.S_IFDIR | stat.S_IREAD)
+        before, after = self.info(ino=2), self.info(ino=3)
+        reads = iter([before, before, before, after])
+        with mock.patch.object(cleanup, "managed_stat", side_effect=lambda base, target, kind=None:
+                               folder if target == parent else next(reads, after)), \
+             mock.patch.object(cleanup.os.path, "isdir", return_value=False), \
+             mock.patch.object(cleanup.os.path, "lexists", return_value=True), \
+             mock.patch.object(cleanup.os, "remove", side_effect=[PermissionError(), None]) as remove, \
+             mock.patch.object(cleanup.os, "chmod") as chmod:
+            self.assertFalse(cleanup.remove(path, base=parent))
+            chmod.assert_called_once()
+            remove.assert_called_once_with(path)
+
+    def test_rmtree_chmod_retry_has_same_single_link_guard(self):
+        parent = Path("synthetic-temp")
+        path = parent / "tinker_eval_old"
+        child = path / "readonly"
+        folder = self.info(mode=stat.S_IFDIR | stat.S_IREAD)
+        for nlink in (1, 2, 0):
+            with self.subTest(nlink=nlink):
+                entry = self.info(ino=2, nlink=nlink)
+                retry_unlink = mock.Mock()
+
+                def rmtree(target, **kw):
+                    callback = kw.get("onexc") or kw["onerror"]
+                    callback(retry_unlink, child, PermissionError())
+
+                with mock.patch.object(cleanup, "managed_stat", side_effect=lambda base, target, kind=None:
+                                       entry if target == child else folder), \
+                     mock.patch.object(cleanup.os.path, "isdir", return_value=True), \
+                     mock.patch.object(cleanup, "is_link", return_value=False), \
+                     mock.patch.object(cleanup.os.path, "lexists", return_value=nlink != 1), \
+                     mock.patch.object(cleanup.shutil, "rmtree", side_effect=rmtree), \
+                     mock.patch.object(cleanup.os, "chmod") as chmod:
+                    self.assertEqual(cleanup.remove(path, base=parent), nlink == 1)
+                    self.assertEqual(retry_unlink.call_count, int(nlink == 1))
+                    self.assertEqual(chmod.call_count, int(nlink == 1))
 
 
 if __name__ == "__main__":

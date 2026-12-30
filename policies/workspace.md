@@ -166,8 +166,9 @@ authorized root and no longer needed. Never follow links during deletion.
   what stayed; without a shell, it gives the commands.
 - A Lead that started side sessions runs `python scripts/cleanup.py` once none of
   them is working, and its report names what that removed. The script deletes only
-  idle leftovers: Tinker temp folders after 3 days, Claude scratchpads after 7 and
-  graph backups after 1. It only reports Docker space and evidence build output.
+  idle leftovers: Tinker temp folders after 3 days and Claude scratchpads after 7.
+  The graph-cache scan only reports Graphify rollback backups (age cannot prove
+  their swap completed). Docker space and evidence build output are also report-only.
 Sessions are never cleaned up: archive, end or delete a session (this one, a side
 session or any other) only when the user names it in that request; finished and idle
 sessions stay open.

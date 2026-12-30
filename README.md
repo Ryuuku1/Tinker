@@ -312,12 +312,14 @@ cleanup is not atomic with activity in other sessions. `--dry-run` still fetches
 origin, but doesn't change local branches or worktrees.
 Attended chats run it without a gate prompt; unattended scheduled runs deny it without
 `--dry-run`. `cleanup.py` deletes only what nothing has written to for a while: Tinker's
-temp folders after 3 days, Claude session scratchpads after 7 (a session parked on Friday
-is four days idle by Monday) and graph backups after 1. It skips links and Windows
-reparse points from the selected roots down through managed entries, rechecks entries
-before deletion, keeps locked folders, and only reports evidence build output and Docker
-space. These checks are not atomic with concurrent filesystem changes; attended and
-unattended runs treat it the same way.
+temp folders after 3 days and Claude session scratchpads after 7 (a session parked on Friday
+is four days idle by Monday). It skips links and Windows reparse points from the selected
+roots down through managed entries, rechecks entries before deletion, and keeps locked
+folders. It never makes a shared or unverifiable file writable to retry deletion. The
+dedicated graph-cache scan only reports Graphify rollback backups: the backup's age
+cannot prove its swap completed, so even old backups are kept. Evidence build output and
+Docker space are also report-only. These checks are not atomic with concurrent filesystem
+changes; attended and unattended runs treat it the same way.
 
 **Cleanup lock migration.** Before the first writing sweep with the new lock, stop
 all older sweeps and upgrade or disable any jobs that could still run them against

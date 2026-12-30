@@ -7,10 +7,10 @@ It deletes only:
   claude-eval-*) whose newest write is --tinker-days (3) old;
 - Claude session scratchpads (<temp>/claude/<project>/<session>) whose newest write is --claude-days (7) old. A script
   cannot ask the app which sessions are live, and a session parked on Friday is already four days idle on Monday;
-- graphify's .gfy-replace-bak-* leftovers in the graph caches under <root>/.tinker/graphs, idle a day.
 It skips links and Windows reparse points from each selected root down to managed entries and
 keeps locked folders as in use. Path and activity checks are not atomic with concurrent filesystem changes.
-Destructive sweeps serialize on a stable local temp guard and native lock. It reports without deleting: build output
+Destructive sweeps serialize on a stable local temp guard and native lock. It reports without deleting: graphify's
+.gfy-replace-bak-* rollback backups under <root>/.tinker/graphs (age cannot establish a completed swap), build output
 and tool copies under <root>/.tinker/evidence/<task>/
 (the task's own end deletes those), and Docker's reclaimable space with ticket-named containers and volumes, because
 the space Docker frees stays inside its disk until Docker is stopped and the disk compacted, which is the user's call.
@@ -141,32 +141,52 @@ def folder_bytes(path, base=None):
 
 
 def remove(path, base=None):
-    """Delete a file or folder without following links (rmtree unlinks a junction or symlink it meets); read-only
-    files, such as git objects, are made writable and retried. False when anything is left: it is in use."""
-    def writable(target):
+    """Delete a file or folder without following links (rmtree unlinks a junction or symlink it meets).
+    Retry a read-only file only with a verified single link: chmod would also affect any other hard link.
+    False when anything is left: it is in use."""
+    def checked(target):
         st = managed_stat(base, target) if base is not None else os.lstat(target)
-        if st is None or linked(st):
-            raise PermissionError("not retrying through a linked or unavailable path")
+        if st is None or linked(st) or lock_identity(st) is None:
+            raise PermissionError("not retrying through a linked or unverifiable path")
+        if stat.S_ISREG(st.st_mode):
+            if getattr(st, "st_nlink", None) != 1:
+                raise PermissionError("not changing a file's shared or unknown link attributes")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise PermissionError("not retrying a special entry")
+        return st
+
+    def writable(target, expected=None):
+        st = checked(target)
+        if expected is not None and (observed(st) != observed(expected) or
+                                     getattr(st, "st_nlink", None) != getattr(expected, "st_nlink", None)):
+            raise PermissionError("not retrying a changed entry")
+        if observed(st) != observed(checked(target)):
+            raise PermissionError("not changing a drifting entry")
         mode = stat.S_IMODE(st.st_mode) | stat.S_IWRITE
         if os.chmod in os.supports_follow_symlinks:
             os.chmod(target, mode, follow_symlinks=False)
         else:
             os.chmod(target, mode)
+        after = checked(target)
+        if lock_identity(st) != lock_identity(after) or stat.S_IFMT(st.st_mode) != stat.S_IFMT(after.st_mode):
+            raise PermissionError("not retrying after an identity change")
 
     def retry(func, target, _exc):
         writable(target)
         func(target)
 
-    if base is not None and managed_stat(base, path) is None:
+    before = managed_stat(base, path) if base is not None else None
+    if base is not None and before is None:
         return False
     try:
         if os.path.isdir(path) and not is_link(path):
             shutil.rmtree(path, onexc=retry) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=retry)
         else:
+            before = os.lstat(path) if before is None else before
             try:
                 os.remove(path)
             except PermissionError:
-                writable(path)
+                writable(path, expected=before)
                 os.remove(path)
     except OSError:
         pass
@@ -393,8 +413,14 @@ def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
             dirs[:] = [] if depth >= 5 else [d for d in dirs if not is_link(os.path.join(folder, d))]
             for name in files:
                 candidate = Path(folder) / name
-                if name.startswith(".gfy-replace-bak-") and managed_stat(root, candidate, "file") is not None:
-                    candidates.append(("Graph leftover", candidate, now - DAY, graphs, root, "file"))
+                if name.startswith(".gfy-replace-bak-"):
+                    backup = managed_stat(root, candidate, "file")
+                    if backup is not None:
+                        # Graphify renames the old destination into this random name before its swap. Even an old
+                        # backup can be the only recovery copy if a swap and its rollback failed.
+                        shown = candidate.relative_to(graphs).as_posix()
+                        result["reported"].append(f"- Graph rollback backup {shown}: {size(backup.st_size)}; "
+                                                  "kept because swap completion is unverified.")
     for kind, path, cutoff, base, boundary, expected in candidates:
         try:
             before = managed_stat(boundary, path, expected)
@@ -449,7 +475,7 @@ def sweep(root, temp, tinker_days, claude_days, dry_run, docker=True, now=None):
 def render(result, dry_run, tinker_days, claude_days):
     if result is None:
         return ["Skipped: another sweep was running."]
-    lines = [f"Idle limits: Tinker temp {tinker_days} days, Claude scratchpads {claude_days} days, graph leftovers 1 day."]
+    lines = [f"Idle limits: Tinker temp {tinker_days} days, Claude scratchpads {claude_days} days; graph rollback backups report-only."]
     removed = result["removed"]
     verb = "Would remove" if dry_run else "Removed"
     lines.append(f"{verb}: " + (f"{len(removed)}, {size(result['freed'])}" if removed else "nothing"))
