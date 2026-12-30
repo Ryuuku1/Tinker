@@ -49,6 +49,14 @@ def git_path(output):
     return Path(output.decode("utf-8").rstrip("\r\n")).resolve(strict=True) if output else None
 
 
+def head_revision(root):
+    raw = git(root, "rev-parse", "--verify", "HEAD")
+    revision = raw.decode("ascii").strip() if raw else None
+    if not digest_or_none(revision, (40, 64)):
+        raise ValueError("Git HEAD did not return a full object ID")
+    return revision
+
+
 def snapshot(cwd, files):
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir():
@@ -64,14 +72,13 @@ def snapshot(cwd, files):
         root_git = git_path(git(root, "rev-parse", "--absolute-git-dir"))
         if not selected_git or selected_git != root_git:
             raise ValueError("the discovered Git root resolves to a different Git repository")
-    revision = git(root, "rev-parse", "--verify", "HEAD") if top else None
-    revision = revision.decode("ascii").strip() if revision else None
+    revision = head_revision(root) if top else None
     # Git diff trusts these flags; a hash of that diff could hide real edits.
     flags = git(root, "ls-files", "-v", "-z") if revision else None
     diff_available = flags is not None and not any(entry[:1] == b"S" or entry[:1].islower()
                                                    for entry in flags.split(b"\0"))
     diff = git(root, "diff", "--binary", "--no-ext-diff", "--no-textconv",
-               "--ignore-submodules=none", "HEAD", "--") if diff_available else None
+               "--ignore-submodules=none", revision, "--") if diff_available else None
     others = git(root, "ls-files", "-z", "--others", "--exclude-standard") if top else None
     fingerprints = {}
     for value in files:
@@ -79,6 +86,8 @@ def snapshot(cwd, files):
         if not path.is_relative_to(root) or not path.is_file():
             raise ValueError("a fingerprint path must be a regular file inside the check repository")
         fingerprints[path.relative_to(root).as_posix()] = file_hash(path)
+    if top and head_revision(root) != revision:
+        raise ValueError("Git HEAD changed or became unavailable during source capture; retry before the check")
     return {
         "cwd": str(cwd),
         "root": str(root),

@@ -57,7 +57,10 @@ non-Git file; omit `--file` when none are relevant. Retain the JSON printed in t
 native tool output; saving it in an evidence file outside the product is optional.
 It uses the checkout containing `--cwd`, not inherited Git repository/index
 overrides. If the check itself redirects Git to different source, capture that
-source separately. It leaves the tracked diff unverified when index flags can
+source separately. The diff uses the captured full HEAD object ID, and the helper
+rejects an observed HEAD change or loss before capture finishes. This is not an
+atomic filesystem snapshot; capture and test in a stable checkout. It leaves the
+tracked diff unverified when index flags can
 hide changes (skip-worktree or assume-unchanged). Fingerprint relevant files
 explicitly in that case, as well as ignored files and internal changes of dirty
 submodules when relevant. Do not lose earlier snapshots when taking new ones.

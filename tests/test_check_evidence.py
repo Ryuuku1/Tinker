@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_evidence.py"
 
@@ -213,6 +214,96 @@ class CheckEvidenceTests(unittest.TestCase):
         result = self.cli("snapshot", "--cwd", self.repo, "--file", outside, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(hashlib.sha256(b"outside").hexdigest(), result.stdout)
+
+
+class SnapshotRevisionTests(unittest.TestCase):
+    """Model Git ref movement between read-only commands without moving a real ref."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import check_evidence
+        finally:
+            sys.path.remove(str(SCRIPT.parent))
+        self.evidence = check_evidence
+        self.root = Path(__file__).resolve().parent
+
+    def mocked_git(self, first, final, *, mark=True, move_before_diff=True):
+        calls = []
+        rev_reads = 0
+
+        def git(cwd, *args):
+            nonlocal rev_reads
+            self.assertEqual(Path(cwd), self.root)
+            calls.append(args)
+            if args == ("rev-parse", "--show-toplevel"):
+                return str(self.root).encode("utf-8") + b"\n"
+            if args == ("rev-parse", "--verify", "HEAD"):
+                rev_reads += 1
+                value = first if rev_reads == 1 else final
+                return value.encode("ascii") + b"\n" if value is not None else None
+            if args == ("ls-files", "-v", "-z"):
+                return b"H source.py\0" if mark else b"S source.py\0"
+            if args[0] == "diff":
+                # A normal commit advancing HEAD between rev-parse and diff:
+                # the new tree is clean relative to new HEAD, dirty relative to A.
+                # If it advances after diff instead, even a pinned diff is stale.
+                diff_head = final if move_before_diff else first
+                base = diff_head if args[-2] == "HEAD" else args[-2]
+                return b"diff of source relative to old revision" if base != diff_head else b""
+            if args == ("ls-files", "-z", "--others", "--exclude-standard"):
+                return b""
+            raise AssertionError(args)
+
+        return git, calls
+
+    def test_head_moves_during_capture(self):
+        a, b = "a" * 40, "b" * 40
+        for move_before_diff in (True, False):
+            with self.subTest(move_before_diff=move_before_diff):
+                git, calls = self.mocked_git(a, b, move_before_diff=move_before_diff)
+                with mock.patch.object(self.evidence, "git", side_effect=git):
+                    with self.assertRaisesRegex(ValueError, "Git HEAD changed"):
+                        self.evidence.snapshot(self.root, [])
+                self.assertEqual([args[-2] for args in calls if args[0] == "diff"], [a])
+
+    def test_stable_sha1_sha256_capture(self):
+        for size in (40, 64):
+            with self.subTest(size=size):
+                a = "a" * size
+                git, calls = self.mocked_git(a, a)
+                with mock.patch.object(self.evidence, "git", side_effect=git):
+                    snap = self.evidence.snapshot(self.root, [])
+                self.assertEqual(snap["revision"], a)
+                self.assertEqual(snap["tracked_diff_sha256"], hashlib.sha256(b"").hexdigest())
+                self.assertEqual([args[-2] for args in calls if args[0] == "diff"], [a])
+
+    def test_malformed_full_oid_never_becomes_diff_arg(self):
+        for value in ("bad", "-" + "a" * 39, "a" * 39, "A" * 40, "a" * 41, "a" * 63, "a" * 65):
+            with self.subTest(value=value):
+                git, calls = self.mocked_git(value, value)
+                with mock.patch.object(self.evidence, "git", side_effect=git):
+                    with self.assertRaisesRegex(ValueError, "full object ID"):
+                        self.evidence.snapshot(self.root, [])
+                self.assertFalse(any(args[0] == "diff" for args in calls))
+
+    def test_head_disappears_or_unborn_becomes_born(self):
+        for initial, final in (("a" * 40, None), (None, "b" * 40)):
+            with self.subTest(initial=initial, final=final):
+                git, _ = self.mocked_git(initial, final)
+                with mock.patch.object(self.evidence, "git", side_effect=git):
+                    with self.assertRaisesRegex(ValueError, "Git HEAD changed"):
+                        self.evidence.snapshot(self.root, [])
+
+    def test_unborn_stable_and_hidden_index_still_do_not_claim_diff(self):
+        for initial, mark in ((None, True), ("a" * 40, False)):
+            with self.subTest(initial=initial):
+                git, calls = self.mocked_git(initial, initial, mark=mark)
+                with mock.patch.object(self.evidence, "git", side_effect=git):
+                    snap = self.evidence.snapshot(self.root, [])
+                self.assertEqual(snap["identity"], "not-verified")
+                self.assertIsNone(snap["tracked_diff_sha256"])
+                self.assertFalse(any(args[0] == "diff" for args in calls))
 
 
 if __name__ == "__main__":
