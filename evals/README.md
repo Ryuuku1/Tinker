@@ -222,8 +222,9 @@ window with one Haiku turn and refuses when the runs will not fit, at
 about 0.2-0.6%; that scaled by the ~44x cost ratio and rounded up, not yet measured) and
 0.4% on any other; it also
 refuses when the usage cannot be read. `--adaptive` checks again before more than 20
-re-runs.
-`--force` skips the check. A run that hits the usage limit still costs what it spent
+re-runs. `--percent-per-run` must be a finite positive estimate and the total estimate
+must be representable; this usage-window check is heuristic, not a cost cap.
+`--force` skips the check, not numeric validation. A run that hits the usage limit still costs what it spent
 and is invalid. Narrow a run with `--case`, `--tag` or `--runs 1` while iterating.
 
 Requirements and limits: `claude` and `git` on PATH, and bash for the scaffolds (on

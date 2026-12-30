@@ -201,15 +201,34 @@ def five_hour_usage(claude):
     return None
 
 
+def usage_estimate(total, percent):
+    """Validate the numeric estimate without a host invocation or an arbitrary percentage cap."""
+    if not valid_number(percent) or percent <= 0:
+        raise EvalError("--percent-per-run must be a finite positive number.")
+    try:
+        needed = total * percent
+        representable = math.isfinite(needed)
+    except OverflowError:
+        representable = False
+    if not representable:
+        raise EvalError("Not starting eval runs: the estimated five-hour window demand is too large to represent. "
+                        "Narrow the run or adjust --percent-per-run.")
+    return needed
+
+
 def usage_refusal(claude, total, percent):
-    """None when `total` more agent runs fit the five-hour window, else why they do not."""
+    """None when the heuristic estimate fits the five-hour window, else why it does not."""
+    try:
+        needed = usage_estimate(total, percent)
+    except EvalError as error:
+        return str(error)
     usage = five_hour_usage(claude)
     if usage is None:
         return ("Could not read the five-hour usage (no rate_limit_event from `claude -p`). "
                 "Check that claude works, or pass --force to skip the check.")
     used, resets = usage
-    needed = total * percent
-    if used + needed > 100:
+    # Compare remaining capacity directly so a tiny positive demand is not rounded away at 100%.
+    if needed > 100 - used:
         return (f"Not starting {total} eval runs: at about {percent}% of the five-hour window each they need "
                 f"~{round(needed)}%, and {round(used)}% is already used (the window resets at {resets:%H:%M}). "
                 "Wait for the reset or narrow the run (--case, --tag, --runs, --ablation none); --force skips this "
@@ -656,6 +675,7 @@ def run(args, root, temp=None):
     total = count_runs(root, args.case, args.tag or (), args.runs, args.ablation)
     if total == 0:
         raise EvalError("No case matches --case/--tag.")
+    usage_estimate(total, args.percent_per_run)  # invalid numeric input is not a usage-check override
     if not args.force and total > USAGE_CHECK_ABOVE:
         refusal = usage_refusal(claude, total, args.percent_per_run)
         if refusal:
@@ -1182,6 +1202,13 @@ def positive_int(value):
     return count
 
 
+def positive_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a finite positive number")
+    return number
+
+
 def parser():
     top = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = top.add_subparsers(dest="command", required=True)
@@ -1210,8 +1237,8 @@ def parser():
     r.add_argument("--force", action="store_true", help="skip the five-hour usage check")
     r.add_argument("--keep-temp", action="store_true",
                    help="keep each run's scaffold and trace (tracePath in the result) for debugging")
-    r.add_argument("--percent-per-run", type=float,
-                   help="share of the five-hour window one agent run is assumed to use (default "
+    r.add_argument("--percent-per-run", type=positive_float,
+                   help="finite positive estimated share of the five-hour window per run (default "
                         f"{PERCENT_PER_RUN['haiku']} on a Haiku model, else {PERCENT_PER_RUN['other']})")
     g = sub.add_parser("gate", help="compare a result with the accepted baseline")
     g.add_argument("--result", required=True)

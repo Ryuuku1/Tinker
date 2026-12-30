@@ -240,6 +240,71 @@ class UsageCheckTests(TempCase):
         self.assertFalse(probed)
         self.assertTrue(went_on)
 
+    def test_invalid_percent_per_run_is_rejected_before_run_dispatch(self):
+        for value in ("0", "-0", "-0.0", "-1", "nan", "inf", "-inf", "1e309", "1e-9999"):
+            with self.subTest(value=value), mock.patch.object(eval_live, "run") as dispatch, \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as exc:
+                    eval_live.main(["run", "--percent-per-run=" + value], root=self.root)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("finite positive number", error.getvalue())
+                dispatch.assert_not_called()
+
+    def test_invalid_or_unrepresentable_estimate_refuses_before_usage_probe(self):
+        with mock.patch.object(eval_live, "five_hour_usage",
+                               return_value=(99, eval_live.datetime.now())) as probe:
+            for percent in (0, -1, float("nan"), float("inf"), True):
+                with self.subTest(percent=percent):
+                    refusal = eval_live.usage_refusal("fixture", 30, percent)
+                    self.assertIsInstance(refusal, str)
+                    self.assertIn("finite positive number", refusal)
+            for total, percent in ((30, 1e308), (10**400, 0.1)):
+                with self.subTest(total=total, percent=percent):
+                    self.assertIn("too large to represent", eval_live.usage_refusal("fixture", total, percent))
+            probe.assert_not_called()
+        for runs, percent, extra in (("30", "1e308", ()), ("30", "1e308", ("--force",)),
+                                     ("2", "1e308", ()), ("1" + "0" * 400, "0.1", ())):
+            with self.subTest(runs=runs, percent=percent, extra=extra):
+                code, out, probed, went_on = self.outcome("--runs", runs, "--percent-per-run", percent, *extra,
+                                                          usage=0.1)
+                self.assertEqual(code, 1)
+                self.assertIn("too large to represent", out)
+                self.assertFalse(probed)
+                self.assertFalse(went_on)
+
+    def test_finite_positive_estimates_and_explicit_force_keep_their_meaning(self):
+        code, out, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", "101", usage=0.1)
+        self.assertEqual(code, 1)
+        self.assertIn("Not starting 30 eval runs", out)
+        self.assertTrue(probed)
+        self.assertFalse(went_on)
+        _, _, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", "0.01", usage=0.99)
+        self.assertTrue(probed)
+        self.assertTrue(went_on)
+        _, _, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", "0.1", "--force", usage=None)
+        self.assertFalse(probed)
+        self.assertTrue(went_on)
+
+    def test_small_positive_estimate_does_not_fit_full_window(self):
+        for percent in ("1e-16", "5e-324"):
+            with self.subTest(percent=percent):
+                code, out, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", percent, usage=1.0)
+                self.assertEqual(code, 1)
+                self.assertIn("Not starting 30 eval runs", out)
+                self.assertTrue(probed)
+                self.assertFalse(went_on)
+                _, _, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", percent, usage=0.99)
+                self.assertTrue(probed)
+                self.assertTrue(went_on)
+        _, _, probed, went_on = self.outcome("--runs", "30", "--percent-per-run", "1e-16", "--force", usage=1.0)
+        self.assertFalse(probed)
+        self.assertTrue(went_on)
+        with mock.patch.object(eval_live, "five_hour_usage",
+                               return_value=(100, eval_live.datetime.now())) as probe, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(eval_live.usage_refusal("fixture", 0, 0.05))
+        probe.assert_called_once()
+
     def test_small_runs_skip_the_probe(self):
         code, out, probed, went_on = self.outcome("--runs", "20", usage=0.99)
         self.assertFalse(probed)
