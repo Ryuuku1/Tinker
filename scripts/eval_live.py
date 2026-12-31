@@ -160,20 +160,25 @@ def case_run_count(case, override=None):
     return count
 
 
-def count_runs(root, case_glob=None, tags=(), runs=None, ablation="none"):
-    """The agent runs a call starts: matching cases x runs per case x arms (with-without doubles it)."""
+def selected_case_counts(root, case_glob=None, tags=(), runs=None):
+    """The selected case names and requested attempts per arm."""
     if runs is not None:
         case_run_count({}, runs)
-    arms = 2 if ablation == "with-without" else 1
-    total = 0
+    counts = {}
     for folder in case_dirs(root):
         if case_glob and not fnmatch.fnmatchcase(folder.name, case_glob):
             continue
         case = read_case(folder / "case.yaml")
         if tags and not set(tags) & set(case.get("tags") or []):
             continue
-        total += arms * case_run_count(case, runs)
-    return total
+        counts[folder.name] = case_run_count(case, runs)
+    return counts
+
+
+def count_runs(root, case_glob=None, tags=(), runs=None, ablation="none"):
+    """The agent runs a call starts: matching cases x runs per case x arms (with-without doubles it)."""
+    arms = 2 if ablation == "with-without" else 1
+    return arms * sum(selected_case_counts(root, case_glob, tags, runs).values())
 
 
 # ---------------------------------------------------------------- run
@@ -641,25 +646,48 @@ def eval_command(claude, args):
             "--concurrency", str(args.jobs)] + (["--keep-temp"] if args.keep_temp else [])
 
 
-def initial_result_error(doc):
-    """A successful host process must actually return structured plugin-arm attempts.
+def unique_initial_object(pairs):
+    """Reject duplicate keys rather than silently discarding initial evidence."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
 
-    This is not the gate: imperfect scores and explicitly errored attempts are
-    still preserved for the existing gate and adaptive-run rules.
+
+def initial_result_error(doc, expected, ablation):
+    """Require the selected initial attempts, separately from their behavioral validity.
+
+    Imperfect scores and explicitly errored attempts are still preserved for the
+    existing gate and adaptive-run rules; do not mistake missing/extra attempts
+    for the requested sample merely because the host exited successfully.
     """
     cases = doc.get("cases")
     if not isinstance(cases, list) or not cases:
         return "missing or empty case list"
     seen = set()
+    required = (("with", "plugin"),)
+    if ablation == "with-without":
+        required += (("without", "no-plugin"),)
     for case in cases:
         name = case.get("name") if isinstance(case, dict) else None
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or name in seen:
             return "invalid or duplicate case name"
+        if name not in expected:
+            return f"{name}: case not selected for the initial run"
         seen.add(name)
         arms = case.get("arms")
-        runs = arms.get("with") if isinstance(arms, dict) else None
-        if not isinstance(runs, list) or not runs or any(not isinstance(run, dict) or not run for run in runs):
-            return f"{name}: missing or malformed plugin-arm attempts"
+        for arm, label in required:
+            runs = arms.get(arm) if isinstance(arms, dict) else None
+            if not isinstance(runs, list) or not runs or any(not isinstance(run, dict) or not run for run in runs):
+                return f"{name}: missing or malformed {label}-arm attempts"
+            if len(runs) != expected[name]:
+                return f"{name}: expected {expected[name]} initial {label}-arm attempts, got {len(runs)}"
+        if ablation == "none" and arms.get("without") not in (None, []):
+            return f"{name}: unexpected no-plugin-arm attempts"
+    if missing := sorted(expected.keys() - seen):
+        return "missing selected initial cases: " + ", ".join(missing)
     return None
 
 
@@ -672,7 +700,8 @@ def run(args, root, temp=None):
     claude = shutil.which("claude")
     if not claude:
         raise EvalError("claude is not on PATH.")
-    total = count_runs(root, args.case, args.tag or (), args.runs, args.ablation)
+    planned = selected_case_counts(root, args.case, args.tag or (), args.runs)
+    total = sum(planned.values()) * (2 if args.ablation == "with-without" else 1)
     if total == 0:
         raise EvalError("No case matches --case/--tag.")
     usage_estimate(total, args.percent_per_run)  # invalid numeric input is not a usage-check override
@@ -690,7 +719,8 @@ def run(args, root, temp=None):
     tree = run_dir / "tinker"
     source_commit = checkout_commit(root)
     snapshot(root, tree)
-    if count_runs(tree, args.case, args.tag or (), args.runs, args.ablation) != total:
+    expected = selected_case_counts(tree, args.case, args.tag or (), args.runs)
+    if expected != planned:
         raise EvalError("Case selection or run count changed while snapshotting; re-run.")
     measurement = measured_snapshot(tree, source_commit)
     bundle = render_bundle(tree, run_dir / "home")
@@ -709,19 +739,20 @@ def run(args, root, temp=None):
         print(f"No result was written ({result}); claude exited with {code}.", file=sys.stderr)
         return code or 1
     try:
-        doc = json.loads(result.read_text(encoding="utf-8-sig"))
+        doc = json.loads(result.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_initial_object)
     except (OSError, ValueError, RecursionError) as error:
         print(f"Unreadable initial result ({result}); raw file retained: {error}", file=sys.stderr)
         return code or 1
     if not isinstance(doc, dict):
         print(f"Invalid initial result ({result}): expected a JSON object; raw file retained.", file=sys.stderr)
         return code or 1
-    issue = initial_result_error(doc)
+    issue = initial_result_error(doc, expected, args.ablation)
     if issue:
         code = code or 1
         doc["resultError"] = issue
         print(f"Invalid initial result: {issue}", file=sys.stderr)
-    doc.update(measurement, suiteExitStatus=code, auxiliaryAttempts=[])
+    doc.update(measurement, suiteExitStatus=code, auxiliaryAttempts=[],
+               initialRunPlan={"cases": expected, "ablation": args.ablation})
     partial = doc.get("partial", False) is not False
     doc["suite"] = dict(doc["suite"] if isinstance(doc.get("suite"), dict) else {}, judgeModel=args.judge_model)
     if args.effort:

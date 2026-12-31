@@ -311,6 +311,185 @@ class UsageCheckTests(TempCase):
         self.assertTrue(went_on)
 
 
+class InitialPlanTests(unittest.TestCase):
+    """Actual run/gate bookkeeping with a frozen synthetic suite and mock host only."""
+
+    @staticmethod
+    def case(name, count=1, without=None, score=1.0, error=None):
+        def attempt():
+            return {"score": score, "costUsd": 0.001, "turns": 2, "error": error}
+        arms = {"with": [attempt() for _ in range(count)]}
+        if without is not None:
+            arms["without"] = [attempt() for _ in range(without)]
+        return {"name": name, "arms": arms}
+
+    def run_report(self, specs, cases, *options, status=0, partial=False):
+        root = Path("synthetic-root")
+        folders = [Path(name) for name in sorted(specs)]
+        inventory = {name: {"case": "fixture-v2:" + name, "set": eval_live.case_set(spec)}
+                     for name, spec in specs.items()}
+        measurement = {"tree": "synthetic-tree", "sourceCommit": "a" * 40, "caseInventory": inventory}
+        override = int(options[options.index("--runs") + 1]) if "--runs" in options else None
+        baseline_cases = {name: {**inventory[name], "score": 1.0, "costPerRunUsd": 0.001,
+                                 "runs": override if override is not None else spec.get("runs", 1)}
+                          for name, spec in specs.items()}
+        baseline = {"model": eval_live.CLAUDE_MODEL, "judgeModel": eval_live.JUDGE_MODEL,
+                    "adaptive": "--adaptive" in options, "cases": baseline_cases,
+                    "sets": eval_live.summarize_means(baseline_cases)}
+        raw = {"suite": {"modelOverride": eval_live.CLAUDE_MODEL}, "cases": cases,
+               "costUsd": 0.01, "partial": partial}
+        saved, output = [], io.StringIO()
+
+        def read_case(path):
+            return specs[path.parent.name]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(eval_live.shutil, "which", return_value="fake"))
+            stack.enter_context(mock.patch.object(eval_live, "case_dirs", return_value=folders))
+            stack.enter_context(mock.patch.object(eval_live, "read_case", side_effect=read_case))
+            stack.enter_context(mock.patch.object(eval_live, "scaffold_env", return_value={}))
+            stack.enter_context(mock.patch.object(eval_live, "checkout_commit", return_value="a" * 40))
+            stack.enter_context(mock.patch.object(eval_live, "snapshot"))
+            stack.enter_context(mock.patch.object(eval_live, "measured_snapshot", return_value=measurement))
+            stack.enter_context(mock.patch.object(eval_live, "render_bundle", return_value=Path("synthetic-bundle")))
+            host = stack.enter_context(mock.patch.object(eval_live.subprocess, "run",
+                                       return_value=subprocess.CompletedProcess(["fake"], status)))
+            stack.enter_context(mock.patch.object(Path, "is_file", return_value=True))
+            stack.enter_context(mock.patch.object(Path, "read_text", return_value=json.dumps(raw)))
+            stack.enter_context(mock.patch.object(Path, "write_text", autospec=True,
+                                 side_effect=lambda path, content, **kw: saved.append(json.loads(content))))
+            stack.enter_context(mock.patch.object(Path, "mkdir"))
+            stack.enter_context(mock.patch.object(eval_live.shutil, "copyfile"))
+            stack.enter_context(mock.patch.object(eval_live, "read_accepted", return_value=baseline))
+            stack.enter_context(mock.patch.object(eval_live, "case_hash", side_effect=lambda tree, name: inventory[name]["case"]))
+            rerun = stack.enter_context(mock.patch.object(eval_live, "auxiliary_runs",
+                                         side_effect=lambda *a, **kw: [{"score": 1.0, "costUsd": 0.001, "turns": 2}]
+                                                                        * a[-1]))
+            stack.enter_context(contextlib.redirect_stdout(output))
+            stack.enter_context(contextlib.redirect_stderr(output))
+            code = eval_live.main(["run", "--force", *options], root=root, temp=Path("synthetic-runs"))
+        host.assert_called_once()
+        (doc,) = saved
+        args = eval_live.parser().parse_args(["gate", "--result", "synthetic-result.json"])
+        gate_output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(Path, "is_file", return_value=True))
+            stack.enter_context(mock.patch.object(Path, "read_text", autospec=True,
+                side_effect=lambda path, **kw: json.dumps(baseline if path.name == "synthetic-baseline.json" else doc)))
+            stack.enter_context(mock.patch.object(eval_live, "accepted_file", return_value=Path("synthetic-baseline.json")))
+            scratch = stack.enter_context(mock.patch.object(eval_live.tempfile, "TemporaryDirectory"))
+            scratch.return_value.__enter__.return_value = "synthetic-scratch"
+            stack.enter_context(mock.patch.object(eval_live, "snapshot"))
+            stack.enter_context(mock.patch.object(eval_live, "case_dirs", return_value=folders))
+            stack.enter_context(mock.patch.object(eval_live, "read_case", side_effect=read_case))
+            stack.enter_context(mock.patch.object(eval_live, "case_inventory", return_value=inventory))
+            stack.enter_context(mock.patch.object(eval_live, "tree_fingerprint", return_value="synthetic-tree"))
+            stack.enter_context(contextlib.redirect_stdout(gate_output))
+            gate = eval_live.gate(args, root)
+        return code, doc, gate, output.getvalue(), gate_output.getvalue(), rerun.call_count
+
+    def assert_invalid(self, outcome, needle):
+        code, doc, gate, output, gate_output, reruns = outcome
+        self.assertEqual((code, doc["suiteExitStatus"], gate, reruns), (1, 1, 2, 0), output + gate_output)
+        self.assertIn(needle, doc["resultError"])
+        self.assertIn("Invalid initial result", output)
+        return doc
+
+    def test_explicit_and_manifest_counts_are_not_replaced_by_observed_sample(self):
+        for count in (1, 7):
+            with self.subTest(count=count):
+                doc = self.assert_invalid(self.run_report({"alpha": {"runs": 1}}, [self.case("alpha", count)],
+                                                           "--runs", "6"), f"expected 6 initial plugin-arm attempts, got {count}")
+                self.assertEqual(doc["initialRunPlan"], {"cases": {"alpha": 6}, "ablation": "none"})
+                self.assertEqual(len(doc["cases"][0]["arms"]["with"]), count)
+        specs = {"alpha": {"runs": 2}, "beta": {"runs": 3}}
+        doc = self.assert_invalid(self.run_report(specs, [self.case("alpha"), self.case("beta", 4)]),
+                                  "alpha: expected 2 initial plugin-arm attempts, got 1")
+        self.assertEqual(doc["initialRunPlan"]["cases"], {"alpha": 2, "beta": 3})
+        code, doc, gate, _, _, _ = self.run_report(specs, [self.case("alpha", 2), self.case("beta", 3)])
+        self.assertEqual((code, gate), (0, 0))
+        self.assertEqual(doc["initialRunPlan"]["cases"], {"alpha": 2, "beta": 3})
+
+    def test_selected_names_are_exact_and_valid_filter_stays_focused(self):
+        specs = {"alpha": {"tags": ["foo"]}, "beta": {"tags": ["bar"]}}
+        self.assert_invalid(self.run_report(specs, [self.case("alpha"), self.case("beta")],
+                                             "--tag", "foo"), "beta: case not selected")
+        self.assert_invalid(self.run_report(specs, [self.case("beta")], "--case", "alpha"), "beta: case not selected")
+        self.assert_invalid(self.run_report(specs, [self.case("alpha")]), "missing selected initial cases: beta")
+        code, doc, gate, _, output, _ = self.run_report(specs, [self.case("alpha")], "--tag", "foo")
+        self.assertEqual((code, gate), (0, 1))
+        self.assertEqual(doc["initialRunPlan"]["cases"], {"alpha": 1})
+        self.assertIn("incomplete suite", output)
+
+    def test_ablation_requires_the_requested_arms_and_counts(self):
+        specs = {"alpha": {"runs": 2}}
+        for case, needle in ((self.case("alpha", 2), "missing or malformed no-plugin-arm"),
+                             (self.case("alpha", 2, without=1), "expected 2 initial no-plugin-arm attempts, got 1"),
+                             (self.case("alpha", 2, without=3), "expected 2 initial no-plugin-arm attempts, got 3")):
+            with self.subTest(case=case):
+                self.assert_invalid(self.run_report(specs, [case], "--ablation", "with-without"), needle)
+        code, doc, gate, _, _, _ = self.run_report(specs, [self.case("alpha", 2, without=2)], "--ablation", "with-without")
+        self.assertEqual((code, gate), (0, 0))
+        self.assertEqual(doc["initialRunPlan"], {"cases": {"alpha": 2}, "ablation": "with-without"})
+        for case in (self.case("alpha", 2), self.case("alpha", 2, without=0)):
+            code, _, gate, _, _, _ = self.run_report(specs, [case])
+            self.assertEqual((code, gate), (0, 0))
+        self.assert_invalid(self.run_report(specs, [self.case("alpha", 2, without=2)]), "unexpected no-plugin-arm")
+
+    def test_invalid_sample_stops_adaptive_but_exact_errored_attempt_is_preserved(self):
+        specs = {"alpha": {"runs": 2}}
+        self.assert_invalid(self.run_report(specs, [self.case("alpha", score=0.5)], "--adaptive"),
+                            "expected 2 initial plugin-arm attempts, got 1")
+        case = self.case("alpha", 2, score=0, error="synthetic limit")
+        code, doc, gate, _, _, reruns = self.run_report(specs, [case], "--adaptive")
+        self.assertEqual((code, doc["suiteExitStatus"], gate, reruns), (0, 0, 2, 0))
+        self.assertEqual(doc["cases"], [case])
+        self.assertNotIn("resultError", doc)
+
+    def test_host_nonzero_and_explicit_partial_remain_invalid_with_preserved_evidence(self):
+        specs = {"alpha": {"runs": 2}}
+        case = self.case("alpha")
+        code, doc, gate, _, _, reruns = self.run_report(specs, [case], status=7)
+        self.assertEqual((code, doc["suiteExitStatus"], gate, reruns), (7, 7, 2, 0))
+        self.assertEqual(doc["cases"], [case])
+        self.assertIn("expected 2 initial plugin-arm attempts", doc["resultError"])
+        case = self.case("alpha", 2)
+        code, doc, gate, _, _, reruns = self.run_report(specs, [case], partial=True)
+        self.assertEqual((code, doc["suiteExitStatus"], gate, reruns), (1, 0, 2, 0))
+        self.assertTrue(doc["partial"])
+        self.assertEqual(doc["cases"], [case])
+
+    def test_exact_initial_plan_remains_distinct_from_adaptive_appends(self):
+        code, doc, _, _, _, reruns = self.run_report({"alpha": {"runs": 1}}, [self.case("alpha", score=0.5)],
+                                                     "--adaptive")
+        self.assertEqual((code, reruns), (0, 1))
+        self.assertEqual(doc["initialRunPlan"], {"cases": {"alpha": 1}, "ablation": "none"})
+        self.assertEqual(len(doc["cases"][0]["arms"]["with"]), 3)
+
+    def test_same_total_selection_and_count_drift_is_refused_before_host(self):
+        for planned, frozen in (({"alpha": 2}, {"beta": 2}), ({"alpha": 1, "beta": 2}, {"alpha": 2, "beta": 1})):
+            with self.subTest(planned=planned, frozen=frozen), contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(eval_live.shutil, "which", return_value="fake"))
+                stack.enter_context(mock.patch.object(eval_live, "case_dirs", side_effect=[
+                    [Path(name) for name in planned], [Path(name) for name in frozen]]))
+                stack.enter_context(mock.patch.object(eval_live, "read_case", side_effect=[
+                    {"runs": count} for counts in (planned, frozen) for count in counts.values()]))
+                stack.enter_context(mock.patch.object(eval_live, "scaffold_env", return_value={}))
+                stack.enter_context(mock.patch.object(eval_live, "checkout_commit", return_value="a" * 40))
+                stack.enter_context(mock.patch.object(eval_live, "snapshot"))
+                stack.enter_context(mock.patch.object(eval_live, "measured_snapshot", return_value={}))
+                stack.enter_context(mock.patch.object(eval_live, "render_bundle", return_value=Path("synthetic-bundle")))
+                stack.enter_context(mock.patch.object(Path, "is_file", return_value=False))
+                host = stack.enter_context(mock.patch.object(eval_live.subprocess, "run",
+                                           return_value=subprocess.CompletedProcess(["fake"], 7)))
+                output = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                code = eval_live.main(["run", "--force"], root=Path("synthetic-root"), temp=Path("synthetic-runs"))
+                self.assertEqual(code, 1)
+                self.assertIn("Case selection or run count changed", output.getvalue())
+                host.assert_not_called()
+
+
 class SnapshotTests(TempCase):
     def test_copies_tracked_and_untracked_files_but_never_ignored_ones(self):
         repo = self.tmp / "repo"
@@ -471,9 +650,36 @@ class RunTests(TempCase):
                 self.assertEqual((run_dir / "result.json").read_text(encoding="utf-8"), raw)
                 self.assertEqual(list((self.checkout / eval_live.LIVE / "results").glob("*.json")), [])
 
+    def test_duplicate_initial_result_keys_preserve_raw_file(self):
+        good = {"score": 1.0, "costUsd": 0.1, "turns": 2}
+        short = [{**good, "score": 0.0}]
+        case = {"name": "playbook-gate", "arms": {"with": [good, good]}}
+        short_case = {**case, "arms": {"with": short}}
+        valid = json.dumps({"suite": {"modelOverride": eval_live.CLAUDE_MODEL}, "cases": [case], "costUsd": 0.2})
+        duplicate_cases = valid.replace('"cases": ', f'"cases": {json.dumps([short_case])}, "cases": ', 1)
+        duplicate_with = valid.replace('"with": ', f'"with": {json.dumps(short)}, "with": ', 1)
+        escaped_with = valid.replace('"with": ', f'"with": {json.dumps(short)}, "' + r'\u0077ith": ', 1)
+        identical_with = valid.replace('"with": ', f'"with": {json.dumps([good, good])}, "with": ', 1)
+        for raw, key, status in ((duplicate_cases, "cases", 0), (duplicate_with, "with", 0),
+                                 (escaped_with, "with", 0), (identical_with, "with", 0),
+                                 (duplicate_with, "with", 7)):
+            with self.subTest(raw=raw, status=status):
+                existing = set(self.runs.iterdir())
+                log = self.fake_claude(raw_result=raw, exit_code=status)
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--adaptive", "--force", "--case", "playbook-gate", "--runs", "2",
+                                      root=self.checkout, temp=self.runs)
+                self.assertEqual(code, status or 1, out)
+                self.assertIn(f"duplicate JSON key {key!r}", out)
+                self.assertIn("raw file retained", out)
+                self.assertEqual(len(self.calls(log)), 1)
+                (run_dir,) = set(self.runs.iterdir()) - existing
+                self.assertEqual((run_dir / "result.json").read_text(encoding="utf-8"), raw)
+                self.assertEqual(list((self.checkout / eval_live.LIVE / "results").glob("*.json")), [])
+
     def test_snapshot_count_changed_before_host_launch(self):
         log = self.fake_claude()
-        with mock.patch.object(eval_live, "count_runs", side_effect=(1, 0)):
+        with mock.patch.object(eval_live, "selected_case_counts", side_effect=({"playbook-gate": 1}, {})):
             code, out = self.main("run", "--force", "--case", "playbook-gate", root=self.checkout, temp=self.runs)
         self.assertEqual(code, 1, out)
         self.assertIn("run count changed while snapshotting", out)
@@ -498,7 +704,8 @@ class RunTests(TempCase):
     def test_threshold_does_not_turn_valid_scores_into_process_errors(self):
         log = self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
             {"score": 0.9, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, simulate_threshold=True)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--case", "triage-small-task",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         calls = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         self.assertGreaterEqual(len(calls), 2)
@@ -512,7 +719,8 @@ class RunTests(TempCase):
     def test_partial_initial_run_does_not_launch_auxiliary_attempts(self):
         log = self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
             {"score": 0.5, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, partial=True)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--case", "triage-small-task",
+                              root=self.checkout, temp=self.runs)
         self.assertNotEqual(code, 0, out)
         calls = [c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         self.assertEqual(len(calls), 1)
@@ -538,7 +746,8 @@ class RunTests(TempCase):
     def test_failed_claude_rerun_cannot_append_successful_looking_scores(self):
         self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [
             {"score": 0.5, "costUsd": 0.2, "turns": 3}]}}], rerun_score=1.0, rerun_exit=7)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--case", "triage-small-task",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 1, out)
         self.assertIn("CLI exit 7", out)
         (path,) = (self.checkout / eval_live.LIVE / "results").glob("*.json")
@@ -553,10 +762,12 @@ class RunTests(TempCase):
         self.assertIn("did not exit successfully", out)
 
     def test_effort_reaches_every_claude_run_and_is_recorded(self):
+        write_case(self.checkout, "alpha", ["regression"])
         log = self.fake_claude(cases=[{"name": "alpha", "arms": {"with": [{"score": 0.5, "costUsd": 0.2, "turns": 3}]}}],
                                rerun_score=1.0)
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_EFFORT_LEVEL": "max"}):  # never a stray level from the shell
-            code, out = self.main("run", "--adaptive", "--force", "--effort", "low", root=self.checkout, temp=self.runs)
+            code, out = self.main("run", "--adaptive", "--force", "--effort", "low", "--case", "alpha",
+                                  root=self.checkout, temp=self.runs)
             self.assertEqual(code, 0, out)
             self.assertEqual([c["effort"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]],
                              ["low", "low"])  # the first pass and the re-run of the case that fell short
@@ -564,7 +775,10 @@ class RunTests(TempCase):
             self.assertEqual(json.loads(kept.read_text(encoding="utf-8"))["suite"]["effort"], "low")
             kept.unlink()
             log.unlink()
+            log = self.fake_claude(cases=[{"name": "playbook-gate", "arms": {"with": [
+                {"score": 1.0, "costUsd": 0.2, "turns": 3}]}}])
             code, out = self.main("run", "--case", "playbook-gate", "--force", root=self.checkout, temp=self.runs)
+            self.assertEqual(code, 0, out)
             self.assertEqual([c["effort"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]], [None])
             (kept,) = list((self.checkout / "evals" / "live" / "results").glob("*.json"))
             self.assertNotIn("effort", json.loads(kept.read_text(encoding="utf-8"))["suite"])
@@ -573,13 +787,16 @@ class RunTests(TempCase):
         self.assertIn("--effort", out)
 
     def test_adaptive_reruns_only_complete_cases_that_fell_short_and_merges_them(self):
+        for name in ("alpha", "beta", "gamma"):
+            write_case(self.checkout, name, ["regression", "synthetic-adaptive"])
         def case(name, score, error=None):
             return {"name": name, "arms": {"with": [{"score": score, "costUsd": 0.2, "turns": 0 if error else 3,
-                                                     "error": error}]}}
+                                                     "error": error}],
+                                          "without": [{"score": 1.0, "costUsd": 0.2, "turns": 3}]}}
         log = self.fake_claude(cases=[case("alpha", 1.0), case("beta", 0.5), case("gamma", 0, "timed out")],
                                rerun_score=1.0)
         code, out = self.main("run", "--adaptive", "--force", "--ablation", "with-without", "--keep-temp",
-                              root=self.checkout, temp=self.runs)
+                              "--tag", "synthetic-adaptive", root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         first, again = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         self.assertNotIn("--case", first)
@@ -613,11 +830,13 @@ class RunTests(TempCase):
     def test_adaptive_measures_the_baseline_again_at_its_own_commit(self):
         # alpha fell short here over three runs, but its baseline mean rests on one perfect run: two more runs at the
         # baseline's commit even the counts.
+        write_case(self.checkout, "alpha", ["regression"])
         head, fingerprint = self.committed_fingerprint()
         self.baseline({"alpha": (1.0, 1)}, tree=fingerprint)
         log = self.fake_claude(cases=[{"name": "alpha", "arms": {"with": [{"score": 0.5, "costUsd": 0.2, "turns": 3}]}}],
                                rerun_score=0.5)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--case", "alpha",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         calls = [c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         self.assertEqual(len(calls), 3)  # the first pass, alpha's re-runs here, alpha at the baseline's commit
@@ -631,11 +850,13 @@ class RunTests(TempCase):
         self.assertEqual(len(doc["baselineTopUp"]["cases"]["alpha"]), 2)
 
     def test_adaptive_keeps_the_baseline_when_no_commit_holds_its_tree(self):
+        write_case(self.checkout, "alpha", ["regression"])
         self.committed_fingerprint()
         self.baseline({"alpha": (1.0, 1)}, tree="0" * 16)
         log = self.fake_claude(cases=[{"name": "alpha", "arms": {"with": [{"score": 0.5, "costUsd": 0.2, "turns": 3}]}}],
                                rerun_score=0.5)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--case", "alpha",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 2)
         self.assertIn("no recent commit holds the baseline's measured tree", out)
@@ -645,12 +866,15 @@ class RunTests(TempCase):
     def test_adaptive_also_reruns_cases_that_fell_short_in_the_baseline(self):
         # alpha was perfect in its one run here but not in the baseline, so it needs runs to match; gamma fell short
         # but already has three runs, and beta was perfect on both sides.
+        for name, count in (("alpha", 1), ("beta", 1), ("gamma", 3)):
+            write_case(self.checkout, name, ["regression", "synthetic-adaptive"], runs=count)
         def case(name, *scores):
             return {"name": name, "arms": {"with": [{"score": s, "costUsd": 0.2, "turns": 3} for s in scores]}}
         self.baseline({"alpha": (0.667, 3), "beta": (1.0, 1), "gamma": (1.0, 1)})
         log = self.fake_claude(cases=[case("alpha", 1.0), case("beta", 1.0), case("gamma", 0.5, 1.0, 0.5)],
                                rerun_score=1.0)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--tag", "synthetic-adaptive",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         reruns = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]][1:]
         self.assertEqual([args[args.index("--case") + 1] for args in reruns], ["alpha"])
@@ -671,12 +895,15 @@ class RunTests(TempCase):
     def test_adaptive_reruns_a_small_set_that_costs_more_on_both_sides(self):
         # Both cases scored 1.0, but h1's one costly draw lifts the set 25% over the baseline: each case runs twice
         # more here and twice at the baseline's commit, so one draw on either side does not decide the cost verdict.
+        for name in ("h1", "h2"):
+            write_case(self.checkout, name, ["heldout", "synthetic-cost"])
         head, fingerprint = self.committed_fingerprint()
         self.small_set_baseline(fingerprint)
         log = self.fake_claude(cases=[{"name": "h1", "arms": {"with": [{"score": 1.0, "costUsd": 0.3, "turns": 3}]}},
                                       {"name": "h2", "arms": {"with": [{"score": 1.0, "costUsd": 0.2, "turns": 3}]}}],
                                rerun_score=1.0)
-        code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+        code, out = self.main("run", "--adaptive", "--force", "--tag", "synthetic-cost",
+                              root=self.checkout, temp=self.runs)
         self.assertEqual(code, 0, out)
         calls = [c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
         self.assertEqual([(c["args"][c["args"].index("--case") + 1], "baseline" in Path(c["cwd"]).parts)
@@ -690,6 +917,8 @@ class RunTests(TempCase):
         self.assertEqual({name: len(runs) for name, runs in doc["baselineTopUp"]["cases"].items()}, {"h1": 2, "h2": 2})
 
     def test_adaptive_leaves_a_small_set_within_its_cost_or_only_partly_run(self):
+        for name in ("h1", "h2"):
+            write_case(self.checkout, name, ["heldout", "synthetic-cost"])
         _, fingerprint = self.committed_fingerprint()
         def case(name, cost):
             return {"name": name, "arms": {"with": [{"score": 1.0, "costUsd": cost, "turns": 3}]}}
@@ -699,11 +928,14 @@ class RunTests(TempCase):
                 self.small_set_baseline(fingerprint)
                 log = self.fake_claude(cases=cases, rerun_score=1.0)
                 log.unlink(missing_ok=True)
-                code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+                selection = ("--tag", "synthetic-cost") if len(cases) == 2 else ("--case", "h1")
+                code, out = self.main("run", "--adaptive", "--force", *selection,
+                                      root=self.checkout, temp=self.runs)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 1)
 
     def test_adaptive_ignores_a_baseline_measured_another_way(self):
+        write_case(self.checkout, "alpha", ["regression"])
         def case(name):
             return {"name": name, "arms": {"with": [{"score": 1.0, "costUsd": 0.2, "turns": 3}]}}
         # Each baseline would re-run alpha, short there, if this run read it: the short cases of Opus or of another
@@ -716,7 +948,8 @@ class RunTests(TempCase):
                 self.baseline({"alpha": (0.5, 3)}, model=model, adaptive=adaptive, judge=judge)
                 log = self.fake_claude(cases=[case("alpha")], rerun_score=1.0)
                 log.unlink(missing_ok=True)
-                code, out = self.main("run", "--adaptive", "--force", root=self.checkout, temp=self.runs)
+                code, out = self.main("run", "--adaptive", "--force", "--case", "alpha",
+                                      root=self.checkout, temp=self.runs)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 1)
 
@@ -731,7 +964,8 @@ class RunTests(TempCase):
                 self.baseline({"playbook-gate": (1.0, 1)}, adaptive=adaptive)
                 log = self.fake_claude(cases=case(0.0), rerun_score=0.0)
                 log.unlink(missing_ok=True)
-                code, out = self.main("run", "--force", *extra, root=self.checkout, temp=self.runs)
+                code, out = self.main("run", "--force", "--case", "playbook-gate", *extra,
+                                      root=self.checkout, temp=self.runs)
                 self.assertEqual(code, 0, out)
                 calls = [c["args"] for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]
                 again = calls[-1]
@@ -751,7 +985,8 @@ class RunTests(TempCase):
                 self.baseline({"playbook-gate": (1.0, 1)}, adaptive=False, **base)
                 log = self.fake_claude(cases=case(score), rerun_score=0.0)
                 log.unlink(missing_ok=True)
-                code, out = self.main("run", "--force", *extra, root=self.checkout, temp=self.runs)
+                code, out = self.main("run", "--force", "--case", "playbook-gate", *extra,
+                                      root=self.checkout, temp=self.runs)
                 self.assertEqual(len([c for c in self.calls(log) if c["args"][:2] == ["plugin", "eval"]]), 1, out)
 
     def test_no_matching_case_starts_nothing(self):

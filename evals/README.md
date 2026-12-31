@@ -78,6 +78,15 @@ could assess it. Infrastructure errors still fail closed. Explicit partial repor
 runs with skipped paid graders cannot be merged or accepted, even when the process
 exited successfully. The candidate must still pass the ordinary Tinker gate.
 
+The initial case selection and requested attempts per arm are frozen from the
+snapshot and recorded as `initialRunPlan`. An initial report missing or adding
+selected cases or attempts is invalid even at exit zero; `with-without` requires
+both arms at their requested counts. Explicitly errored attempts remain diagnostic
+evidence. An initial JSON report with duplicate object keys is unreadable: the
+raw file is retained, not copied into normalized results. Later adaptive or
+collapse runs are separate from the initial plan;
+they do not repair a missing initial sample. The gate still scores the plugin arm.
+
 `--adaptive` then runs each case that fell short of 1.0 twice more, whether it fell
 short in this run or in the accepted baseline, and merges those runs into the result,
 which records `adaptive` and `mergedFrom`.
