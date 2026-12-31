@@ -47,8 +47,11 @@ if args[:2] == ["plugin", "eval"]:
     if config.get("raw_result") is not None:
         result.write_text(config["raw_result"], encoding="utf-8")
         sys.exit(config.get("exit", 0))
-    doc = {"startedAt": "2026-10-19T00:00:00Z", "suite": {"modelOverride": "opus"}, "costUsd": 0.5,
-           "cases": config.get("cases") or []}
+    if result.name != "result.json" and config.get("rerun_raw_result") is not None:
+        result.write_text(config["rerun_raw_result"], encoding="utf-8")
+        sys.exit(config.get("rerun_exit") or 0)
+    doc = {"startedAt": "2026-10-19T00:00:00Z", "suite": {"modelOverride": "opus"},
+           "costUsd": config.get("initial_cost", 0.5), "cases": config.get("cases") or []}
     if config.get("rerun_score") is not None and "--case" in args and "--runs" in args:  # an --adaptive re-run
         runs = int(args[args.index("--runs") + 1])
         run = {"score": config["rerun_score"], "costUsd": 0.1, "turns": 3}
@@ -120,14 +123,16 @@ class TempCase(unittest.TestCase):
         self.addCleanup(remove_tree, self.tmp)
 
     def fake_claude(self, usage=None, exit_code=0, cases=None, rerun_score=None, rerun_exit=None,
-                    simulate_threshold=False, partial=False, raw_result=None):
+                    simulate_threshold=False, partial=False, raw_result=None, rerun_raw_result=None, initial_cost=0.5):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         (bin_dir / "fake_claude.py").write_text(FAKE_CLAUDE, encoding="utf-8")
         (bin_dir / "fake.json").write_text(json.dumps({"usage": usage, "exit": exit_code, "cases": cases,
                                                        "rerun_score": rerun_score, "rerun_exit": rerun_exit,
                                                        "simulate_threshold": simulate_threshold, "partial": partial,
-                                                       "raw_result": raw_result}),
+                                                       "raw_result": raw_result,
+                                                       "rerun_raw_result": rerun_raw_result,
+                                                       "initial_cost": initial_cost}),
                                             encoding="utf-8")
         if os.name == "nt":
             (bin_dir / "claude.cmd").write_text(f'@"{PYTHON}" "%~dp0fake_claude.py" %*\r\n'
@@ -742,6 +747,76 @@ class RunTests(TempCase):
                     self.assertEqual(eval_live.auxiliary_runs(doc, [], self.tmp, {}, path, "x", 1), [])
                 self.assertEqual(doc["costUsd"], 0.8)
                 self.assertIs(doc["auxiliaryAttempts"][0]["usable"], False)
+
+    def test_adaptive_checks_raw_rerun_keys_and_requested_arm_before_gating(self):
+        name = "triage-small-task"
+        for folder in eval_live.case_dirs(self.checkout):
+            if folder.name != name:
+                shutil.rmtree(folder)
+        # One real fixture makes this a complete suite. A synthetic, commensurate baseline makes a valid rerun pass.
+        group = eval_live.case_set(eval_live.read_case(self.checkout / eval_live.LIVE / name / "case.yaml"))
+        accepted = self.tmp / "accepted-rerun-control.json"
+        expected = {"score": 0.75, "costPerRunUsd": 0.1, "runs": 3}
+        accepted.write_text(json.dumps({"model": "opus", "judgeModel": eval_live.JUDGE_MODEL, "adaptive": True,
+                                        "sets": {group: expected}, "cases": {name: {
+                                            **expected, "set": group, "case": eval_live.case_hash(self.checkout, name)
+                                        }}}), encoding="utf-8")
+        good = {"score": 0.9, "costUsd": 0.1, "turns": 2}
+        initial = [{**good, "score": 0.5}]
+        broken = [{**good, "error": "did not finish"}]
+        case = {"name": name, "arms": {"with": [good, good]}}
+        short = {**case, "arms": {"with": broken}}
+        valid = json.dumps({"cases": [case], "costUsd": 0.2})
+        duplicate_cases = valid.replace('"cases": ', f'"cases": {json.dumps([short])}, "cases": ', 1)
+        duplicate_with = valid.replace('"with": ', f'"with": {json.dumps(broken)}, "' + r'\u0077ith": ', 1)
+        duplicate_status = valid.replace('"turns": ', '"error": "did not finish", "error": null, "turns": ', 1)
+        extra_arm = valid.replace('"with": ', f'"without": {json.dumps(broken)}, "with": ', 1)
+        empty_arm = valid.replace('"with": ', '"without": [], "with": ', 1)
+        deep = '{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}'
+        large = json.dumps({"cases": [case], "costUsd": 1e307})
+        overflowing = json.dumps({"cases": [case], "costUsd": 1e308})
+        for label, raw, status, usable, initial_cost, cost, diagnostic in (
+            ("valid", valid, 0, True, 0.5, 0.7, ""),
+            ("empty unrequested arm", empty_arm, 0, True, 0.5, 0.7, ""),
+            ("duplicate cases", duplicate_cases, 0, False, 0.5, 0.5, "duplicate JSON key 'cases'"),
+            ("escaped duplicate arm", duplicate_with, 0, False, 0.5, 0.5, "duplicate JSON key 'with'"),
+            ("duplicate nested status", duplicate_status, 0, False, 0.5, 0.5, "duplicate JSON key 'error'"),
+            ("unexpected arm", extra_arm, 0, False, 0.5, 0.7, "evidence not merged"),
+            ("invalid report with failed process", duplicate_with, 7, False, 0.5, 0.5, "CLI exit 7"),
+            ("unreadable nesting", deep, 0, False, 0.5, 0.5, "evidence not merged"),
+            ("large finite total", large, 0, True, 1e308, 1e308 + 1e307, ""),
+            ("overflowing total", overflowing, 0, False, 1e308, 1e308, "rerun cost total must be finite"),
+            ("overflowing total with failed process", overflowing, 7, False, 1e308, 1e308, "CLI exit 7"),
+        ):
+            with self.subTest(label=label):
+                existing = set(self.runs.iterdir())
+                log = self.fake_claude(cases=[{**case, "arms": {"with": initial}}],
+                                       rerun_exit=status, rerun_raw_result=raw, initial_cost=initial_cost)
+                log.unlink(missing_ok=True)
+                code, out = self.main("run", "--adaptive", "--force", "--model", "opus", "--accepted", str(accepted),
+                                      root=self.checkout, temp=self.runs)
+                self.assertEqual(code, 0 if usable else 1, out)
+                self.assertIn(diagnostic, out)
+                first, again = [c["args"] for c in self.calls(log)]
+                self.assertNotIn("--runs", first)
+                self.assertEqual(again[again.index("--case") + 1], name)
+                self.assertEqual(again[again.index("--ablation") + 1], "none")
+                self.assertEqual(again[again.index("--runs") + 1], "2")
+                (run_dir,) = set(self.runs.iterdir()) - existing
+                raw_path = run_dir / f"rerun-{name}.json"
+                self.assertEqual(raw_path.read_text(encoding="utf-8"), raw)
+                kept = self.checkout / eval_live.LIVE / "results" / f"{run_dir.name.removeprefix('tinker_eval_')}.json"
+                doc = json.loads(kept.read_text(encoding="utf-8"))
+                self.assertEqual(doc["auxiliaryAttempts"], [{
+                    "result": raw_path.name, "case": name, "exitStatus": status, "usable": usable,
+                }])
+                self.assertEqual(doc["initialRunPlan"], {"cases": {name: 1}, "ablation": "none"})
+                self.assertEqual(doc["cases"][0]["arms"]["with"], initial + ([good, good] if usable else []))
+                self.assertEqual(doc["mergedFrom"], [raw_path.name] if usable else [])
+                self.assertEqual(doc["suiteExitStatus"], 0 if usable else 1)
+                self.assertEqual(doc["costUsd"], cost)
+                code, out = self.main("gate", "--result", str(kept), "--accepted", str(accepted), root=self.checkout)
+                self.assertEqual(code, 0 if usable else 2, out)
 
     def test_failed_claude_rerun_cannot_append_successful_looking_scores(self):
         self.fake_claude(cases=[{"name": "triage-small-task", "arms": {"with": [

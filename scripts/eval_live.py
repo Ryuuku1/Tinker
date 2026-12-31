@@ -303,22 +303,29 @@ def costly_cases(doc, accepted, args):
 
 
 def auxiliary_runs(doc, command, cwd, env, path, case, expected):
-    """Keep every launched rerun's actual exit status and cost, even when its evidence cannot be used."""
+    """Keep each launched rerun's actual exit status, adding readable reported cost only to a valid total."""
     status = subprocess.run(command, cwd=cwd, env=env).returncode
     attempt = {"result": path.name, "case": case, "exitStatus": status, "usable": False}
     doc.setdefault("auxiliaryAttempts", []).append(attempt)
+    runs, detail = [], ""
     try:
-        report = json.loads(path.read_text(encoding="utf-8-sig"))
+        report = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
         if not isinstance(report, dict) or not valid_number(report.get("costUsd", 0)):
             raise ValueError("bad rerun report")
-        doc["costUsd"] = round(float(doc.get("costUsd") or 0) + report.get("costUsd", 0), 4)
+        total = float(doc.get("costUsd") or 0) + report.get("costUsd", 0)
+        if not valid_number(total):
+            raise ValueError("rerun cost total must be finite and nonnegative")
+        doc["costUsd"] = round(total, 4)
         cases = report.get("cases")
-        runs = (with_runs(cases[0]) if report.get("partial", False) is False and isinstance(cases, list)
-                and len(cases) == 1 and cases[0].get("name") == case else [])
-    except (OSError, ValueError, TypeError, AttributeError):
-        runs = []
+        if (report.get("partial", False) is False and isinstance(cases, list) and len(cases) == 1
+                and isinstance(cases[0], dict) and cases[0].get("name") == case):
+            arms = cases[0].get("arms")
+            if isinstance(arms, dict) and arms.get("without") in (None, []):
+                runs = arms.get("with")
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError) as error:
+        detail = f" ({error})"
     if status or not isinstance(runs, list) or len(runs) != expected or not complete(runs):
-        print(f"Invalid rerun: {case} ({path.name}, CLI exit {status}); evidence not merged.", file=sys.stderr)
+        print(f"Invalid rerun: {case} ({path.name}, CLI exit {status}); evidence not merged{detail}.", file=sys.stderr)
         return []
     attempt["usable"] = True
     return runs
@@ -646,8 +653,8 @@ def eval_command(claude, args):
             "--concurrency", str(args.jobs)] + (["--keep-temp"] if args.keep_temp else [])
 
 
-def unique_initial_object(pairs):
-    """Reject duplicate keys rather than silently discarding initial evidence."""
+def unique_report_object(pairs):
+    """Reject duplicate keys rather than silently discarding evidence in a fresh host report."""
     obj = {}
     for key, value in pairs:
         if key in obj:
@@ -739,7 +746,7 @@ def run(args, root, temp=None):
         print(f"No result was written ({result}); claude exited with {code}.", file=sys.stderr)
         return code or 1
     try:
-        doc = json.loads(result.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_initial_object)
+        doc = json.loads(result.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
     except (OSError, ValueError, RecursionError) as error:
         print(f"Unreadable initial result ({result}); raw file retained: {error}", file=sys.stderr)
         return code or 1
