@@ -42,11 +42,13 @@ def labels(result):
 
 
 class GraphifyOutputTests(unittest.TestCase):
-    def json_output(self, action, method, result, encoding=None, errors="strict"):
+    def json_output(self, action, method, result, encoding=None, errors="strict", newline="\n"):
         graph = helper()
         buffer = io.BytesIO()
-        stdout = io.StringIO() if encoding is None else io.TextIOWrapper(
-            buffer, encoding=encoding, errors=errors)
+        # Exact-output assertions use deterministic LF unless a test requests
+        # the CRLF translation of a redirected Windows text stream.
+        stdout = io.StringIO(newline=newline) if encoding is None else io.TextIOWrapper(
+            buffer, encoding=encoding, errors=errors, newline=newline)
         try:
             with mock.patch.object(graph, method, return_value=result) as operation, \
                     mock.patch.object(sys, "stdout", stdout):
@@ -134,6 +136,19 @@ class GraphifyOutputTests(unittest.TestCase):
         code, output = self.json_output("recommend", "recommend_graph", advisory, "ascii")
         self.assertEqual(code, 0)
         self.assertEqual(output, json.dumps(advisory, ensure_ascii=False, indent=2) + "\n")
+
+    def test_graph_json_output_preserves_crlf_stream_translation(self):
+        result = {"verified": True, "source": "C:/Projects/東京 🚙/checkout",
+                  "scope": "worktrees"}
+        for encoding, ensure_ascii in (("utf-8", False), ("cp1252", True)):
+            with self.subTest(encoding=encoding):
+                code, output = self.json_output("status", "graph_status", result, encoding,
+                                                newline="\r\n")
+                expected = (json.dumps(result, ensure_ascii=ensure_ascii, indent=2) + "\n").replace(
+                    "\n", "\r\n")
+                self.assertEqual(code, 0)
+                self.assertEqual(output, expected)
+                self.assertEqual(json.loads(output), result)
 
 
 class GraphifyProjectTests(unittest.TestCase):
