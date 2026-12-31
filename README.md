@@ -462,9 +462,11 @@ installations share a checkout. Update refreshes all installations of this check
 last-recorded chat presence snapshot, not live task progress. It draws on stderr
 only when both streams are terminals and keeps the normal status report on
 stdout. Redirected streams, CI, narrow or dumb terminals, `NO_COLOR` and
-`TINKER_NO_ANIMATION=1` use the plain report instead. No model, polling service
-or background script is started. See [Appearance](docs/appearance.md) for the
-host-native options.
+`TINKER_NO_ANIMATION=1` use the plain report instead. If the output encoding
+cannot preserve the report, a note explains that non-ASCII characters and literal
+backslashes are escaped; use UTF-8 output to copy Unicode paths directly.
+No model, polling service or background script is started. See
+[Appearance](docs/appearance.md) for the host-native options.
 
 `watch` adds a local expectation to `status`. It never schedules a job. The most
 recent recorded unattended run for that app and working directory counts, regardless

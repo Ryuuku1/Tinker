@@ -451,6 +451,90 @@ class StatusAnimationTests(unittest.TestCase):
             write.assert_not_called()
 
 
+class StatusOutputEncodingTests(unittest.TestCase):
+    NOTICE = ("Note: This output encoding cannot represent the status report exactly; "
+              "non-ASCII characters and literal backslashes are escaped below.\n")
+    REPORT = r"Tinker root: C:\Projects\東京 🚙\u1234" + "\nInstalled: fixture"
+    ESCAPED = (r"Tinker root: C:\\Projects\\\u6771\u4eac \U0001f699\\u1234"
+               + "\nInstalled: fixture")
+
+    def invoke(self, report, *, encoding, errors="strict", newline="\n",
+               animate=False, animate_allowed=False):
+        buffer = io.BytesIO()
+        out = io.TextIOWrapper(buffer, encoding=encoding, errors=errors, newline=newline)
+        err = io.StringIO()
+        args = ["status", "--instance", ""] + (["--animate"] if animate else [])
+        presence = ([], 0)
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(contextlib.redirect_stdout(out))
+                stack.enter_context(contextlib.redirect_stderr(err))
+                stack.enter_context(mock.patch.dict(os.environ, {}, clear=True))
+                stack.enter_context(mock.patch.object(tinker.runtime, "set_instance"))
+                stack.enter_context(mock.patch.object(tinker.runtime, "foreign_home", return_value=False))
+                stack.enter_context(mock.patch.object(tinker.runtime, "package_root", return_value=tinker.ROOT))
+                stack.enter_context(mock.patch.object(tinker.update, "same_path", return_value=True))
+                status = stack.enter_context(mock.patch.object(tinker.runtime, "status_text", return_value=report))
+                snapshot = stack.enter_context(mock.patch.object(tinker.runtime, "status_presence", return_value=presence))
+                motion = stack.enter_context(mock.patch.object(tinker, "animate_status"))
+                if animate_allowed:
+                    stack.enter_context(mock.patch.object(tinker, "status_animation_allowed", return_value=True))
+                code = tinker.main(args)
+            if animate_allowed:
+                snapshot.assert_called_once_with()
+                status.assert_called_once_with(presence=presence)
+                motion.assert_called_once_with(presence[0])
+            else:
+                snapshot.assert_not_called()
+                status.assert_called_once_with()
+                motion.assert_not_called()
+            out.flush()
+            return code, buffer.getvalue().decode(encoding), err.getvalue()
+        finally:
+            out.detach()
+
+    def test_redirected_status_escapes_instead_of_failing_or_losing_paths(self):
+        for animate in (False, True):
+            for encoding in ("cp1252", "ascii"):
+                for errors in ("strict", "replace", "ignore", "backslashreplace"):
+                    with self.subTest(animate=animate, encoding=encoding, errors=errors):
+                        self.assertEqual(self.invoke(self.REPORT, animate=animate,
+                                                     encoding=encoding, errors=errors),
+                                         (0, self.NOTICE + self.ESCAPED + "\n", ""))
+
+    def test_strictly_encodable_but_non_roundtripping_paths_are_escaped(self):
+        for encoding, folder, escaped in (
+                ("shift_jis", "予算 ¥ 2026", r"\u4e88\u7b97 \xa5 2026"),
+                ("shift_jis", "資料 ‾ note", r"\u8cc7\u6599 \u203e note"),
+                ("euc_jp", "予算 ¥ 2026", r"\u4e88\u7b97 \xa5 2026"),
+                ("cp932", "東京〜資料", r"\u6771\u4eac\u301c\u8cc7\u6599"),
+                ("cp932", "比較 − 2026", r"\u6bd4\u8f03 \u2212 2026")):
+            with self.subTest(encoding=encoding, folder=folder):
+                report = "Tinker root: C:/Projects/" + folder
+                self.assertNotEqual(report.encode(encoding).decode(encoding), report)
+                self.assertEqual(self.invoke(report, encoding=encoding),
+                                 (0, self.NOTICE + "Tinker root: C:/Projects/" + escaped + "\n", ""))
+
+    def test_representable_reports_keep_their_exact_text_and_crlf_translation(self):
+        for encoding, report in (
+                ("utf-8", self.REPORT),
+                ("cp1252", r"Tinker root: C:\Projetos\João"),
+                ("cp932", "Tinker root: C:/Projects/東京～資料"),
+                ("iso2022_jp", "Tinker root: C:/Projects/東京資料")):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(encoding=encoding, newline=newline):
+                    self.assertEqual(self.invoke(report, encoding=encoding, newline=newline),
+                                     (0, (report + "\n").replace("\n", newline), ""))
+
+        expected = (self.NOTICE + self.ESCAPED + "\n").replace("\n", "\r\n")
+        self.assertEqual(self.invoke(self.REPORT, encoding="cp1252", newline="\r\n"),
+                         (0, expected, ""))
+
+    def test_animated_status_uses_same_escape_output_after_one_snapshot(self):
+        self.assertEqual(self.invoke(self.REPORT, encoding="cp1252", animate=True, animate_allowed=True),
+                         (0, self.NOTICE + self.ESCAPED + "\n", ""))
+
+
 class StatusInstallerRecordTests(unittest.TestCase):
     def invoke(self, config, manifest, animate):
         """Actual CLI, status formatter and JSON readers with only synthetic bytes."""

@@ -161,6 +161,21 @@ def animate_status(sessions):
                 pass
 
 
+def print_status_report(report):
+    """Keep normal human output; show explicit escapes on a lossy stream."""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if isinstance(encoding, str) and encoding:
+        try:
+            lossless = report.encode(encoding).decode(encoding) == report
+        except UnicodeError:
+            lossless = False
+        if not lossless:
+            escaped = report.replace("\\", "\\\\").encode("ascii", "backslashreplace").decode("ascii")
+            report = ("Note: This output encoding cannot represent the status report exactly; "
+                      "non-ASCII characters and literal backslashes are escaped below.\n" + escaped)
+    print(report)
+
+
 def main(argv=None):
     if not (sys.argv[1:] if argv is None else argv):
         argv = ["--help"]
@@ -214,9 +229,9 @@ def main(argv=None):
                     animate_status(presence[0])
                 except KeyboardInterrupt:
                     return 130
-                print(report)
+                print_status_report(report)
             else:
-                print(runtime.status_text())
+                print_status_report(runtime.status_text())
             return 0
         file = runtime.state_dir() / "routines.json"
         if not args.remove:
