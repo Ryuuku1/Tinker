@@ -1057,6 +1057,28 @@ class UsageReportTests(unittest.TestCase):
         self.assertEqual(host["cache"]["helpers"]["requests"], 2)
         self.assertFalse(host["usage_quality"]["partial"])
 
+    def test_claude_selected_project_root_groups_first_requests_by_project(self):
+        for name, tokens in (("chat-one", 1000), ("chat-two", 2000)):
+            self.write(self.project / (name + ".jsonl"), [
+                assistant(name, name, timestamp=at(), input_tokens=tokens)])
+        expected = [{"folder": self.project.name, "chats": 2, "median": 1500, "p25": 1000, "max": 2000}]
+        for root in (self.claude, self.project):
+            with self.subTest(root=root):
+                main = usage_report.build_report(7, root, self.codex)["hosts"][0]["cache"]["main"]
+                self.assertEqual(main["first_request_by_folder"], expected)
+                self.assertEqual(main["requests"], 2)
+
+    def test_claude_explicit_dot_project_root_uses_one_folder_label(self):
+        root = Path(".")
+        paths = [root / "chat-one.jsonl", root / "chat-two.jsonl"]
+        entries = {path: [assistant(path.stem, path.stem, timestamp=at())] for path in paths}
+        with mock.patch.object(usage_report, "read_jsonl", side_effect=lambda path, invalid=None: iter(entries[path])), \
+                mock.patch.object(usage_report, "mtime", return_value=0):
+            ledger = usage_report.claude_ledger(paths, root)
+            main = usage_report.cache_lines(root, 7, ledger)["main"]
+        self.assertEqual(main["first_request_by_folder"],
+                         [{"folder": ".", "chats": 2, "median": 10, "p25": 10, "max": 10}])
+
     def test_claude_project_specific_root_supports_direct_nested_and_reserved_workers(self):
         for i, relative in enumerate(("s.jsonl", "s/subagents/direct.jsonl",
                                       "s/subagents/nested/subagents/worker.jsonl", "s/subagents/subagents/worker.jsonl")):
@@ -1272,6 +1294,43 @@ class UsageReportTests(unittest.TestCase):
             missing = str(home / "missing")
             self.assertEqual(usage_report.main(["--json", "--claude-dir", missing, "--codex-dir", missing]), 0)
             report.assert_called_once_with(7, missing, missing)
+
+    def test_text_cache_shares_use_unrounded_costs_without_changing_json(self):
+        path = self.project / "tiny.jsonl"
+        for read, expected in ((6000, "read 50%, write 0%, output 50%"),
+                               (4000, "read 40%, write 0%, output 60%")):
+            with self.subTest(read=read):
+                self.write(path, [assistant("tiny", "tiny", model="claude-haiku-4", timestamp=at(),
+                                            input_tokens=0, cache_read_input_tokens=read, output_tokens=120)])
+                plain = usage_report.build_report(7, self.claude, self.codex)
+                main = plain["hosts"][0]["cache"]["main"]
+                self.assertEqual(main["est_usd"], 0.0001)
+                self.assertEqual(main["usd_split"]["output"], 0.0001)
+                self.assertEqual(main["usd_split"]["read"], 0.0001 if read == 6000 else 0.0)
+                # Assert the existing CLI first: the original implementation misreports these shares.
+                args = ["--claude-dir", str(self.claude), "--codex-dir", str(self.codex)]
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(usage_report.main(args), 0)
+                self.assertIn("cost: " + expected, out.getvalue())
+                display_costs = {}
+                display = usage_report.build_report(7, self.claude, self.codex, display_costs=display_costs)
+                self.assertEqual(display, plain)
+                self.assertIn("cost: " + expected, usage_report.render(display, display_costs=display_costs))
+                self.assertIn("cost (from rounded totals)", usage_report.render(plain))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(usage_report.main(["--json", *args]), 0)
+                self.assertEqual(json.loads(out.getvalue()), plain)
+
+    def test_text_cache_with_only_unpriced_cost_does_not_claim_percentages(self):
+        self.write(self.project / "unpriced.jsonl", [
+            assistant("unknown", "unknown", model="fixture-unpriced", timestamp=at())])
+        report = usage_report.build_report(7, self.claude, self.codex)
+        self.assertEqual(report["hosts"][0]["cache"]["main"]["est_usd"], 0)
+        self.assertIn("cost split unavailable (no priced cost)", usage_report.render(report))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(usage_report.main(["--claude-dir", str(self.claude),
+                                                "--codex-dir", str(self.codex)]), 0)
+        self.assertIn("cost split unavailable (no priced cost)", out.getvalue())
 
     def test_json_output_shape(self):
         self.write(self.project / "s1.jsonl", [assistant("m1", "r1")])

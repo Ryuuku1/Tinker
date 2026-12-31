@@ -2252,17 +2252,22 @@ def install_lines(cfg, root):
     """Each app's installed copy as the installer recorded it; one app's update never marks another current."""
     if not cfg.get("version"):
         return []
-    records = read_json(state_dir() / "apps.json") or {}
-    apps = records.get("apps")
-    apps = apps if isinstance(apps, dict) else {}
-    owned = not foreign_records(records)
+    status, records = read_state(state_dir() / "apps.json")
     lines = ["Apps (the installer's records, not a live check):"]
+    if status != "ok" or foreign_records(records):
+        reason = status if status != "ok" else "unrecognized format"
+        lines.append(f"- apps.json {reason}; app installation status unknown")
+        return lines
+    apps = records["apps"]
     for host in HOSTS:
-        entry = apps.get(host)
-        if not isinstance(entry, dict):
+        if host not in apps:
             lines.append(f"- {host}: not installed")
             continue
-        state = install_state(cfg, host, root, entry if owned else None) if root else "unknown"
+        entry = apps[host]
+        if not isinstance(entry, dict):
+            lines.append(f"- {host}: unknown; invalid installer record")
+            continue
+        state = install_state(cfg, host, root, entry) if root else "unknown"
         detail = {"current": "current", "stale": "stale: the checkout changed since this app was installed"}.get(
             state, "not activated by the installer for the current checkout")
         detail += f"; registration {one_line(entry.get('registration') or 'unknown', 20)}"

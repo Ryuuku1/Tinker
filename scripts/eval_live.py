@@ -617,8 +617,9 @@ def read_accepted(args, root):
         if not path.is_file():
             return {}
         record = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
-        return record if isinstance(record, dict) else {}
-    except (OSError, ValueError, RecursionError):
+        validate_baseline(record)
+        return record
+    except (OSError, ValueError, RecursionError, EvalError):
         return {}
 
 

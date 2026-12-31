@@ -1706,10 +1706,17 @@ class LegacyInstallStatusTests(InstallCase):
                                          "status", "--instance", instance], env=env, capture_output=True,
                                         text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for host in rt.HOSTS:
-                    detail = ("current" if host in current else "not activated by the installer for the current checkout"
-                              if host in (apps or {}) else "not installed")
-                    self.assertIn(f"- {host}: {detail}", result.stdout)
+                if apps is None:
+                    # An orphan legacy config is not evidence that no app was installed.
+                    # Only an owned, readable apps.json can establish an absent host record.
+                    self.assertIn("- apps.json missing; app installation status unknown", result.stdout)
+                    for host in rt.HOSTS:
+                        self.assertNotIn(f"- {host}:", result.stdout)
+                else:
+                    for host in rt.HOSTS:
+                        detail = ("current" if host in current else "not activated by the installer for the current checkout"
+                                  if host in apps else "not installed")
+                        self.assertIn(f"- {host}: {detail}", result.stdout)
                 with mock.patch.object(rt, "state_dir", return_value=folder), \
                      mock.patch.object(rt, "repository_lines", return_value=[]), \
                      mock.patch.object(rt, "update_lines", return_value=[]), \
