@@ -589,7 +589,8 @@ def build_graph(project, package_root=PACKAGE_ROOT, graphify_bin="graphify", *,
     if not base_status["verified"]:
         _identity(base_dir, primary, "baselines", create=True)
         _assert_private_files(base_dir)
-        if version and (previous_base or {}).get("graphify") != version:
+        incomplete = previous_base and "head" in previous_base and previous_base["head"] is None
+        if incomplete or (version and (previous_base or {}).get("graphify") != version):
             _discard_index(base_dir)
         _write_revision(base_dir, primary, "baselines", None, baseline_before["head"], branch)
         with _head_snapshot(primary, baseline_before["head"]) as snapshot:
@@ -598,9 +599,21 @@ def build_graph(project, package_root=PACKAGE_ROOT, graphify_bin="graphify", *,
             raise RuntimeError("Baseline changed during extraction; graph is unavailable")
         _write_revision(base_dir, primary, "baselines", baseline_before["head"], baseline_before["head"], branch,
                         version)
-        base_result = _result(primary, base_dir, "updated", _metadata(base_dir))
+        base_action = "updated"
     else:
-        base_result = _result(primary, base_dir, "current", _metadata(base_dir))
+        if base_status["head"] != baseline_before["head"]:
+            raise RuntimeError("Baseline changed during validation; graph is unavailable for this request")
+        base_action = "current"
+    # Both paths reread the baseline revision for handoff. Do not copy a seed
+    # when that observed evidence no longer agrees with the checked baseline.
+    data = _metadata(base_dir)
+    if (not data or data.get("head") != baseline_before["head"]
+            or data.get("baseline_head") != baseline_before["head"]
+            or data.get("scope") != "baselines" or data.get("branch") != branch
+            or (version and data.get("graphify") != version)
+            or not _same_path(data.get("source"), primary)):
+        raise RuntimeError("Baseline graph metadata changed during validation; graph is unavailable for this request")
+    base_result = _result(primary, base_dir, base_action, data)
     if selected is None:
         return base_result
     selected_before = _clean_worktree(selected)
@@ -617,7 +630,8 @@ def build_graph(project, package_root=PACKAGE_ROOT, graphify_bin="graphify", *,
     if previous and (not _same_path(previous.get("source"), selected)
                      or previous.get("scope") != "worktrees"):
         raise ValueError(f"Graph output belongs to a different source: {graph_dir}")
-    if previous and version and previous.get("graphify") != version:
+    incomplete = previous and "head" in previous and previous["head"] is None
+    if previous and not incomplete and version and previous.get("graphify") != version:
         _discard_index(graph_dir)  # reseed from the baseline the current release just verified
         previous = None
     seed = previous.get("baseline_head") if previous else baseline_before["head"]
@@ -628,7 +642,10 @@ def build_graph(project, package_root=PACKAGE_ROOT, graphify_bin="graphify", *,
             _git(primary, "cat-file", "-e", seed + "^{commit}")
         except RuntimeError as exc:
             raise ValueError(f"Seed baseline revision is not a repository commit: {graph_dir}") from exc
-        if not all((graph_dir / name).is_file() for name in ("graph.json", "manifest.json")):
+        if incomplete:
+            _discard_index(graph_dir)  # the previous extraction never completed, regardless of release detection
+            previous = None
+        elif not all((graph_dir / name).is_file() for name in ("graph.json", "manifest.json")):
             raise ValueError(f"Existing worktree graph files are incomplete: {graph_dir}")
     _identity(graph_dir, selected, "worktrees", create=True)
     if not previous:

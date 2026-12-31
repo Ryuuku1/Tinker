@@ -550,6 +550,231 @@ class GraphifyProjectTests(unittest.TestCase):
             self.assertIn("Graphify release", status["reason"])
 
 
+    def test_explicit_incomplete_baseline_recovers_when_release_is_unreadable(self):
+        graph = helper()
+        folder = self.placeholder_graph(graph, self.primary, "baselines")
+        head = git(self.primary, "rev-parse", "HEAD")
+        graph._write_revision(folder, self.primary.resolve(), "baselines", None, head, "main")
+        (folder / ".graphify_build.json").write_text("interrupted fixture", encoding="utf-8")
+
+        def extract(snapshot, out, executable):
+            self.assertEqual(out, folder)
+            self.assertTrue(all(not (out / name).exists()
+                                for name in ("graph.json", "manifest.json", ".graphify_build.json")))
+            write_fixture_graph_files(out)
+
+        with mock.patch.object(graph, "graphify_version", return_value=None), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph, "_extract", side_effect=extract) as invoke:
+            result = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify", baseline_branch="main")
+            self.assertEqual((result["status"], result["head"]), ("updated", head))
+            self.assertTrue(graph.graph_status(self.primary, self.package, graphify_bin="fake-graphify")["verified"])
+            current = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify", baseline_branch="main")
+            self.assertEqual(current["status"], "current")
+            invoke.assert_called_once()
+
+    def test_explicit_incomplete_worktree_reseeds_even_with_unknown_version_and_missing_manifest(self):
+        graph = helper()
+        old_seed = git(self.alpha, "rev-parse", "HEAD")
+        new_seed = self.commit_file(self.primary, "baseline-only.py", "class BaselineOnly: pass\n")
+        baseline = self.placeholder_graph(graph, self.primary, "baselines")
+        folder = self.placeholder_graph(graph, self.alpha, "worktrees")
+        (baseline / "manifest.json").write_text('{"seed": "baseline"}', encoding="utf-8")
+
+        def extract(snapshot, out, executable):
+            self.assertEqual(out, folder)
+            for name in ("graph.json", "manifest.json"):
+                self.assertEqual((out / name).read_bytes(), (baseline / name).read_bytes())
+            self.assertFalse((out / ".graphify_build.json").exists())
+            write_fixture_graph_files(out)
+
+        with mock.patch.object(graph, "graphify_version", return_value=None), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph, "_extract", side_effect=extract) as invoke:
+            for missing_manifest in (False, True):
+                with self.subTest(missing_manifest=missing_manifest):
+                    (folder / "graph.json").write_text('{"partial": true}', encoding="utf-8")
+                    (folder / "manifest.json").write_text('{"partial": true}', encoding="utf-8")
+                    if missing_manifest:
+                        (folder / "manifest.json").unlink()
+                    (folder / ".graphify_build.json").write_text("interrupted fixture", encoding="utf-8")
+                    graph._write_revision(folder, self.alpha.resolve(), "worktrees", None, old_seed)
+                    result = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                               worktree_path=self.alpha, baseline_branch="main")
+                    self.assertEqual((result["status"], result["head"], result["baseline_head"]),
+                                     ("updated", old_seed, new_seed))
+                    status = graph.graph_status(self.primary, self.package, worktree_path=self.alpha,
+                                                graphify_bin="fake-graphify")
+                    self.assertTrue(status["verified"])
+                    self.assertEqual(status["baseline_head"], new_seed)
+            self.assertEqual(invoke.call_count, 2)
+
+    def test_complete_stale_worktree_still_uses_prior_index_with_unreadable_release(self):
+        graph = helper()
+        old_seed = git(self.primary, "rev-parse", "HEAD")
+        folder = self.placeholder_graph(graph, self.alpha, "worktrees")
+        (folder / "manifest.json").write_text('{"seed": "previous complete"}', encoding="utf-8")
+        self.commit_file(self.primary, "baseline-only.py", "class BaselineOnly: pass\n")
+        self.placeholder_graph(graph, self.primary, "baselines")
+        selected_head = self.commit_file(self.alpha, "work-only.py", "class WorkOnly: pass\n")
+
+        def extract(snapshot, out, executable):
+            self.assertEqual(out, folder)
+            self.assertEqual((out / "manifest.json").read_text(encoding="utf-8"), '{"seed": "previous complete"}')
+            write_fixture_graph_files(out)
+
+        with mock.patch.object(graph, "graphify_version", return_value=None), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph, "_extract", side_effect=extract) as invoke:
+            result = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                       worktree_path=self.alpha, baseline_branch="main")
+            self.assertEqual((result["head"], result["baseline_head"]), (selected_head, old_seed))
+            invoke.assert_called_once()
+
+    def test_incomplete_worktree_preserves_seed_and_ownership_guards_before_recovery(self):
+        graph = helper()
+        head = git(self.primary, "rev-parse", "HEAD")
+        self.placeholder_graph(graph, self.primary, "baselines")
+        folder = self.placeholder_graph(graph, self.alpha, "worktrees")
+        for version in (None, "1.0.0"):
+            for seed in ("invalid-seed", "f" * len(head)):
+                with self.subTest(version=version, seed=seed):
+                    graph._write_revision(folder, self.alpha.resolve(), "worktrees", None, seed)
+                    before = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+                    with mock.patch.object(graph, "graphify_version", return_value=version), \
+                            mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                            mock.patch.object(graph, "_extract") as invoke:
+                        with self.assertRaisesRegex(ValueError, "[Ii]nvalid seed baseline revision|Seed baseline revision"):
+                            graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                              worktree_path=self.alpha, baseline_branch="main")
+                        invoke.assert_not_called()
+                    self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}, before)
+        for foreign in (True, False):
+            with self.subTest(foreign=foreign):
+                if foreign:
+                    graph._write_revision(folder, self.beta.resolve(), "worktrees", None, head)
+                else:
+                    (folder / "revision.json").unlink()
+                before = {path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}
+                with mock.patch.object(graph, "graphify_version", return_value=None), \
+                        mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                        mock.patch.object(graph, "_extract") as invoke:
+                    with self.assertRaisesRegex(ValueError, "different source|lacks valid revision"):
+                        graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                          worktree_path=self.alpha, baseline_branch="main")
+                    invoke.assert_not_called()
+                self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir() if path.is_file()}, before)
+
+    def test_observed_baseline_head_change_refuses_before_copying_a_new_worktree_seed(self):
+        graph = helper()
+        earlier = git(self.primary, "rev-parse", "HEAD")
+        self.commit_file(self.primary, "baseline-only.py", "class BaselineOnly: pass\n")
+        baseline = self.placeholder_graph(graph, self.primary, "baselines")
+        selected = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out"
+        original, observations = graph._clean_baseline, []
+
+        def observe_earlier(path, branch):
+            state = original(path, branch)
+            observations.append(state["head"])
+            if len(observations) == 1:
+                return dict(state, head=earlier)
+            return state
+
+        before = {path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}
+        with mock.patch.object(graph, "_clean_baseline", side_effect=observe_earlier), \
+                mock.patch.object(graph, "graphify_version", return_value=None), \
+                mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                mock.patch.object(graph, "_extract") as invoke:
+            with self.assertRaisesRegex(RuntimeError, "Baseline changed during validation"):
+                graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                  worktree_path=self.alpha, baseline_branch="main")
+            invoke.assert_not_called()
+        self.assertFalse(selected.exists())
+        self.assertEqual({path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}, before)
+
+    def test_observed_baseline_metadata_reread_change_refuses_before_copying_seed(self):
+        graph = helper()
+        baseline = self.placeholder_graph(graph, self.primary, "baselines")
+        selected = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out"
+        original = graph._metadata
+
+        for rebuilt in (False, True):
+            with self.subTest(rebuilt=rebuilt):
+                if rebuilt:
+                    self.commit_file(self.primary, "baseline-only.py", "class BaselineOnly: pass\n")
+                expected = git(self.primary, "rev-parse", "HEAD")
+                observations = []
+
+                def reread(path):
+                    data = original(path)
+                    if path == baseline:
+                        observations.append(data["head"])
+                        if len(observations) == 3:
+                            other = "f" * len(data["head"])
+                            return dict(data, head=other, baseline_head=other)
+                    return data
+
+                def extract(snapshot, out, executable):
+                    self.assertEqual(out, baseline)
+                    write_fixture_graph_files(out)
+
+                before = {path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}
+                with mock.patch.object(graph, "_metadata", side_effect=reread), \
+                        mock.patch.object(graph, "graphify_version", return_value=None), \
+                        mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                        mock.patch.object(graph, "_extract", side_effect=extract) as invoke:
+                    with self.assertRaisesRegex(RuntimeError, "Baseline graph metadata changed during validation"):
+                        graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                          worktree_path=self.alpha, baseline_branch="main")
+                    self.assertEqual(invoke.call_count, int(rebuilt))
+                self.assertFalse(selected.exists())
+                if not rebuilt:
+                    self.assertEqual({path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}, before)
+                else:
+                    self.assertEqual((original(baseline)["head"], original(baseline)["baseline_head"]),
+                                     (expected, expected))
+
+    def test_observed_baseline_release_reread_change_refuses_only_if_version_known(self):
+        graph = helper()
+        baseline = self.placeholder_graph(graph, self.primary, "baselines")
+        selected = graph.graph_parent(self.alpha, self.package, "worktrees") / "graphify-out"
+        original, head = graph._metadata, git(self.primary, "rev-parse", "HEAD")
+        before = {path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}
+
+        for version in ("1.0.0", None):
+            with self.subTest(version=version):
+                observations = []
+
+                def reread(path):
+                    data = original(path)
+                    if path == baseline:
+                        observations.append(data.get("graphify"))
+                        if len(observations) == 3:
+                            return dict(data, graphify="0.9.0")
+                    return data
+
+                def extract(snapshot, out, executable):
+                    self.assertEqual(out, selected)
+                    write_fixture_graph_files(out)
+
+                with mock.patch.object(graph, "_metadata", side_effect=reread), \
+                        mock.patch.object(graph, "graphify_version", return_value=version), \
+                        mock.patch.object(graph.shutil, "which", return_value="fake-graphify"), \
+                        mock.patch.object(graph, "_extract", side_effect=extract) as invoke:
+                    if version:
+                        with self.assertRaisesRegex(RuntimeError, "Baseline graph metadata changed during validation"):
+                            graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                              worktree_path=self.alpha, baseline_branch="main")
+                        invoke.assert_not_called()
+                        self.assertFalse(selected.exists())
+                    else:
+                        result = graph.build_graph(self.primary, self.package, graphify_bin="fake-graphify",
+                                                   worktree_path=self.alpha, baseline_branch="main")
+                        self.assertEqual((result["status"], result["baseline_head"]), ("updated", head))
+                        invoke.assert_called_once()
+                        self.assertNotIn("graphify", original(selected))
+                self.assertEqual({path.name: path.read_bytes() for path in baseline.iterdir() if path.is_file()}, before)
+
     def add_sources(self, checkout, *areas):
         for area, count in areas:
             folder = checkout / area

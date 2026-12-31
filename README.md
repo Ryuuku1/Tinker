@@ -616,7 +616,11 @@ proof of semantic graph completeness. Recommendation remains metadata-only;
 queries do not fall back to an older graph. Cleanup removes only that worktree's
 transient `cache/`. Each graph records the
 Graphify release that built it; after an upgrade the baseline is extracted from scratch
-and worktree graphs reseed from it, because node ids change between releases. A graph
+and worktree graphs reseed from it, because node ids change between releases. An explicit
+incomplete extraction marker on an owned graph also triggers recovery, even when release
+detection is unavailable. Observed baseline revision or known-release disagreement during
+ensure stops that request rather than labeling a seed with different metadata; this is not
+an atomic concurrency guarantee. A graph
 too large for Graphify's interactive view gets a placeholder `graph.html` and still
 answers queries. If Graphify is missing or extraction fails, the Lead continues from
 source files and reports the graph status.
