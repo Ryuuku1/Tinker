@@ -88,6 +88,43 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(run(self.work, "rev-parse", "main"), run(self.work, "rev-parse", "origin/main"))
         self.assertTrue((self.work / "feat-a.txt").exists())
 
+    def test_fast_forward_never_autostashes_an_edit_after_the_clean_check(self):
+        path = self.work / "a.txt"
+        original = path.read_bytes()
+        before = run(self.work, "rev-parse", "HEAD")
+        stashes = run(self.work, "stash", "list")
+        run(self.work, "config", "merge.autostash", "true")
+        commit_file(self.other, "a.txt", "upstream change\n", "upstream changes same file")
+        run(self.other, "push", "-q", "origin", "main")
+        late_edit = b"late local conflicting edit\n"
+        real_git = reload.git
+        attempts = []
+
+        def write_before_merge(cwd, *args, **kwargs):
+            if "merge" in args and "--ff-only" in args:
+                attempts.append(args)
+                # Deterministic drift after every earlier clean check, not a timing race.
+                path.write_bytes(late_edit)
+            return real_git(cwd, *args, **kwargs)
+
+        with mock.patch.object(reload, "git", side_effect=write_before_merge):
+            code, out = self.reload()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(run(self.work, "rev-parse", "HEAD"), before, out)
+        self.assertEqual(path.read_bytes(), late_edit)
+        self.assertEqual(run(self.work, "stash", "list"), stashes)
+        self.assertEqual(code, 1, out)
+        self.assertIn("could not fast-forward", out)
+        self.assertIn("--no-autostash", attempts[0])
+
+        # Clean control: the same configured repository can still fast-forward.
+        path.write_bytes(original)
+        code, out = self.reload()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(run(self.work, "rev-parse", "HEAD"), run(self.work, "rev-parse", "origin/main"))
+        self.assertEqual(path.read_text(encoding="utf-8"), "upstream change\n")
+        self.assertEqual(run(self.work, "stash", "list"), stashes)
+
     def test_squash_merged_branch_is_detected_through_cherry_but_retained_without_ancestry(self):
         run(self.work, "branch", "feat-sq")
         folder = self.base / "wt-sq"

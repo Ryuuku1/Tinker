@@ -380,8 +380,8 @@ def update(root, home, check=False, dry_run=False, scheduled=False, say=print, r
             say(f"  would fast-forward {default} from {before} to origin/{default} ({plural(behind, 'commit')}) "
                 "if Git confirms no file collisions")
         else:
-            ok, _, text = git(root, "-c", "submodule.recurse=false", "merge", "--ff-only", "--quiet",
-                              "--no-overwrite-ignore", remote, env=env)
+            ok, _, text = git(root, "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash",
+                              "--quiet", "--no-overwrite-ignore", remote, env=env)
             if not ok:
                 return stop("blocked", f"not updated: fast-forward failed: {tinker_runtime.one_line(text, 300)}", facts)
             after = first(root, "rev-parse", "--short", "HEAD", env=env)

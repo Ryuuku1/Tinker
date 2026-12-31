@@ -110,6 +110,48 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(record["scheduled_at"], record["checked"])
         self.assertEqual(self.runs, [])
 
+    def test_fast_forward_never_autostashes_an_edit_after_the_clean_check(self):
+        self.install()
+        path = self.root / "a.txt"
+        original = path.read_bytes()
+        before = self.head()
+        stashes = run(self.root, "stash", "list")
+        run(self.root, "config", "merge.autostash", "true")
+        commit_file(self.other, "a.txt", "upstream change\n", "upstream changes same file")
+        run(self.other, "push", "-q", "origin", "main")
+        late_edit = b"late local conflicting edit\n"
+        real_git = update.git
+        attempts = []
+
+        def write_before_merge(cwd, *args, **kwargs):
+            if "merge" in args and "--ff-only" in args:
+                attempts.append(args)
+                # Deterministic drift after every earlier clean check, not a timing race.
+                path.write_bytes(late_edit)
+            return real_git(cwd, *args, **kwargs)
+
+        with mock.patch.object(update, "git", side_effect=write_before_merge):
+            code, out = self.update()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.head(), before, out)
+        self.assertEqual(path.read_bytes(), late_edit)
+        self.assertEqual(run(self.root, "stash", "list"), stashes)
+        self.assertEqual(code, 1, out)
+        self.assertIn("fast-forward failed", out)
+        self.assertEqual(self.record()["status"], "blocked")
+        self.assertEqual(self.runs, [])
+        self.assertIn("--no-autostash", attempts[0])
+
+        # Clean control: the same configured repository can still fast-forward.
+        path.write_bytes(original)
+        code, out = self.update()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.head(), run(self.root, "rev-parse", "origin/main"))
+        self.assertEqual(path.read_text(encoding="utf-8"), "upstream change\n")
+        self.assertEqual(run(self.root, "stash", "list"), stashes)
+        self.assertEqual(self.record()["status"], "updated")
+        self.assertTrue(self.runs, "the current installation is reinstalled after the clean update")
+
     def test_a_manual_run_keeps_the_scheduled_time(self):
         self.update(check=True, scheduled=True)
         scheduled = self.record()["scheduled_at"]

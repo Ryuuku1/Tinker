@@ -519,7 +519,8 @@ def reload_repository(target, keep, dry_run, say):
             say(f"would fast-forward {default} to origin/{default}")
             planned_default = True
         else:
-            ok, _, text = git(root, "-c", "submodule.recurse=false", "merge", "--ff-only", "--quiet", "--no-overwrite-ignore", remote)
+            ok, _, text = git(root, "-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash",
+                              "--quiet", "--no-overwrite-ignore", remote)
             if ok:
                 say(f"fast-forwarded {default} to fetched origin/{default} commit {remote}")
                 if first(root, "rev-parse", "--verify", "--quiet", base) != remote:
