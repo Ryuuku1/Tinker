@@ -1192,6 +1192,72 @@ class OutputTrimTests(Fixture):
         self.assertIn(str(files[0]), result["stderr"])
         self.assertEqual(files[0].read_bytes().decode("utf-8"), self.long_log())
 
+    def test_native_status_or_unknown_fields_leave_runner_result_untouched(self):
+        long = self.long_log()
+        cases = [
+            ({"run_in_background": True}, {}),
+            ({"run_in_background": 0}, {}),
+            ({}, {"backgroundTaskId": "background-test"}),
+            ({}, {"backgroundTaskId": []}),
+            ({}, {"backgroundedByUser": True}),
+            ({}, {"backgroundedByUser": 0}),
+            ({}, {"backgroundEndsWithFinalResponse": True}),
+            ({}, {"backgroundEndsWithFinalResponse": "false"}),
+            ({}, {"timedOutAfterMs": 120000}),
+            ({}, {"timedOutAfterMs": "unknown"}),
+            ({}, {"backgroundCwdHint": "The background command did not change the working directory"}),
+            ({}, {"backgroundCwdHint": []}),
+            ({}, {"returnCodeInterpretation": "Checks were not applicable"}),
+            ({}, {"returnCodeInterpretation": 0}),
+            ({}, {"noOutputExpected": True}),
+            ({}, {"noOutputExpected": 0}),
+            ({}, {"bashEditDiff": {"unavailable": True}}),
+            ({}, {"bashEditDiff": {"skipped": True}}),
+            ({}, {"bashEditDiff": []}),
+            ({}, {"stderr": ["unknown error signal"]}),
+            ({}, {"stdout": {"unknown": "output"}, "stderr": long}),
+            ({}, {"interrupted": None}),
+            ({}, {"isImage": 0}),
+        ]
+        for input_fields, response_fields in cases:
+            with self.subTest(input_fields=input_fields, response_keys=tuple(response_fields),
+                              response_types=tuple(type(value).__name__ for value in response_fields.values())):
+                payload = {"tool_name": "Bash", "hook_event_name": "PostToolUse",
+                           "tool_input": {"command": "pytest -q", **input_fields},
+                           "tool_response": {"stdout": long, "stderr": "", "interrupted": False, "isImage": False,
+                                             **response_fields}}
+                before = set(self.temp.glob("tinker-logs-*"))
+                code, output, error = self.hook("post-tool", "claude", payload)
+                self.assertEqual((code, bool(output), error), (0, False, ""))
+                self.assertEqual(set(self.temp.glob("tinker-logs-*")), before)
+
+    def test_plain_runner_results_keep_legacy_defaults_and_optional_fields(self):
+        long = self.long_log()
+        cases = [
+            ({}, {"stdout": long}, False),
+            ({"run_in_background": False}, {"stdout": long, "stderr": "", "interrupted": True, "isImage": None,
+                                          "backgroundTaskId": None, "backgroundedByUser": False,
+                                          "backgroundEndsWithFinalResponse": False, "timedOutAfterMs": None,
+                                          "backgroundCwdHint": "", "returnCodeInterpretation": "",
+                                          "noOutputExpected": False, "bashEditDiff": None}, True),
+            ({"run_in_background": None}, {"stdout": long, "stderr": "", "interrupted": False, "isImage": False,
+                                         "noOutputExpected": None}, False),
+        ]
+        for input_fields, response, interrupted in cases:
+            with self.subTest(input_fields=input_fields):
+                payload = {"tool_name": "PowerShell", "hook_event_name": "PostToolUse",
+                           "tool_input": {"command": "Invoke-Pester", **input_fields}, "tool_response": response}
+                before = set(self.temp.glob("tinker-logs-*"))
+                code, output, error = self.hook("post-tool", "claude", payload)
+                self.assertEqual((code, error), (0, ""))
+                result = json.loads(output)["hookSpecificOutput"]["updatedToolOutput"]
+                self.assertEqual(set(result), {"stdout", "stderr", "interrupted", "isImage"})
+                self.assertEqual((result["stderr"], result["interrupted"], result["isImage"]), ("", interrupted, False))
+                folder, = set(self.temp.glob("tinker-logs-*")) - before
+                saved, = folder.glob("stdout-*.log")
+                self.assertIn(str(saved), result["stdout"])
+                self.assertEqual(saved.read_bytes().decode("utf-8"), long)
+
     def test_raw_logs_use_private_random_names_and_do_not_overwrite(self):
         # An earlier version used a predictable shared folder and tool-use ID.
         # Leave a synthetic legacy receipt in place to ensure we never touch it.

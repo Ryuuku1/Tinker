@@ -2001,6 +2001,18 @@ def event_post_tool(host, payload, out):
     if (host != "claude" or not isinstance(command, str) or not RUNNER_RX.search(command)
             or not isinstance(response, dict) or response.get("isImage")):
         return out.noop()
+    # Only replace plain foreground output: a four-field replacement would erase
+    # native background/completion hints or turn an unknown value into an empty stream.
+    flags = (tool_input.get("run_in_background"), response.get("backgroundedByUser"),
+             response.get("backgroundEndsWithFinalResponse"), response.get("noOutputExpected"))
+    if (any(value is not None and value is not False for value in flags)
+            or any(response.get(key) is not None for key in ("backgroundTaskId", "timedOutAfterMs", "bashEditDiff"))
+            or any(response.get(key) is not None and response.get(key) != ""
+                   for key in ("backgroundCwdHint", "returnCodeInterpretation"))
+            or any(key in response and not isinstance(response[key], str) for key in ("stdout", "stderr"))
+            or ("interrupted" in response and type(response["interrupted"]) is not bool)
+            or (response.get("isImage") is not None and type(response["isImage"]) is not bool)):
+        return out.noop()
     store = PrivateLogStore()
     streams, changed = {}, False
     try:
