@@ -1891,24 +1891,60 @@ SUMMARY = re.compile(
 )
 
 
+# Go's compiler and vet print filename:line:column: message before the package's
+# build-failed line. A source location alone is not evidence that a test failed.
+GO_BUILD_FAILED = re.compile(r"^\s*FAIL\s+(\S+)\s+\[build failed\]\s*$")
+GO_BUILD_HEADER = re.compile(r"^\s*#\s+(?:([^\s\[\]]+)(?:\s+\[[^\]\r\n]+\])?|\[([^\s\[\]]+)\])\s*$")
+GO_BUILD_DIAGNOSTIC = re.compile(r"^\s*(?:[A-Za-z]:)?[^:\r\n]+\.go:\d+:\d+:\s+\S")
+
+
 def summarize(lines, max_lines=50, tail=20):
     """Failure blocks (at most max_lines lines) and every recognized summary line, then what was dropped;
     with no markers, optionally show the last `tail` meaningful lines without implying a test result."""
     kept, summaries = [], []
     capturing, blanks, failures, dropped = False, 0, 0, 0
+    # Match the package's own failure within this log before retaining its
+    # preceding positioned diagnostics; separately filtered streams do not
+    # share context. Preserve the runner's marker count, not a new tally
+    # inferred from ordinary source-location lines.
+    go_failed = {failed.group(1) for line in lines
+                 if "[build failed]" in line and (failed := GO_BUILD_FAILED.fullmatch(ANSI_STYLE.sub("", line)))}
+    go_build, go_header = None, False
     for line in lines:
         plain = ANSI_STYLE.sub("", line)
+        go_diagnostic = False
+        if go_failed:
+            header = GO_BUILD_HEADER.fullmatch(plain)
+            if header:
+                package, continuation = header.groups()
+                # Vet can repeat the already matched package in a bracket-only
+                # header. It is not a new package or a receipt by itself.
+                if go_header and continuation == go_build:
+                    go_header = False
+                else:
+                    if go_build:
+                        capturing = False
+                    go_build = package if package in go_failed else None
+                    go_header = go_build is not None
+            elif go_build:
+                go_header = False
+                go_diagnostic = bool(GO_BUILD_DIAGNOSTIC.match(plain))
+                if not go_diagnostic and (not plain.strip() or not plain[0].isspace()
+                                          or plain.lstrip().startswith("#") or GO_BUILD_FAILED.fullmatch(plain)):
+                    go_build, capturing = None, False
         if SUMMARY.search(plain):
             summaries.append(line)
-            capturing = False
+            go_build, go_header, capturing = None, False, False
             continue
         critical = CRITICAL_FAILURE.search(plain)
-        if not critical and NOISE.search(plain):
+        noisy = not critical and NOISE.search(plain)
+        if noisy and not go_diagnostic:
             dropped += 1
             continue
-        if critical or FAILURE.search(plain):
+        marker = critical or FAILURE.search(plain)
+        if marker or go_diagnostic:
             capturing, blanks = True, 0
-            failures += bool(critical or COUNTED.search(plain))
+            failures += bool(not noisy and marker and (critical or COUNTED.search(plain)))
         elif capturing and not plain.strip():
             blanks += 1
             if blanks > 2:

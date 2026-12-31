@@ -139,6 +139,74 @@ class FilterTestLogTests(unittest.TestCase):
         self.assertEqual(len(store.files), 1)
         self.assertEqual(raw, store.files[0].read_text(encoding="utf-8"))
 
+    def test_go_build_diagnostics_keep_the_error_before_the_package_failure(self):
+        failed = "FAIL\texample.test/calc [build failed]"
+        for header, diagnostic in (
+                ("# example.test/calc", "./calc.go:12:8: undefined: total"),
+                ("# example.test/calc [example.test/calc.test]", "calc_test.go:9:4: declared and not used: total"),
+                ("# example.test/calc", "calc.go:5:4: error compiling the declaration"),
+                ("# example.test/calc", "\x1b[31mC:\\example dir\\calc.go:3:11: undefined: total\x1b[0m")):
+            with self.subTest(header=header, diagnostic=diagnostic):
+                details = "    another detail about this diagnostic"
+                lines = [header, diagnostic, details, failed, "Ran 2 tests in 0.001s", "OK"]
+                out = filter_test_log.summarize(lines)
+                for line in (diagnostic, details, failed, lines[-2], lines[-1]):
+                    self.assertIn(line, out.splitlines())
+                self.assertIn("[filter: 1 failure marker(s);", out)
+                self.assertIn(diagnostic, filter_test_log.summarize(lines, max_lines=1).splitlines())
+
+    def test_go_locations_outside_the_matching_build_block_do_not_become_failure_markers(self):
+        log = "calc_test.go:12:8: ordinary location in a message"
+        unpositioned = "    calc_test.go:13: a normal test log"
+        unrelated = "other.go:5:4: ordinary location from another package"
+        ran = "Ran 2 tests in 0.001s"
+        failure = "FAIL\texample.test/other [build failed]"
+        for lines in (
+                ["# example.test/calc", log, unpositioned, ran, "OK"],
+                ["# example.test/calc", log, ran, "OK", failure],
+                ["# example.test/other", "ordinary output", unrelated, failure, ran],
+                ["# example.test/other", "other.go:1:2: undefined: value", "# example.test/calc", log, failure, ran],
+                [log, ran, "OK"]):
+            with self.subTest(lines=lines):
+                out = filter_test_log.summarize(lines)
+                for evidence in (log, unpositioned, unrelated):
+                    self.assertNotIn(evidence, out.splitlines())
+                self.assertIn(ran, out.splitlines())
+                count = 1 if failure in lines else 0
+                self.assertIn(f"[filter: {count} failure marker(s);", out)
+
+    def test_go_vet_repeated_bracket_header_keeps_the_matched_package_diagnostic(self):
+        diagnostic = "calc_test.go:9:21: fmt.Printf has a missing argument"
+        failed = "FAIL\texample.test/calc [build failed]"
+        ran = "Ran 2 tests in 0.001s"
+        for outer in ("# example.test/calc", "# example.test/calc [example.test/calc.test]"):
+            with self.subTest(outer=outer):
+                lines = [outer, "# [example.test/calc]", diagnostic, failed, ran, "OK"]
+                out = filter_test_log.summarize(lines)
+                for line in (diagnostic, failed, ran, "OK"):
+                    self.assertIn(line, out.splitlines())
+                self.assertIn("[filter: 1 failure marker(s);", out)
+                self.assertIn(diagnostic, filter_test_log.summarize(lines, max_lines=1).splitlines())
+
+    def test_go_vet_bracket_header_requires_the_same_immediately_preceding_outer_package(self):
+        diagnostic = "calc_test.go:9:21: ordinary location in a message"
+        ran = "Ran 2 tests in 0.001s"
+        failed = "FAIL\texample.test/calc [build failed]"
+        outer = "# example.test/calc"
+        bracket = "# [example.test/calc]"
+        for headers in ([bracket], ["# example.test/other", bracket], [outer, "# [example.test/other]"],
+                        [outer, "# [example.test/calc"], [outer, "  # [example.test/calc] extra"],
+                        [outer, "# [example.test/calc]]"], [outer, "# [ example.test/calc ]"],
+                        [outer, "    other detail", bracket], [outer, bracket, bracket]):
+            with self.subTest(headers=headers):
+                out = filter_test_log.summarize([*headers, diagnostic, failed, ran, "OK"])
+                self.assertNotIn(diagnostic, out.splitlines())
+                self.assertIn("[filter: 1 failure marker(s);", out)
+                self.assertIn(ran, out.splitlines())
+        no_failure = filter_test_log.summarize([outer, bracket, diagnostic, ran, "OK"])
+        self.assertNotIn(diagnostic, no_failure.splitlines())
+        self.assertIn("[filter: 0 failure marker(s);", no_failure)
+
     def test_summary_lines_are_kept_past_the_cap(self):
         lines = [f"FAIL: test_{i}" for i in range(80)] + ["Ran 80 tests in 1s", "FAILED (failures=80)"]
         out = filter_test_log.summarize(lines, max_lines=10)
