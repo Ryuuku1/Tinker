@@ -189,6 +189,9 @@ statistically proven equivalent.
   the thresholds, substitute synthetic scores or claim a cross-version gain.
 - **Invalid evidence:** a result with errored or unstarted runs, a failed process or
   timeout, or malformed scores or costs is invalid (exit 2) and cannot be accepted.
+  Retained results and existing baseline files must decode as objects with unique
+  field names; duplicate fields or unreadable records cannot produce a verdict. An unreadable,
+  duplicate-key or non-object optional baseline is not used to plan reruns.
   A launched adaptive, baseline or collapse rerun must exit successfully and return
   all its requested valid runs. Failed reruns stay in `auxiliaryAttempts` with their
   actual process status; their reported spend is retained, but scores are not merged.
@@ -197,8 +200,12 @@ statistically proven equivalent.
   any edit. It can only be accepted, which replaces the baseline. A baseline that names
   no judge was graded by the CLI's `haiku` alias.
 - **Pooled baseline runs:** the gate pools a result's `baselineTopUp` runs into that
-  case's baseline mean, and moves the set's mean by the change. It prints which cases it
-  pooled.
+  case's baseline mean, and moves the set's mean by the change. A finite weighted
+  mean is retained even if its intermediate float sum overflows. If the final
+  iteratively rounded set cost is nonfinite or negative, the gate retries from
+  the original recorded set cost with unrounded case-mean changes, rounding once.
+  A cost still invalid after that is refused; missing historical precision is not
+  reconstructed. The gate prints which cases it pooled.
 - **Uneven runs:** the gate lists a case that still fell short on one side and ran a
   different number of times on each, such as one whose baseline commit was not found.
   Its mean over fewer runs is the weaker estimate, so measure it to the same count

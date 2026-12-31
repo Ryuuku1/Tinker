@@ -42,6 +42,7 @@ Scaffolds are bash: they need bash (Git Bash on Windows) and git on PATH.
 import argparse
 from datetime import datetime, timezone
 import fnmatch
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -613,8 +614,11 @@ def known_host_version(value):
 def read_accepted(args, root):
     path = accepted_file(args, root)
     try:
-        return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
-    except (OSError, ValueError):
+        if not path.is_file():
+            return {}
+        record = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -789,7 +793,12 @@ def run(args, root, temp=None):
 # ---------------------------------------------------------------- gate
 
 def mean(values):
-    return math.fsum(v / len(values) for v in values)
+    try:
+        return math.fsum(v / len(values) for v in values)
+    except OverflowError:
+        # Even the scaled sum can overflow by rounding at the finite limit.
+        # Keep the ordinary path unchanged and recover the exact finite mean.
+        return float(sum(Fraction(v) for v in values) / len(values))
 
 
 def case_means(result, root):
@@ -936,6 +945,28 @@ def summarize_means(means):
     return summary
 
 
+def pooled_mean(previous, previous_count, values):
+    """Preserve ordinary arithmetic, but never let a finite weighted mean
+    become infinite merely because its intermediate sum overflows."""
+    count = previous_count + len(values)
+    try:
+        combined = (previous * previous_count + sum(values)) / count
+    except OverflowError:
+        combined = math.inf
+    if valid_number(combined):
+        return combined
+    try:
+        # Positive finite observations can have a finite mean even when their
+        # sum is beyond the float range. Pool their exact represented numbers.
+        combined = float((Fraction(previous) * previous_count
+                          + sum(Fraction(value) for value in values)) / count)
+    except (OverflowError, ValueError) as error:
+        raise EvalError("Nonfinite pooled baseline mean.") from error
+    if not valid_number(combined):
+        raise EvalError("Nonfinite pooled baseline mean.")
+    return combined
+
+
 def pooled_baseline(accepted, topup):
     """The baseline with the runs --adaptive measured again at its own commit: each such case's means pool its
     accepted runs with the new ones, and its set's means move by that case's change over the set's case count. Also
@@ -943,6 +974,7 @@ def pooled_baseline(accepted, topup):
     sets = {name: dict(means) for name, means in (accepted.get("sets") or {}).items()}
     cases = {name: dict(means) for name, means in (accepted.get("cases") or {}).items()}
     lines = []
+    cost_changes = {}
     if topup is None:
         return accepted, []
     if (not isinstance(topup, dict) or not accepted.get("tree") or topup.get("tree") != accepted["tree"]
@@ -953,16 +985,36 @@ def pooled_baseline(accepted, topup):
         if not before or not isinstance(runs, list) or not complete(runs):
             raise EvalError(f"Invalid baseline top-up runs for {name}.")
         count = before["runs"] + len(runs)
-        score = (before["score"] * before["runs"] + sum(float(r.get("score") or 0) for r in runs)) / count
-        cost = (before["costPerRunUsd"] * before["runs"] + sum(float(r.get("costUsd") or 0) for r in runs)) / count
+        score = pooled_mean(before["score"], before["runs"], [float(r["score"]) for r in runs])
+        cost = pooled_mean(before["costPerRunUsd"], before["runs"], [float(r["costUsd"]) for r in runs])
         peers = sum(1 for other in cases.values() if other.get("set") == before["set"])
         if before["set"] in sets and peers:
             totals = sets[before["set"]]
             totals["score"] = round(totals["score"] + (score - before["score"]) / peers, 3)
             totals["costPerRunUsd"] = round(totals["costPerRunUsd"] + (cost - before["costPerRunUsd"]) / peers, 4)
+            if not math.isfinite(totals["score"]):
+                raise EvalError("Invalid pooled baseline set mean.")
+            cost_changes.setdefault(before["set"], []).append((before["costPerRunUsd"], cost, peers))
             totals["runs"] += len(runs)
         cases[name] = {**before, "score": round(score, 3), "costPerRunUsd": round(cost, 4), "runs": count}
         lines.append(f"{name} {before['score']} over {before['runs']} -> {round(score, 3)} over {count}")
+    for group, changes in cost_changes.items():
+        totals = sets[group]
+        if valid_number(totals["costPerRunUsd"]):
+            continue
+        # Repeated rounding can make valid small decreases negative. Preserve
+        # the historical calculation when valid; otherwise start from the
+        # original recorded aggregate, apply all unrounded changes, then round
+        # once. Do not estimate missing precision or clamp an invalid total.
+        try:
+            adjusted = Fraction(accepted["sets"][group]["costPerRunUsd"]) + sum(
+                (Fraction(cost) - Fraction(previous)) / peers for previous, cost, peers in changes)
+            adjusted = round(float(adjusted), 4)
+        except (OverflowError, ValueError) as error:
+            raise EvalError("Invalid pooled baseline set mean.") from error
+        if not valid_number(adjusted):
+            raise EvalError("Invalid pooled baseline set mean.")
+        totals["costPerRunUsd"] = adjusted
     return {**accepted, "sets": sets, "cases": cases}, lines
 
 
@@ -1000,7 +1052,7 @@ def gate(args, root):
         print(f"INVALID: --result {args.result!r} is not a result file; pass the path `run` printed after Result:.")
         return 2
     try:
-        result = json.loads(result_path.read_text(encoding="utf-8-sig"))
+        result = json.loads(result_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
         if not isinstance(result, dict):
             raise EvalError("The result must be a JSON object.")
         if result.get("partial", False) is not False:
@@ -1020,8 +1072,9 @@ def gate(args, root):
         if host != "claude" and accepted_path.resolve() == (Path(root) / LIVE / "accepted.json").resolve():
             raise EvalError(f"a {host} result is never compared with or accepted into the claude baseline "
                             f"{accepted_path}; drop --accepted to use accepted-{host}.json.")
-        accepted = json.loads(accepted_path.read_text(encoding="utf-8-sig")) if accepted_path.is_file() else None
-        if accepted is not None:
+        accepted = None
+        if accepted_path.is_file():
+            accepted = json.loads(accepted_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_report_object)
             validate_baseline(accepted)
         if accepted and host_of(accepted) != host:
             raise EvalError(f"the result was measured on {host} and the baseline {accepted_path} on "
@@ -1089,7 +1142,7 @@ def gate(args, root):
             if accepted and not fresh else ({}, [], {}, {}))
         pending = (native_short_drops(means, compare, comparable, args.case_drop, args.case_min_runs)
                    if native and accepted and not fresh else {})
-    except (OSError, ValueError, OverflowError, EvalError) as error:
+    except (OSError, ValueError, OverflowError, RecursionError, EvalError) as error:
         print(f"INVALID: {error}")
         return 2
 

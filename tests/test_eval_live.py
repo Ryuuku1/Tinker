@@ -1110,6 +1110,53 @@ class GateTests(TempCase):
         self.assertEqual(record["result"], "result2.json")
         self.assertIn("commit", record)
 
+    def test_gate_refuses_ambiguous_retained_json_fields(self):
+        self.assertEqual(self.gate(self.result(), "--accept")[0], 0)
+        baseline = self.accepted.read_bytes()
+        path = self.result()
+        original = path.read_text(encoding="utf-8")
+        ambiguous = original.replace('"costUsd": 0.2', '"costUsd": 0.19, "costUsd": 0.2', 1)
+        self.assertNotEqual(ambiguous, original)
+        path.write_text(ambiguous, encoding="utf-8")
+        for options in ((), ("--accept",)):
+            with self.subTest(kind="result", options=options):
+                code, out = self.gate(path, *options)
+                self.assertEqual(code, 2, out)
+                self.assertIn("duplicate JSON key", out)
+                self.assertEqual(self.accepted.read_bytes(), baseline)
+
+        path.write_text(original, encoding="utf-8")
+        ambiguous_base = baseline.replace(b'"costPerRunUsd": 0.2', b'"costPerRunUsd": 0.19, "costPerRunUsd": 0.2', 1)
+        self.assertNotEqual(ambiguous_base, baseline)
+        for options in ((), ("--accept",)):
+            with self.subTest(kind="baseline", options=options):
+                self.accepted.write_bytes(ambiguous_base)
+                code, out = self.gate(path, *options)
+                self.assertEqual(code, 2, out)
+                self.assertIn("duplicate JSON key", out)
+                self.assertEqual(self.accepted.read_bytes(), ambiguous_base)
+        self.accepted.write_bytes(ambiguous_base)
+        self.assertEqual(eval_live.read_accepted(mock.Mock(accepted=str(self.accepted)), self.tmp), {})
+
+    def test_present_nonobject_baseline_is_invalid_and_not_overwritten(self):
+        path = self.result()
+        for options in ((), ("--accept",)):
+            with self.subTest(options=options):
+                self.accepted.write_text("null", encoding="utf-8")
+                code, out = self.gate(path, *options)
+                self.assertEqual(code, 2, out)
+                self.assertIn("accepted baseline must be a JSON object", out)
+                self.assertEqual(self.accepted.read_text(encoding="utf-8"), "null")
+        self.accepted.write_text("null", encoding="utf-8")
+        self.assertEqual(eval_live.read_accepted(mock.Mock(accepted=str(self.accepted)), self.tmp), {})
+
+    def test_gate_handles_decoder_recursion_failure_as_invalid(self):
+        path = self.result()
+        with mock.patch.object(eval_live.json, "loads", side_effect=RecursionError("decoder depth")):
+            code, out = self.gate(path)
+        self.assertEqual(code, 2, out)
+        self.assertIn("INVALID", out)
+
     def test_pass_and_regressions(self):
         self.gate(self.result(), "--accept")
         code, out = self.gate(self.result(score=0.99, cost=0.21))  # within the noise tolerances
@@ -1327,6 +1374,101 @@ class GateTests(TempCase):
         return write_gate_result(self.tmp, path, {"suite": {"modelOverride": "opus"}, "adaptive": True, **extra, "cases": [
             {"name": name, "arms": {"with": [{"score": s, "costUsd": 0.2, "turns": 5} for s in scores]}}
             for name, scores in cases.items()]})
+
+    def test_finite_large_cost_pooling_does_not_overflow_the_mean(self):
+        path = self.result(cost=1e308)
+        self.assertEqual(self.gate(path, "--accept")[0], 0)
+        baseline = json.loads(self.accepted.read_text(encoding="utf-8"))
+        topup = {"commit": baseline["commit"], "tree": baseline["tree"], "cases": {
+            "reg-case": [{"score": 1.0, "costUsd": 1e308, "turns": 5}],
+        }}
+        pooled, _ = eval_live.pooled_baseline(baseline, topup)
+        self.assertEqual(pooled["cases"]["reg-case"]["costPerRunUsd"], 1e308)
+        self.assertEqual(pooled["cases"]["reg-case"]["runs"], 3)
+        self.assertEqual(pooled["sets"]["regression"]["costPerRunUsd"], 1e308)
+        self.assertEqual(pooled["sets"]["regression"]["runs"], 3)
+        result = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**result, "baselineTopUp": topup}), encoding="utf-8")
+        code, out = self.gate(path)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(" | inf | ", out)
+        self.assertIn("1e+308", out)
+
+    def test_finite_mean_at_float_limit_stays_finite(self):
+        maximum = sys.float_info.max
+        for count in (3, 7):
+            self.assertEqual(eval_live.mean([maximum] * count), maximum)
+        self.assertEqual(eval_live.pooled_mean(maximum, 10 ** 400, [maximum]), maximum)
+        path = self.result(cost=maximum)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for case in doc["cases"]:
+            case["arms"]["with"].append({"score": 1.0, "costUsd": maximum, "turns": 5})
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        code, out = self.gate(path, "--accept")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(" | inf | ", out)
+        record = json.loads(self.accepted.read_text(encoding="utf-8"))
+        self.assertEqual(record["cases"]["reg-case"]["costPerRunUsd"], maximum)
+
+    def test_rounding_small_valid_pooled_set_costs_does_not_invalidate_gate(self):
+        for name in ("reg-two", "reg-three"):
+            write_case(self.tmp, name, ["review", "regression"])
+        names = ("reg-case", "reg-two", "reg-three", "held-case")
+        path = self.result(cost=0.0002, cases=names)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        for case in doc["cases"]:
+            case["arms"]["with"] = case["arms"]["with"][:1]
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(self.gate(path, "--accept")[0], 0)
+        recorded = self.accepted.read_bytes()
+        baseline = json.loads(recorded)
+        self.assertEqual(baseline["sets"]["regression"]["costPerRunUsd"], 0.0002)
+        topup = {"commit": baseline["commit"], "tree": baseline["tree"], "cases": {
+            name: [{"score": 1.0, "costUsd": 0.0, "turns": 5}] * 4 for name in names[:-1]
+        }}
+        pooled, _ = eval_live.pooled_baseline(baseline, topup)
+        self.assertEqual(pooled["sets"]["regression"], {"score": 1.0, "costPerRunUsd": 0.0, "runs": 15})
+        for name in names[:-1]:
+            self.assertEqual(pooled["cases"][name]["costPerRunUsd"], 0.0)
+            self.assertEqual(pooled["cases"][name]["runs"], 5)
+        path = self.result(cost=0.0, cases=names)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**doc, "baselineTopUp": topup}), encoding="utf-8")
+        code, out = self.gate(path)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.accepted.read_bytes(), recorded)
+
+    def test_pooling_preserves_valid_iterative_rounding_after_all_topups(self):
+        for previous, changes, runs in (
+                ((0.0002, 0.0002, 0.0002), ((0.0, 4), (0.0, 4)), 11),
+                ((0.0003, 0.0003, 0.0003, 0.0), ((0.0, 4), (0.0, 4), (0.0, 4), (0.0008, 1)), 17)):
+            with self.subTest(previous=previous, changes=changes):
+                cases = {f"case-{i}": {"set": "regression", "score": 1.0, "costPerRunUsd": cost, "runs": 1}
+                         for i, cost in enumerate(previous)}
+                baseline = {"tree": "synthetic", "cases": cases, "sets": eval_live.summarize_means(cases)}
+                topup = {"tree": baseline["tree"], "cases": {
+                    f"case-{i}": [{"score": 1.0, "costUsd": cost, "turns": 5}] * count
+                    for i, (cost, count) in enumerate(changes)
+                }}
+                # The second set goes temporarily negative but recovers after
+                # the final top-up. Both final historical means are valid 0.0;
+                # rounding only once would instead yield 0.0001.
+                pooled, _ = eval_live.pooled_baseline(baseline, topup)
+                self.assertEqual(pooled["sets"]["regression"], {"score": 1.0, "costPerRunUsd": 0.0, "runs": runs})
+
+    def test_invalid_pooled_set_cost_is_not_manufactured(self):
+        self.assertEqual(self.gate(self.result(cost=1.0), "--accept")[0], 0)
+        baseline = json.loads(self.accepted.read_text(encoding="utf-8"))
+        for aggregate, previous, extra in ((1.7e308, 0.0, 1e308), (0.0, 1.0, 0.0)):
+            with self.subTest(aggregate=aggregate):
+                old = json.loads(json.dumps(baseline))
+                old["sets"]["regression"]["costPerRunUsd"] = aggregate
+                old["cases"]["reg-case"]["costPerRunUsd"] = previous
+                topup = {"commit": old["commit"], "tree": old["tree"], "cases": {
+                    "reg-case": [{"score": 1.0, "costUsd": extra, "turns": 5}],
+                }}
+                with self.assertRaisesRegex(eval_live.EvalError, "Invalid pooled baseline set mean"):
+                    eval_live.pooled_baseline(old, topup)
 
     def test_gate_pools_baseline_runs_measured_again_at_its_commit(self):
         self.gate(self.adaptive_doc({"reg-case": [1.0], "held-case": [1.0]}), "--accept")
