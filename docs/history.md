@@ -17,6 +17,12 @@ refused. The cost: one mistaken approval now lets an agent start the installer. 
 hook does not check what the checkout's `update.py` contains, so an agent that edited
 it first would have its edit run on approval.
 
+The update was also missed when another command ran it: `echo "$(python
+<Tinker>/scripts/update.py)"` passed without a prompt. Substitutions, subshells,
+`eval`, pipes into Python and launchers such as `timeout` or `Start-Process` are now
+refused too, while text that only mentions the update still passes. A path that code
+computes (`runpy`, `python "$(...)"`) stays out of reach of a guard that reads text.
+
 ## 2026-12-29: audit evaluation integrity, cleanup and evidence
 
 A round of independent investigations reproduced failures that ordinary green

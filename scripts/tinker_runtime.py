@@ -640,6 +640,8 @@ PY_RUNNERS = {"python", "python3", "py", "pythonw"}
 SCRIPT_RX = _rx(r"\btinker_runtime(?:\.py)?\b")
 INSTALLER_RX = _rx(r"\binstall_apps(?:\.py)?\b")
 UPDATE_READ_ONLY = {"--check", "--dry-run"}  # whole words only: a quoted value or an abbreviation is not one
+PY_RUNNER_RX = re.compile(r"(?:python|pypy)[\d.]*|pyw?|pythonw")  # python3.11 too, wherever it stands in a command
+HEREDOC_RX = re.compile(r"<<-?[ \t]*(['\"\\]?)([\w.-]+)[^\n]*\n")
 UPDATE_REASON = ("runs the Tinker update, which runs the installer, in a form nobody can approve here (only the plain "
                  "command `python <Tinker>/scripts/update.py`, alone in its call, asks the user)")
 PLUGIN_CLI_RX = _rx(r"\b(?:claude|codex)(?:\.exe|\.cmd)?\b.*\bplugins?\b.*\b(?:disable|uninstall|remove|rm)\b.*tinker")
@@ -793,7 +795,12 @@ def classify_command(command, shell, base, unattended=False, depth=0):
         labels.add("command.unparsed")
         if name_rx.search(command) or SCRIPT_RX.search(command) or INSTALLER_RX.search(command):
             tamper.append("tinker state or scripts named in an unparsable command")
+        words = [w for w in re.split(r"[\s'\"`(){}<>|&;]+", command) if w]
+        if any(PY_RUNNER_RX.fullmatch(base_name(w)) for w in words) and _names_own_update(words, base, shell):
+            tamper.append(UPDATE_REASON)
         return labels, tamper
+    if _hides_update(command, segments, base, shell, unattended, depth):
+        tamper.append(UPDATE_REASON)
     previous = None
     for seg in segments:
         words = seg["words"]
@@ -829,9 +836,149 @@ def _runs_own_update(verb, words, base, shell):
     """Whether the command runs this installation's scripts/update.py, which pulls Tinker and runs its installer."""
     if verb not in PY_RUNNERS and verb != "update.py" or not any(base_name(word) == "update.py" for word in words):
         return False
+    return _names_own_update(words, base, shell)
+
+
+def _names_own_update(words, base, shell):
+    """Whether a word is the path of this installation's scripts/update.py."""
+    if not any(base_name(word) == "update.py" for word in words):
+        return False
     root = package_root()
     script = normalize(str(Path(root) / "scripts" / "update.py"), base, shell) if root else None
     return bool(script) and any(normalize(word, base, shell) == script for word in words)
+
+
+def _hides_update(command, segments, base, shell, unattended, depth):
+    """Whether the update runs somewhere other than as a segment's own command: behind another program
+    (timeout 60 python ..., Start-Process python ...), through a pipe into Python, or inside $( ), ( ), backticks,
+    <( ) or eval. Text that only mentions it (echo, grep, a commit message, a quoted heredoc) is not a run."""
+    if "update" not in command.lower():
+        return False
+    bases, nested, piped = [base], [], False
+    for seg in segments:
+        words = [w for w in (word.strip("(){}@$`'\",;") for word in seg["words"]) if w]
+        index = verb_index(words)
+        verb = base_name(words[index]) if index is not None else ""
+        args = words[index + 1:] if index is not None else []
+        if verb in CD_VERBS:
+            target = cd_target(args)
+            base = (normalize(target, base, shell) if target else None) or base
+            bases.append(base)
+        if verb == "eval":
+            nested.append(" ".join(seg["words"][seg["words"].index("eval") + 1:] if "eval" in seg["words"] else args))
+        if verb in ("start-process", "saps", "start"):  # -ArgumentList "script.py --option" is one word
+            words = " ".join(words).replace(",", " ").split()
+        named = _names_own_update(words, base, shell)
+        reads = verb in READ_ONLY and not FIND_ACTIONS.intersection(args)
+        if not reads and not UPDATE_READ_ONLY.intersection(words) and _python_runs_update(words, base, shell):
+            return True
+        # cat update.py | python, echo update.py | xargs python
+        if piped and not reads and seg["op"] == "|" and PY_RUNNER_RX.fullmatch(base_name(words[-1] if words else "")):
+            return True
+        piped = named or piped and seg["op"] == "|"
+    nested += _nested_commands(command, shell)
+    if depth >= 4:  # nested deeper than anyone writes by hand: refuse what is left if it names the update
+        return any(re.search(r"\bupdate\b", body) for body in nested)
+    return any(UPDATE_REASON in classify_command(body, shell, at, unattended, depth + 1)[1]
+               for body in nested if "update" in body.lower() for at in dict.fromkeys(bases))
+
+
+def _python_runs_update(words, base, shell):
+    """Whether a Python (or `uv run`) anywhere in the words gets this installation's update as its program."""
+    for i, word in enumerate(words):
+        name = base_name(word)
+        if not PY_RUNNER_RX.fullmatch(name) and not (name == "run" and i and base_name(words[i - 1]) == "uv"):
+            continue
+        rest = iter(words[i + 1:])
+        for arg in rest:
+            if arg == "-m":
+                module = next(rest, "")
+                if re.fullmatch(r"(?:scripts\.)?update", module):
+                    return _names_own_update([module.replace(".", "/") + ".py"], base, shell)
+                break
+            if arg in ("-X", "-W"):
+                next(rest, None)
+            elif arg.lower() not in ("-argumentlist", "-args") and not arg.startswith("-"):
+                if _names_own_update([arg], base, shell):
+                    return True
+                break
+    return False
+
+
+def _nested_commands(text, shell, quoted=False):
+    """The outermost commands inside ( ), $( ), <( ), >( ) and backticks. Single quotes and quoted heredocs are
+    literal; double quotes and unquoted heredocs still run $( ) and backticks. An unclosed one runs to the end."""
+    found, i, n = [], 0, len(text)
+    esc = {"pwsh": "`", "cmd": "^"}.get(shell, "\\")
+    if shell == "pwsh":
+        text = text.translate(PWSH_QUOTES)
+
+    def literal(i):
+        """The index after the comment, single-quoted text or literal here-string at i (outside double quotes), else i."""
+        if shell == "cmd":
+            return i
+        if text[i] == "#" and (not i or text[i - 1] in " \t\r\n;&|("):
+            end = text.find("\n", i)
+        elif shell == "pwsh" and re.match(r"@'\r?\n", text[i:i + 3]):
+            end = text.find("\n'@", i) + 2 if "\n'@" in text[i:] else -1
+        elif text[i] == "'":
+            end = text.find("'", i + 1)
+        else:
+            return i
+        return n if end < 0 else end + (text[i] != "#")
+
+    def skip(i, close):
+        """The index of the closing character of a nested command that starts at i."""
+        double = False
+        while i < n:
+            c = text[i]
+            if c == esc and not (close == "`" == c):
+                i += 2
+                continue
+            if c == close and not double:
+                return i
+            if not double and literal(i) > i:
+                i = literal(i)
+                continue
+            if c == '"':
+                double = not double
+            elif c == "(" and (not double or text[i - 1] == "$"):
+                i = skip(i + 1, ")")
+            elif c == "<" and not double and heredoc(i):
+                i = heredoc(i)[2]
+                continue
+            i += 1
+        return n
+
+    def heredoc(i):
+        """(its delimiter is quoted, its body, the index after it) of a closed heredoc at i, else None (1<<2)."""
+        start = HEREDOC_RX.match(text, i) if shell == "posix" else None
+        end = start and re.compile(r"^[ \t]*" + re.escape(start[2]) + r"[ \t]*\r?$", re.M).search(text, start.end())
+        return (bool(start[1]), text[start.end():end.start()], end.end()) if end else None
+
+    double = quoted
+    while i < n:
+        c = text[i]
+        if c == esc:
+            i += 2
+            continue
+        if not double and literal(i) > i:
+            i = literal(i)
+            continue
+        if c == '"' and not quoted:
+            double = not double
+        elif c == "`" and shell == "posix" or c == "(" and (not double or i and text[i - 1] == "$"):
+            end = skip(i + 1, "`" if c == "`" else ")")
+            found.append(text[i + 1:end])
+            i = end
+        elif c == "<" and not double and heredoc(i):
+            plain, body, after = heredoc(i)
+            line = text[i + 2:text.index("\n", i)]
+            found += _nested_commands(line, shell) + ([] if plain else _nested_commands(body, shell, True))
+            i = after
+            continue
+        i += 1
+    return found
 
 
 def substitutes(seg, shell):

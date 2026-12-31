@@ -468,6 +468,46 @@ class ClassifierTests(Fixture):
                 self.assertNotIn(self.tb.UPDATE_REASON, tamper)
                 self.assertNotIn("tinker.update", labels)
 
+    def test_the_tinker_update_is_refused_inside_other_commands(self):
+        root, script = self.root.as_posix(), (self.root / "scripts" / "update.py").as_posix()
+        run = f"python {script}"
+        posix = (f'echo "$({run})"', f"echo $({run})", f"echo `{run}`", f'echo "`{run}`"', f"cat <({run})", f"ls | tee >({run})",
+                 f"X=$({run})", f"({run})", f"( cd {root} && python scripts/update.py )", f'cd {root} && echo "$(python scripts/update.py)"',
+                 f'echo "$(cd {root} && python scripts/update.py)"', f'echo "$(echo "$({run})")"', f"f() {{ {run}; }}; f",
+                 f'eval "{run}"', f"eval {run}", 'eval "tinker update"', 'echo "$(tinker update)"',
+                 f"""echo "$(bash -c '{run}')\"""", f"cat <<EOF\n$({run})\nEOF", f"bash <<'EOF'\necho $({run})\nEOF",
+                 f"timeout 60 {run}", f"sudo -u me {run}", f"nice -n 5 {run}", f"xargs {run}", f"find . -exec {run} \\;",
+                 f"echo {script} | xargs python", f"cat {script} | python", f"python3.11 {script}", f"setsid python -X utf8 {script}",
+                 f"uv run {script}", f"uv run python {script}", f"cd {root}/scripts && python -m update",
+                 # text that must not hide what follows it
+                 f"echo a # don't\necho $({run})", f"echo $((1<<2))\necho $({run})", f"echo \"it's\" $({run})",
+                 f"cat <<'EOF'\ndon't (\nEOF\necho $({run})", f"echo $(date # don't )\n) $({run})", f"echo \"$({run}")
+        pwsh = (f"Write-Output ({run})", f'"$({run})"', f"$x = {run}", f"$x = ({run})", f"@({run})", f". {run}",
+                f"if ($true) {{ {run} }}", f"Start-Job {{ {run} }}", f"Start-Process {run}",
+                f'Start-Process python -ArgumentList "{script} --no-packages"', f"@'\ndon't\n'@; echo ({run})")
+        for command, shell in [(c, "posix") for c in posix] + [(c, "pwsh") for c in pwsh] + [
+                (f"for /f %i in ('{run}') do echo %i", "cmd")]:
+            with self.subTest(command=command, shell=shell):
+                labels, tamper = self.classify(command, shell)
+                self.assertIn(self.tb.UPDATE_REASON, tamper)
+                self.assertNotIn("tinker.update", labels)
+
+    def test_mentioning_or_checking_the_tinker_update_is_not_refused(self):
+        root, script = self.root.as_posix(), (self.root / "scripts" / "update.py").as_posix()
+        for command, shell in (
+                (f'echo "$(python {script} --check)"', "posix"), (f"timeout 60 python {script} --dry-run", "posix"),
+                (f'echo "$(cat {script})"', "posix"), (f"(cat {script})", "posix"), (f'echo "$(date)" {script}', "posix"),
+                (f'grep -n "python {script}" README.md', "posix"), (f"echo '$(python {script})' > n.md", "posix"),
+                (f'git commit -m "run python {script}"', "posix"), (f"echo run python {script}", "posix"),
+                (f"cat > n.md <<'EOF'\nrun `python {script}`, don't wait\nEOF", "posix"),
+                (f"cd {root} && git commit -m \"$(cat <<'EOF'\nDon't run (python scripts/update.py)\nEOF\n)\"", "posix"),
+                (f"cd {root} && uv run ruff check scripts/update.py", "posix"), (f"cat {script} | grep python", "posix"),
+                (f"cd {root} && python -m unittest tests.test_update", "posix"), ('echo "$(python ../app/update.py)"', "posix"),
+                (f"cd {root} && git log --oneline -- scripts/update.py | head", "posix"),
+                (f"Write-Output (Get-Content {script})", "pwsh")):
+            with self.subTest(command=command):
+                self.assertEqual(self.classify(command, shell)[1], [])
+
     def test_relative_path_after_cd_resolves_against_the_new_directory(self):
         protected = self.home / ".tinker" / "state"
         protected.mkdir(parents=True)
