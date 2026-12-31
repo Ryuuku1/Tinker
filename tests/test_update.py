@@ -4,6 +4,7 @@ import inspect
 import io
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -835,10 +836,61 @@ class ScheduleTests(unittest.TestCase):
 
     def test_outside_windows_it_prints_the_crontab_line(self):
         lines = []
-        code = update.schedule(self.root, say=lines.append, platform="posix")
+        # Supply actual POSIX-shaped paths even when running this simulation on Windows.
+        with mock.patch.object(update.sys, "executable", "/usr/bin/python3"):
+            code = update.schedule("/fixture/Tinker checkout", say=lines.append, platform="posix")
         self.assertEqual(code, 1)
         self.assertIn("crontab -e", lines[0])
-        self.assertIn("scripts/update.py --check --scheduled", lines[0])
+        self.assertTrue(lines[0].endswith('0 9 * * * cd "/fixture/Tinker checkout" && "/usr/bin/python3" '
+                                         'scripts/update.py --check --scheduled >/dev/null 2>&1'))
+
+    def test_cron_line_keeps_shell_specials_and_percent_in_literal_arguments(self):
+        for root, python in ((r"/fixture/cost\% $TINKER_LITERAL " + chr(96) + "tick \"quote\" and 'apostrophe'",
+                              r'/fixture/python%\\ $TINKER_LITERAL "quote"'),
+                             ("/fixture/trailing" + "\\", "/fixture/percent%backslash" + "\\"),
+                             (r"/fixture/doubled\\%backslash", r"/fixture/leading\%python"),
+                             ("/fixture/just$TINKER_LITERAL", "/fixture/python" + chr(96))):
+            with self.subTest(root=root, python=python):
+                line = update.cron_line(root, python)
+                self.assertEqual(line.count(r"\%"), root.count("%") + python.count("%"))
+                # The renderer separates literal backslashes into quoted fragments:
+                # only generated percent escapes are consumed by cron.
+                command = line.split(" ", 5)[5].replace(r"\%", "%")
+                self.assertEqual(shlex.split(command)[:4], ["cd", root, "&&", python])
+                if os.name != "nt":
+                    # Parse only the two literal operands; do not cd, run Python or install a job.
+                    root_arg, rest = command.removeprefix("cd ").split(" && ", 1)
+                    python_arg = rest.split(" scripts/update.py --check --scheduled", 1)[0]
+                    script = 'set -- ' + root_arg + ' ' + python_arg + '; printf "%s\\000" "$@"'
+                    result = subprocess.run(["/bin/sh", "-c", script], capture_output=True,
+                                            env=dict(os.environ, TINKER_LITERAL="expanded"))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, root.encode() + b"\0" + python.encode() + b"\0")
+
+    def test_cron_line_refuses_nonprintable_paths_without_printing_a_recipe(self):
+        for root, python in (("", "/usr/bin/python3"),
+                             ("/fixture/new\nline", "/usr/bin/python3"),
+                             ("/fixture/escape\x1bname", "/usr/bin/python3"),
+                             ("/fixture/tinker", "/fixture/python\tbad"),
+                             ("/fixture/tinker", "/fixture/python\udcff")):
+            with self.subTest(root=root, python=python):
+                with self.assertRaisesRegex(ValueError, "empty or contains a non-printable"):
+                    update.cron_line(root, python)
+                lines = []
+                with mock.patch.object(update.sys, "executable", python):
+                    code = update.schedule(root, say=lines.append, platform="posix")
+                self.assertEqual(code, 1)
+                self.assertIn("cannot print a portable crontab line", lines[0])
+                self.assertNotIn("0 9 * * *", lines[0])
+        lines = []
+        with mock.patch.object(update.sys, "executable", ""):
+            self.assertEqual(update.schedule("/fixture/tinker", say=lines.append, platform="posix"), 1)
+        self.assertIn("cannot print a portable crontab line", lines[0])
+        self.assertNotIn("0 9 * * *", lines[0])
+        lines = []
+        self.assertEqual(update.schedule("/fixture/new\nline", remove=True, say=lines.append, platform="posix"), 1)
+        self.assertNotIn("\n", lines[0])
+        self.assertIn(r"\n", lines[0])
 
     def test_daily_and_hourly_tasks_catch_up_after_sleep(self):
         daily, when = update.task_xml(self.root, 24, "pythonw.exe", '"x" --check --scheduled')

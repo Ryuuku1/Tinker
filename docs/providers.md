@@ -288,7 +288,22 @@ Uninstall removes an app's files once its CLI or its own settings show the plugi
 gone; the bundle stays while Claude or Codex still registers it. It never deletes
 the runtime script: open chats keep running it, and a missing script makes Python
 exit 2, which Claude and Codex treat as a block. `apps.json` stays as the runtime's
-ownership record. Restart the apps, then delete `~/.tinker` yourself if unwanted.
+ownership record. Keep the instance's home and runtime while any of its apps remain
+registered. Only once all of that instance's apps are confirmed removed and their
+open chats are restarted, review retained files and optionally delete the exact
+home printed by the installer (`~/.tinker` for the default, `~/.tinker-<name>` for a
+named instance), never another installation's home.
+
+A successful full uninstall (`--app all`, the default, without `--dry-run` or
+`--skip-app-cli`) attempts to remove the checkout's daily check only when the
+installer finds no other readable matching installation record from that checkout.
+A single-app uninstall does not. On Windows check the task-removal result
+separately. On macOS and Linux remove the matching crontab line manually if you
+no longer want the check; `python scripts/update.py --unschedule` prints
+instructions without editing the crontab. Missing or unreadable records do not
+prove no other installation exists: verify what you still use and keep a shared
+check unless you intend to disable it for that checkout.
+
 Scheduled runs start with a marker that makes them unattended. The front door builds
 schedule plans and the host's own scheduler runs them; Antigravity scheduling is
 manual and unverified.

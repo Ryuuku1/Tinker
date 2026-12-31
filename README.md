@@ -285,12 +285,16 @@ pins still apply, and Impeccable fetches its current bundle. Graphify, other glo
 packages and host applications stay untouched.
 Use `--dry-run` to preview. A package failure returns a nonzero exit and is recorded.
 
-The installer also schedules `update.py --check` once a day at 09:00, caught up after
-sleep or shutdown: a `git fetch` with no agent and no tokens, so a new chat says when
-Tinker is behind. That uses Windows Task Scheduler (`--update-check-hours 1-23` checks
-more often, `0` removes it); on macOS and Linux the installer prints the crontab line
-to add instead. `python scripts/update.py --schedule` and `--unschedule` manage it
-directly and never touch a task that runs another checkout's script.
+The daily `update.py --check` is a `git fetch` with no agent and no tokens, so a new
+chat says when Tinker is behind. On Windows the installer schedules it at 09:00
+through Task Scheduler, which can catch up missed runs when logged in after sleep
+or restart (`--update-check-hours 1-23` checks more often, `0` removes it).
+`python scripts/update.py --schedule` and `--unschedule` manage the Windows task
+and leave another checkout's script alone. On macOS and Linux these commands
+print manual crontab setup or removal instructions and return a nonzero exit;
+they do not edit the crontab or provide catch-up. Check the scheduling message
+separately: successful app installation or uninstallation does not prove that
+the daily check was created or removed.
 
 `/tinker status` shows any app still running an older copy. Your local state under
 `.tinker/` (notes, checkpoints, retros, graphs, eval results) is git-ignored and

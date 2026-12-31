@@ -18,7 +18,8 @@ says what it would do. Every run except --dry-run records its result in this che
 status and the session-start note read. --schedule registers a Windows Task Scheduler task that runs --check daily at
 09:00 (every N hours with --every-hours), as you and only while you are logged on, catching up after sleep: no agent,
 no tokens. --unschedule removes it. Neither touches a task that runs another checkout's script. On macOS and Linux they
-print the crontab line to add instead. Standard library only.
+print manual crontab setup or removal instructions instead. Setup examples use POSIX sh and Cronie/macOS cron
+escaping; an empty or non-printable checkout/interpreter path cannot be rendered automatically. Standard library only.
 """
 import argparse
 import datetime
@@ -27,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -532,21 +534,45 @@ def existing_task(name, root):
                for actual, wanted in zip(observed, expected))
 
 
+def cron_operand(path):
+    """A literal POSIX shell argument embedded in cron's command field."""
+    value = str(path)
+    if not value or not value.isprintable():
+        raise ValueError("checkout or interpreter path is empty or contains a non-printable character")
+    # Keep ordinary examples unchanged. Separate literal percent and backslash
+    # into quoted fragments: cron strips the percent's escape before the shell,
+    # and a closing quote prevents a literal backslash absorbing the next escape.
+    # This avoids Cronie/Apple cron's different handling of escaped backslashes.
+    if not any(c in value for c in '$`"\\%'):
+        return f'"{value}"'
+    return "".join(r"'\%'" if part == "%" else "'\\'" if part == "\\" else shlex.quote(part)
+                   for part in re.split(r"([%\\])", value))
+
+
 def cron_line(root, python=None):
     python = python or sys.executable
-    return f"0 9 * * * cd \"{root}\" && \"{python}\" scripts/update.py --check --scheduled >/dev/null 2>&1"
+    return (f"0 9 * * * cd {cron_operand(root)} && {cron_operand(python)} "
+            "scripts/update.py --check --scheduled >/dev/null 2>&1")
 
 
 def schedule(root, every_hours=24, remove=False, dry_run=False, name=None, say=print, platform=None):
     """Register, replace or remove this checkout's daily check; returns the exit code."""
-    name = name or task_name(root)
     if (platform or os.name) != "nt":
         if remove:
-            say(f"update check: remove the crontab line that runs {Path(root) / 'scripts' / 'update.py'} (crontab -e)")
+            script = str(Path(root) / "scripts" / "update.py")
+            shown = script if script.isprintable() else repr(script)
+            say(f"update check: remove the crontab line that runs {shown} (crontab -e)")
         else:
-            say(f"update check: not scheduled (Task Scheduler is Windows only); to check daily, add with crontab -e: "
-                f"{cron_line(root)}")
+            try:
+                line = cron_line(root)
+            except ValueError as error:
+                say(f"update check: not scheduled; cannot print a portable crontab line: {error}. "
+                    "Configure this checkout manually (crontab -e).")
+                return 1
+            say(f"update check: not scheduled (Task Scheduler is Windows only); to check daily, add with "
+                f"crontab -e (POSIX sh): {line}")
         return 1
+    name = name or task_name(root)
     ours = existing_task(name, root)
     if ours is False:
         say(f"update check: task {name} exists and runs another checkout's script; left alone")
