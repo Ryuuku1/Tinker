@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -98,6 +99,68 @@ def teach(args, instance):
     return 0
 
 
+STATUS_FRAMES = ("[o_o]- ", "[o_o]--", "[o_o]=>", "[o_o]-*", "[o_o]--", "[o_o]- ")
+STATUS_FRAME_SECONDS = 0.15
+
+
+def status_animation_allowed():
+    """Only an explicitly requested, human terminal can show motion."""
+    if ("NO_COLOR" in os.environ or os.environ.get("CI")
+            or os.environ.get("TINKER_NO_ANIMATION")
+            or os.environ.get("TERM", "").lower() == "dumb"):
+        return False
+    try:
+        return sys.stdout.isatty() and sys.stderr.isatty()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def recorded_presence_line(sessions):
+    # The hook records its last event, not continuous activity or task progress.
+    if not sessions:
+        return "Last recorded (not live): no recent chat records"
+    states = ("working", "waiting", "blocked", "ended")
+    counts = {state: sum(record.get("state") == state for record in sessions) for state in states}
+    unknown = len(sessions) - sum(counts.values())
+    stamp = time.strftime("%m-%d %H:%M", time.localtime(max(record["updated"] for record in sessions)))
+    label = ("Last recorded (not live): "
+             f"work={counts['working']} wait={counts['waiting']} block={counts['blocked']} end={counts['ended']}")
+    if unknown:
+        label += f" ?={unknown}"
+    return f"{label} @{stamp}"
+
+
+def animate_status(sessions):
+    """Finite, decorative ASCII frames on stderr using a single recorded snapshot."""
+    label = recorded_presence_line(sessions)
+    lines = [f"{frame} {label}" for frame in STATUS_FRAMES]
+    width = max(map(len, lines))
+    try:
+        # Drawing and clearing happen on stderr, not stdout. Ignore COLUMNS
+        # and fallback sizes: an unverified width can wrap the display.
+        if width >= os.get_terminal_size(sys.stderr.fileno()).columns:
+            return
+    except (AttributeError, OSError, TypeError, ValueError):
+        return
+    drawn = False
+    try:
+        for index, line in enumerate(lines):
+            if index:
+                time.sleep(STATUS_FRAME_SECONDS)
+            drawn = True
+            sys.stderr.write("\r" + line)
+            sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # the optional display cannot prevent the normal status report
+    finally:
+        if drawn:
+            try:
+                sys.stderr.write("\r" + " " * width + "\r")
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
     if not (sys.argv[1:] if argv is None else argv):
         argv = ["--help"]
@@ -119,6 +182,8 @@ def main(argv=None):
             return reload.main(words)
         sub = argparse.ArgumentParser(prog=f"tinker {cmd}", allow_abbrev=False)
         sub.add_argument("--instance")
+        if cmd == "status":
+            sub.add_argument("--animate", action="store_true", help="brief ASCII snapshot in a human terminal")
         if cmd == "teach":
             sub.add_argument("path", nargs="?", default=".")
             sub.add_argument("--save", action="store_true", help="remember the last lesson without its diff")
@@ -142,7 +207,16 @@ def main(argv=None):
         if runtime.foreign_home() or not update.same_path(runtime.package_root(), ROOT):
             raise ValueError("this installation belongs to another checkout, select --instance NAME")
         if cmd == "status":
-            print(runtime.status_text())
+            if args.animate and status_animation_allowed():
+                try:
+                    presence = runtime.status_presence()
+                    report = runtime.status_text(presence=presence)
+                    animate_status(presence[0])
+                except KeyboardInterrupt:
+                    return 130
+                print(report)
+            else:
+                print(runtime.status_text())
             return 0
         file = runtime.state_dir() / "routines.json"
         if not args.remove:

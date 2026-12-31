@@ -11,7 +11,9 @@ flags, untracked charter inputs and unverified populated submodules before a fas
 refuses ignored/untracked collisions. It never stashes, switches, resets or makes a merge commit.
 Then it re-runs the freshly pulled installer for each installation made from this checkout (a home ~/.tinker or
 ~/.tinker-NAME whose config.json names it as root) when the pull moved HEAD or an app there is stale, with the apps,
-interpreter and --instance it recorded. It runs the installer, so run it yourself, not through an agent.
+interpreter and --instance it recorded. It runs the installer, so prefer a trusted, user-controlled terminal.
+With installed hooks, the plain update alone may ask for explicit user confirmation in an attended chat;
+confirmation does not attest the source or interpreter. If either is unverified, verify both first, then update yourself.
 
 --check only fetches and records how far behind the checkout is: it pulls and installs nothing. --dry-run fetches and
 says what it would do. Every run except --dry-run records its result in this checkout's .tinker/update.json, which

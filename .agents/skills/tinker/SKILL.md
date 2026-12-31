@@ -33,9 +33,12 @@ set), the newest report under `<root>/.tinker/reports/`, and cost per workflow f
 
 ## `update`
 
-Report `python scripts/update.py --dry-run` from `<root>` (use `--check` for
-`update check` or `update --check`). The user applies it in a terminal with
-`python <root>/scripts/update.py` (`--no-packages` skips managed skills).
+Report `python scripts/update.py --dry-run` from `<root>` (`--check` for
+`update check` or `update --check`); give the terminal apply command.
+Only explicit apply requests in attended chats with hooks may ask for user
+approval of the plain update alone (optional `--no-packages`); await it there.
+If source or interpreter is unverified, defer to the user to verify both and
+apply in a trusted terminal ([safety](../../../policies/safety.md)).
 
 ## `reload [path ...]`
 

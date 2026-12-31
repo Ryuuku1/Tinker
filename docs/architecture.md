@@ -34,7 +34,7 @@ launcher.
 | `.claude/`, `.codex/`, `.agents/agents/` (`.gemini/agents/` is a hand-kept reviewer) | Generated native descriptors: discovery and requested tools; `.claude/settings.json` adds destructive-Git deny rules and the Playwright configuration | By each host |
 | `scripts/tinker_runtime.py` | In-app runtime: lifecycle hooks (in Claude also the trim of long test, build and lint output), the test-log filter, `status`, `schedule-plan` | By host hooks, once installed |
 | `scripts/install_apps.py` | Opt-in user-level installer and descriptor generator; `--instance <name>` installs beside another Tinker | By the user, in a terminal |
-| `scripts/update.py` | Self-update: fast-forwards the default branch when the checkout is on it, clean and without commits of its own, then re-runs the installer for each stale installation made from this checkout; `--check` only fetches and records how far behind it is | By the user in a terminal (the gate allows an agent only `--check` and `--dry-run`); `--check` daily by the installer's scheduled check |
+| `scripts/update.py` | Self-update: fast-forwards the default branch when the checkout is on it, clean and without commits of its own, then re-runs the installer for each stale installation made from this checkout; `--check` only fetches and records how far behind it is | By the user in a trusted terminal, or with explicit user approval of the standalone plain update in an attended chat with installed hooks; other mutating agent forms and unattended application denied. `--check` and `--dry-run` unchanged; `--check` daily by the installer's scheduled check |
 | `scripts/graphify_project.py` | Graph recommendations and clean-commit graphs | Advisory on eligible cross-area tasks; refresh on graph request or `Graph: auto` |
 | `scripts/filter_test_log.py` | Command line for the runtime's test-log filter: keeps failures and totals of a noisy log, states what it trimmed | By the Lead, on noisy output |
 | `scripts/reload.py` | Fetches, removes worktrees and branches proven merged, fast-forwards the default branch | By the user, or `/tinker reload` (ungated in attended chats; denied without `--dry-run` in unattended runs) |
@@ -132,6 +132,10 @@ approve only in the originating chat. A grant lasts 30 minutes and is consumed
 once through an exclusive claim file, because concurrent renames of one file can
 all succeed on Windows. Records without a fingerprint, from earlier runtimes,
 are expired.
+
+For updates, the grant binds the operation, not the integrity of the checkout's
+executable source or interpreter. If either is not independently trusted, do
+not approve in chat; verify both and apply the update in a trusted terminal.
 
 The gate classifies text and structured input; variables, encoded or generated
 commands can escape it, and any process an agent starts could forge state. It is a

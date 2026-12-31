@@ -25,8 +25,9 @@ cleanup ungated in attended chats): Claude Code asks (or uses a typed request id
 skip prompts and denials for judged calls in `bypassPermissions` and `auto` modes.
 Antigravity sends `allow` on normal judged calls so the user's permission preset
 (Turbo, Auto or Request Review) governs without `force_ask` overriding Turbo, using
-`force_ask` for unjudged calls (`payload.incomplete`) and unmarked schedules
-(`schedule.unmarked`), and `ask` if an explicit review mode is passed. Unjudged
+`force_ask` for unjudged calls (`payload.incomplete`), unmarked schedules
+(`schedule.unmarked`) and the plain update (`tinker.update`), and `ask` if an
+explicit review mode is passed. Unjudged
 calls, unmarked schedules and the plain `python <Tinker>/scripts/update.py`
 (`tinker.update`, alone in its call) never pass silently; any other tampering with
 Tinker's runtime, state, plugin or installer and unattended (`[tinker scheduled run]`)
@@ -35,6 +36,13 @@ and mode. It classifies
 command text, so it is a guard, not a sandbox; the
 [enforcement boundary](../docs/providers.md#what-is-enforced-where) lists which
 actions a hook enforces and which rest on these instructions alone.
+
+An update preview is not an application request. Applying in an attended chat
+requires explicit user confirmation of the plain update there; it may pull,
+reinstall configured apps and refresh managed packages unless skipped. The
+hook does not attest the executable source or interpreter. If trust is
+uncertain, do not seek approval: the user verifies both and applies the
+update themselves in a trusted terminal.
 
 Keep secrets in native credential stores/environment facilities; never save them
 in prompts, checked-in settings, knowledge, handoffs or fixture logs. Avoid reading

@@ -420,6 +420,53 @@ class RenderTests(InstallCase):
         with self.assertRaises(ValueError):
             install_apps.antigravity_hooks("/usr/bin/python3", Path("C:/Users/John Smith/.tinker/runtime/tinker_runtime.py"))
 
+    def test_native_hook_status_messages_are_presentation_only(self):
+        # No actual host invocation. Both default and named instances retain the
+        # exact event set, matcher, timeout, commands and arguments.
+        python = "/synthetic/python3"
+        runtime = Path("/synthetic/tinker_runtime.py")
+        shared = (
+            ("UserPromptSubmit", "prompt-submit", 10, None, "Tinker: Preparing task"),
+            ("Stop", "stop", 10, None, "Tinker: Recording turn status"),
+        )
+        for instance in ("", "personal"):
+            for host, builder, spec in (
+                ("claude", install_apps.claude_hooks, shared + (
+                    ("SessionStart", "session-start", 10, "startup|resume|clear|compact|fork",
+                     "Tinker: Calibrating workspace"),
+                    ("PreToolUse", "pre-tool", 10, install_apps.CLAUDE_MATCHER, "Tinker: Checking tool policy"),
+                    ("PostToolUse", "post-tool", 30, "Bash|PowerShell", "Tinker: Inspecting tool output"),
+                    ("SessionEnd", "session-end", 5, None, "Tinker: Closing workshop"),
+                )),
+                ("codex", install_apps.codex_hooks, shared + (
+                    ("SessionStart", "session-start", 10, "startup|resume|clear|compact",
+                     "Tinker: Calibrating workspace"),
+                    ("PreToolUse", "pre-tool", 10, install_apps.CODEX_MATCHER, "Tinker: Checking tool policy"),
+                    ("SessionEnd", "session-end", 3, None, "Tinker: Closing workshop"),
+                )),
+            ):
+                with self.subTest(host=host, instance=instance):
+                    expected = {}
+                    for native, event, timeout, matcher, message in spec:
+                        command = install_apps.hook_commands(python, runtime, event, host, instance)
+                        self.assertNotIn("statusMessage", command)
+                        entry = {"hooks": [dict(command, timeout=timeout, statusMessage=message)]}
+                        if matcher:
+                            entry["matcher"] = matcher
+                        expected[native] = [entry]
+                    self.assertEqual(builder(python, runtime, instance), {"hooks": expected})
+            with self.subTest(host="antigravity", instance=instance):
+                def handler(event):
+                    return dict(install_apps.hook_commands(python, runtime, event, "antigravity", instance),
+                                timeout=10)
+                folder = "tinker" + (f"-{instance}" if instance else "")
+                self.assertEqual(install_apps.antigravity_hooks(python, runtime, instance),
+                                 {folder: {"enabled": True,
+                                           "PreToolUse": [{"matcher": install_apps.ANTIGRAVITY_MATCHER,
+                                                           "hooks": [handler("pre-tool")]}],
+                                           "PreInvocation": [handler("session-start")],
+                                           "Stop": [handler("stop")]}})
+
     def test_reinstall_keeps_hook_commands_stable(self):
         with mock.patch.object(install_apps.time, "strftime", return_value="20260101000000"):
             self.install(skip_cli=True)

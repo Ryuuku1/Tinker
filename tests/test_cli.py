@@ -301,6 +301,156 @@ class TerminalTests(unittest.TestCase):
             self.assertNotIn("print(1)", saved[0].read_text())
 
 
+
+class StatusAnimationTests(unittest.TestCase):
+    class Terminal(io.StringIO):
+        def __init__(self, tty=True, broken=False, fd=2):
+            super().__init__()
+            self.tty, self.broken, self.fd = tty, broken, fd
+
+        def isatty(self):
+            return self.tty
+
+        def fileno(self):
+            return self.fd
+
+        def write(self, text):
+            if self.broken:
+                raise BrokenPipeError("display closed")
+            return super().write(text)
+
+    def invoke(self, animate=True, *, out_tty=True, err_tty=True, env=None, width=120,
+               interrupt=False, broken=False, records=None, stdout_width=120, size_error=None):
+        out, err = self.Terminal(out_tty, fd=1), self.Terminal(err_tty, broken)
+
+        def terminal_size(fd):
+            if fd == out.fileno():
+                return os.terminal_size((stdout_width, 24))
+            self.assertEqual(fd, err.fileno())
+            if size_error is not None:
+                raise size_error
+            return os.terminal_size((width, 24))
+        if records is None:
+            records = [
+                {"app": "claude", "state": "working", "updated": 1700000000, "cwd": "PRIVATE_CWD"},
+                {"app": "codex", "state": "blocked", "updated": 1700000001, "session": "PRIVATE_SESSION"},
+                {"app": "antigravity", "state": "waiting", "updated": 1700000002},
+                {"app": "claude", "state": "ended", "updated": 1700000003},
+                {"app": "codex", "updated": 1700000004},
+            ]
+        presence = (records, 0)
+        report = "Tinker status exactly\nLatest outcomes and checkpoints"
+        args = ["status", "--instance", ""] + (["--animate"] if animate else [])
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            stack.enter_context(mock.patch.dict(os.environ, env or {}, clear=True))
+            stack.enter_context(mock.patch.object(tinker.runtime, "set_instance"))
+            stack.enter_context(mock.patch.object(tinker.runtime, "foreign_home", return_value=False))
+            stack.enter_context(mock.patch.object(tinker.runtime, "package_root", return_value=tinker.ROOT))
+            stack.enter_context(mock.patch.object(tinker.update, "same_path", return_value=True))
+            snapshot = stack.enter_context(mock.patch.object(tinker.runtime, "status_presence", return_value=presence))
+            status = stack.enter_context(mock.patch.object(tinker.runtime, "status_text", return_value=report))
+            sleep = stack.enter_context(mock.patch.object(tinker.time, "sleep", side_effect=KeyboardInterrupt if interrupt else None))
+            stack.enter_context(mock.patch.object(tinker.os, "get_terminal_size", side_effect=terminal_size))
+            code = tinker.main(args)
+        return code, out.getvalue(), err.getvalue(), report, snapshot, status, sleep, presence
+
+    def test_default_and_nonterminal_status_keep_exact_report_without_motion(self):
+        for options in ({"animate": False}, {"out_tty": False}, {"err_tty": False},
+                        {"env": {"TERM": "dumb"}}, {"env": {"CI": "1"}},
+                        {"env": {"NO_COLOR": ""}}, {"env": {"TINKER_NO_ANIMATION": "1"}}):
+            with self.subTest(options=options):
+                code, out, err, report, snapshot, status, sleep, _ = self.invoke(**options)
+                self.assertEqual((code, out, err), (0, report + "\n", ""))
+                snapshot.assert_not_called()
+                status.assert_called_once_with()
+                sleep.assert_not_called()
+
+    def test_human_animation_uses_one_snapshot_only_and_keeps_stdout(self):
+        code, out, err, report, snapshot, status, sleep, presence = self.invoke()
+        self.assertEqual((code, out), (0, report + "\n"))
+        snapshot.assert_called_once_with()
+        status.assert_called_once_with(presence=presence)
+        label = "Last recorded (not live): work=1 wait=1 block=1 end=1 ?=1"
+        self.assertEqual(err.count(label), len(tinker.STATUS_FRAMES))
+        self.assertIn(tinker.time.strftime("%m-%d %H:%M", tinker.time.localtime(1700000004)), err)
+        self.assertNotIn("PRIVATE_", err)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("%", err)
+        self.assertEqual(sleep.call_args_list, [mock.call(tinker.STATUS_FRAME_SECONDS)] * (len(tinker.STATUS_FRAMES) - 1))
+        self.assertLessEqual(sleep.call_count * tinker.STATUS_FRAME_SECONDS, 1)
+        self.assertEqual(len([s for s in err.split("\r") if label in s]), len(tinker.STATUS_FRAMES))
+        self.assertTrue(err.endswith("\r" + " " * max(map(len, err.split("\r"))) + "\r"))
+
+    def test_no_recent_records_or_narrow_or_broken_terminal_are_honest(self):
+        code, out, err, report, _, _, _, _ = self.invoke(records=[])
+        self.assertEqual((code, out), (0, report + "\n"))
+        self.assertIn("Last recorded (not live): no recent chat records", err)
+        self.assertNotIn("work=", err)
+        for options in ({"width": 40}, {"broken": True}):
+            with self.subTest(options=options):
+                code, out, err, report, _, _, sleep, _ = self.invoke(**options)
+                self.assertEqual((code, out, err), (0, report + "\n", ""))
+                sleep.assert_not_called()
+
+    def test_width_comes_from_stderr_not_stdout_or_environment(self):
+        for options in ({"width": 40, "stdout_width": 140, "env": {"COLUMNS": "140"}},
+                        {"width": 0}, {"size_error": OSError("no terminal size")},
+                        {"size_error": ValueError("unavailable descriptor")}):
+            with self.subTest(options=options):
+                code, out, err, report, _, _, sleep, _ = self.invoke(**options)
+                self.assertEqual((code, out, err), (0, report + "\n", ""))
+                sleep.assert_not_called()
+        code, out, err, report, _, _, sleep, _ = self.invoke(
+            width=140, stdout_width=30, env={"COLUMNS": "30"})
+        self.assertEqual((code, out), (0, report + "\n"))
+        self.assertIn("Last recorded (not live)", err)
+        self.assertEqual(sleep.call_count, len(tinker.STATUS_FRAMES) - 1)
+
+    def test_interrupt_clears_the_line_and_does_not_claim_completion(self):
+        code, out, err, _, _, _, sleep, _ = self.invoke(interrupt=True)
+        self.assertEqual((code, out), (130, ""))
+        self.assertIn("Last recorded (not live)", err)
+        self.assertTrue(err.endswith("\r" + " " * max(map(len, err.split("\r"))) + "\r"))
+        self.assertNotIn("\x1b", err)
+        sleep.assert_called_once_with(tinker.STATUS_FRAME_SECONDS)
+
+    def test_status_presence_validates_records_without_writing_state(self):
+        runtime, now = tinker.runtime, 200000
+        with mock.patch.object(runtime, "state_dir", return_value=Path("fixture-home")):
+            table = {}
+
+            def record(host, session, state, age):
+                path = runtime.session_path(host, session)
+                data = {"app": host, "session": session, "created": 1, "updated": now - age}
+                if state is not None:
+                    data["state"] = state
+                table[path] = ("ok", data)
+                return path, data
+
+            record("claude", "recent-work", "working", 30)
+            record("codex", "recent-wait", "waiting", 60)
+            record("antigravity", "recent-end", "ended", 300)
+            record("codex", "not-reported", None, 120)
+            record("claude", "stale-work", "working", runtime.PRESENCE_TTL + 1)
+            record("codex", "old-ended", "ended", 3601)
+            record("claude", "future", "working", -1)
+            record("codex", "malformed", "not-a-state", 10)
+            path, data = record("antigravity", "misnamed", "blocked", 10)
+            table.pop(path)
+            table[path.with_name("wrong.json")] = ("ok", data)
+            table[path.with_name("unreadable.json")] = ("unreadable", None)
+            table[path.with_name("gone.json")] = ("missing", None)
+            with mock.patch.object(Path, "is_dir", return_value=True), mock.patch.object(Path, "glob", return_value=list(table)), \
+                    mock.patch.object(runtime, "read_state", side_effect=table.__getitem__), \
+                    mock.patch.object(runtime.time, "time", return_value=now), mock.patch.object(runtime, "write_json") as write:
+                sessions, malformed = runtime.status_presence()
+            self.assertEqual({r["session"] for r in sessions}, {"recent-work", "recent-wait", "recent-end", "not-reported"})
+            self.assertEqual(malformed, 4)
+            write.assert_not_called()
+
+
 class TeachViewTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

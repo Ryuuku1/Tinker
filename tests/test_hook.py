@@ -1021,6 +1021,37 @@ class LifecycleTests(Fixture):
         self.assertNotIn("do it", json.dumps(self.session("claude", "s1")))
         self.assertFalse((self.home / ".tinker" / "state" / "runs").exists())
 
+    def test_session_start_reopens_ended_presence(self):
+        for host in ("claude", "codex"):
+            for source in ("startup", "resume"):
+                with self.subTest(host=host, source=source):
+                    session = f"reopen-{source}"
+                    self.start(session=session, host=host)
+                    self.assertEqual(self.hook("session-end", host, {"session_id": session, "reason": "other"})[0], 0)
+                    ended = self.session(host, session)
+                    self.assertEqual(ended["state"], "ended")
+                    self.start(source, session=session, host=host)
+                    reopened = self.session(host, session)
+                    self.assertEqual(reopened["state"], "waiting")
+                    self.assertEqual(reopened["created"], ended["created"])
+                    self.assertEqual(reopened["context_injected"], ended["context_injected"])
+                    self.assertIn(f"- {host}/{session} waiting: session {source}", self.tb.status_text())
+
+    def test_session_start_preserves_other_presence_states(self):
+        sources = ("startup", "resume", "compact", "clear", "fork", "unrecognized", "")
+        for host in ("claude", "codex"):
+            for previous in ("working", "waiting", "blocked", "ended"):
+                for source in sources:
+                    if previous == "ended" and source in ("startup", "resume"):
+                        continue
+                    with self.subTest(host=host, previous=previous, source=source):
+                        session = f"preserve-{previous}-{source}"
+                        self.tb.save_session(host, session, {}, state=previous,
+                                             context_injected=True, cwd=str(self.repo))
+                        self.tb.event_session_start(host, {"session_id": session, "cwd": str(self.repo),
+                                                           "source": source}, mock.Mock())
+                        self.assertEqual(self.session(host, session)["state"], previous)
+
     def test_unattended_run_outcome_is_stored(self):
         self.hook("prompt-submit", "claude", {"session_id": "u", "cwd": str(self.repo), "prompt": MARKER + " reviewer: x"})
         self.hook("stop", "claude", {"session_id": "u", "cwd": str(self.repo), "last_assistant_message": "Found 2 issues."})

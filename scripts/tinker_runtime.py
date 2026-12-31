@@ -1924,8 +1924,12 @@ def event_session_start(host, payload, out):
         return out.context("PreInvocation", text)
     inject = not record.get("context_injected") or call["source"] in ("clear", "compact")
     text = render_session_context(host, call) if inject else ""
+    state = record.get("state") or "waiting"
+    # An explicitly reopened chat is present again, even before its next prompt.
+    if state == "ended" and call["source"] in ("startup", "resume"):
+        state = "waiting"
     save_session(host, call["session"], record, context_injected=not inject or bool(text),
-                 state=record.get("state") or "waiting", cwd=call["cwd"], last_action=f"session {call['source'] or 'start'}")
+                 state=state, cwd=call["cwd"], last_action=f"session {call['source'] or 'start'}")
     return out.context("SessionStart", text)
 
 
@@ -2179,17 +2183,8 @@ def maintenance_lines(root, now, runs):
     return lines
 
 
-def status_text():
-    cfg = config()
-    root = package_root(cfg)
-    now = time.time()
-    lines = [f"Tinker root: {root or 'not configured'}",
-             f"Installed: {cfg.get('version', 'no (project mode only)')}; home {state_dir()}", *install_lines(cfg, root),
-             *update_lines(root, now=now)]
-    if foreign_home():
-        lines.append(f"Note: {state_dir()} belongs to another Tinker installation; this checkout runs in project "
-                     "mode here, and the installer leaves that home alone. Install beside it with --instance <name>; "
-                     "then pass the same --instance to status.")
+def status_presence():
+    """The validated, last recorded chat presence. Reading it never updates a session."""
     sessions, bad_sessions = [], 0
     folder = state_dir() / "state" / "sessions"
     for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
@@ -2209,6 +2204,21 @@ def status_text():
         if record.get("state") == "ended" and age > 3600 or age > PRESENCE_TTL:
             continue
         sessions.append(record)
+    return sessions, bad_sessions
+
+
+def status_text(presence=None):
+    cfg = config()
+    root = package_root(cfg)
+    now = time.time()
+    lines = [f"Tinker root: {root or 'not configured'}",
+             f"Installed: {cfg.get('version', 'no (project mode only)')}; home {state_dir()}", *install_lines(cfg, root),
+             *update_lines(root, now=now)]
+    if foreign_home():
+        lines.append(f"Note: {state_dir()} belongs to another Tinker installation; this checkout runs in project "
+                     "mode here, and the installer leaves that home alone. Install beside it with --instance <name>; "
+                     "then pass the same --instance to status.")
+    sessions, bad_sessions = status_presence() if presence is None else presence
     lines.append(f"Chats ({len(sessions)}):")
     for record in sorted(sessions, key=lambda r: (str(r.get("app", "")), str(r.get("session", "")))):
         app, session = str(record.get("app") or ""), str(record.get("session") or "")

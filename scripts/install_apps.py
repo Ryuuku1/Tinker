@@ -344,6 +344,17 @@ def charter_tree(root, lead_path="AGENTS.md", instance="", python=None):
 
 # ---------------------------------------------------------------- hook commands
 
+# Native host presentation only. Keep command/argument construction independent
+# of labels; Antigravity's hook schema has no documented statusMessage field.
+HOOK_STATUS_MESSAGES = {
+    "session-start": "Tinker: Calibrating workspace",
+    "prompt-submit": "Tinker: Preparing task",
+    "pre-tool": "Tinker: Checking tool policy",
+    "post-tool": "Tinker: Inspecting tool output",
+    "stop": "Tinker: Recording turn status",
+    "session-end": "Tinker: Closing workshop",
+}
+
 def codex_path_literal(path, powershell=False):
     """Quote a literal filename for the target shell, keeping existing safe hook definitions unchanged."""
     if powershell:
@@ -384,7 +395,9 @@ def hook_commands(python, runtime, event, host, instance=""):
 
 def claude_hooks(python, runtime, instance=""):
     def group(event, timeout, matcher=None):
-        entry = {"hooks": [dict(hook_commands(python, runtime, event, "claude", instance), timeout=timeout)]}
+        handler = dict(hook_commands(python, runtime, event, "claude", instance), timeout=timeout,
+                       statusMessage=HOOK_STATUS_MESSAGES[event])
+        entry = {"hooks": [handler]}
         return [dict({"matcher": matcher}, **entry) if matcher else entry]
     return {"hooks": {"SessionStart": group("session-start", 10, "startup|resume|clear|compact|fork"),
                       "UserPromptSubmit": group("prompt-submit", 10),
@@ -396,7 +409,8 @@ def claude_hooks(python, runtime, instance=""):
 
 def codex_hooks(python, runtime, instance=""):
     def group(event, timeout, matcher=None):
-        handler = dict(hook_commands(python, runtime, event, "codex", instance), timeout=timeout)
+        handler = dict(hook_commands(python, runtime, event, "codex", instance), timeout=timeout,
+                       statusMessage=HOOK_STATUS_MESSAGES[event])
         entry = {"hooks": [handler]}
         return [dict({"matcher": matcher}, **entry) if matcher else entry]
     return {"hooks": {"SessionStart": group("session-start", 10, "startup|resume|clear|compact"),

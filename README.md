@@ -254,9 +254,19 @@ before pulling or reinstalling, even when there is nothing to pull. It also refu
 untracked Markdown the installer would bundle, including ignored drafts; unrelated
 local artifacts stay in place. It then re-runs the installer for each stale installation
 from this checkout with the apps, interpreter and `--instance` it recorded.
-Run it yourself: like the installer,
-the gate refuses it inside an agent, except `--check` and `--dry-run`. A
-completed run records its result in `.tinker/update.json` unless it is a dry
+
+`/tinker update` previews by default. Prefer applying it in a trusted,
+user-controlled terminal. If you explicitly request application in an attended
+chat with installed hooks, only the plain updater call, alone and optionally
+with `--no-packages`, can ask for approval. You must confirm in that chat.
+Other mutating agent forms and unattended application remain denied; checks
+and previews are unchanged. Approving lets the updater pull, reinstall
+recorded apps and refresh managed packages (unless skipped); it does not
+attest the checkout's executable source or interpreter. If either is
+unverified, do not approve in chat: verify both first, then update yourself
+in a trusted terminal.
+
+A completed run records its result in `.tinker/update.json` unless it is a dry
 run. `/tinker status` and the session-start note read that file. Restart
 refreshed apps afterward.
 
@@ -413,6 +423,7 @@ tinker update --dry-run
 tinker update
 tinker usage 14
 tinker status
+tinker status --animate
 tinker project add api ../my-api
 tinker project add web ../my-web
 tinker project group product api web
@@ -436,6 +447,14 @@ do not delete or rename it. Stop older project writers before upgrading to this
 protocol. Listing and resolving projects are still read-only.
 Use `--instance NAME` after the command for a named registry or status if several
 installations share a checkout. Update refreshes all installations of this checkout.
+
+`tinker status --animate` is an optional, brief ASCII workshop display of one
+last-recorded chat presence snapshot, not live task progress. It draws on stderr
+only when both streams are terminals and keeps the normal status report on
+stdout. Redirected streams, CI, narrow or dumb terminals, `NO_COLOR` and
+`TINKER_NO_ANIMATION=1` use the plain report instead. No model, polling service
+or background script is started. See [Appearance](docs/appearance.md) for the
+host-native options.
 
 `watch` adds a local expectation to `status`. It never schedules a job. The most
 recent recorded unattended run for that app and working directory counts, regardless
