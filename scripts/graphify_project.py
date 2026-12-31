@@ -736,7 +736,18 @@ def main(argv=None):
     except (OSError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    output = json.dumps(result, ensure_ascii=False, indent=2)
+    # Legacy encodings can lose Unicode aliases even with strict encoding.
+    # Keep JSON path values lossless regardless of the stream's error handler.
+    encoding = getattr(sys.stdout, "encoding", None)
+    if isinstance(encoding, str) and encoding:
+        try:
+            lossless = output.encode(encoding).decode(encoding) == output
+        except UnicodeError:
+            lossless = False
+        if not lossless:
+            output = json.dumps(result, ensure_ascii=True, indent=2)
+    print(output)
     return 0 if result.get("verified", True) else 1
 
 

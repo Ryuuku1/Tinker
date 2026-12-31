@@ -41,6 +41,101 @@ def labels(result):
     return {node.get("label") for node in graph["nodes"]}
 
 
+class GraphifyOutputTests(unittest.TestCase):
+    def json_output(self, action, method, result, encoding=None, errors="strict"):
+        graph = helper()
+        buffer = io.BytesIO()
+        stdout = io.StringIO() if encoding is None else io.TextIOWrapper(
+            buffer, encoding=encoding, errors=errors)
+        try:
+            with mock.patch.object(graph, method, return_value=result) as operation, \
+                    mock.patch.object(sys, "stdout", stdout):
+                code = graph.main(["/fixture", "--action", action])
+            operation.assert_called_once()
+            if encoding is None:
+                return code, stdout.getvalue()
+            stdout.flush()
+            return code, buffer.getvalue().decode(encoding)
+        finally:
+            if encoding is not None:
+                stdout.detach()
+
+    def test_graph_json_paths_are_lossless_on_narrow_output_streams(self):
+        source = "C:\\Projects\\東京 🚙\\checkout"
+        ready = {
+            "verified": True, "source": source, "scope": "worktrees",
+            "graph_json": source + "\\graph.json",
+            "manifest_json": source + "\\manifest.json",
+            "graph_html": source + "\\graph.html",
+        }
+        missing = {"verified": False, "source": source, "scope": "worktrees",
+                   "reason": "No graph index found"}
+        cleaned = {"source": source, "removed_cache": False}
+        for action, method, result, expected_code in (
+                ("status", "graph_status", ready, 0),
+                ("status", "graph_status", missing, 1),
+                ("ensure", "build_graph", ready, 0),
+                ("cleanup", "cleanup_graph", cleaned, 0)):
+            for encoding in ("cp1252", "ascii"):
+                for errors in ("strict", "replace", "ignore", "backslashreplace"):
+                    with self.subTest(action=action, encoding=encoding, errors=errors,
+                                      verified=result.get("verified")):
+                        code, output = self.json_output(action, method, result, encoding, errors)
+                        self.assertEqual(code, expected_code)
+                        self.assertEqual(json.loads(output), result)
+
+    def test_legacy_codec_aliases_do_not_change_graph_json_paths(self):
+        for encoding, folder in (
+                ("shift_jis", "予算 ¥ 2026"),
+                ("shift_jis", "資料 ‾ note"),
+                ("euc_jp", "予算 ¥ 2026"),
+                ("cp932", "東京〜資料"),
+                ("cp932", "比較 − 2026")):
+            with self.subTest(encoding=encoding, folder=folder):
+                result = {"verified": True, "source": "C:/Projects/" + folder,
+                          "scope": "worktrees"}
+                original = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+                self.assertNotEqual(original.encode(encoding).decode(encoding), original)
+                code, output = self.json_output("status", "graph_status", result, encoding)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(output), result)
+                self.assertEqual(output, json.dumps(result, ensure_ascii=True, indent=2) + "\n")
+
+    def test_lossless_legacy_codec_output_is_not_escaped(self):
+        for encoding, folder in (
+                ("cp932", "東京～資料"),
+                ("cp932", "比較 － 2026"),
+                ("shift_jis", "東京〜資料"),
+                ("euc_jp", "東京〜資料"),
+                ("iso2022_jp", "東京資料")):
+            with self.subTest(encoding=encoding, folder=folder):
+                result = {"verified": True, "source": "C:/Projects/" + folder,
+                          "scope": "worktrees"}
+                original = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
+                self.assertEqual(original.encode(encoding).decode(encoding), original)
+                code, output = self.json_output("status", "graph_status", result, encoding)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, original)
+
+    def test_supported_unicode_and_ordinary_json_output_remain_unchanged(self):
+        result = {"verified": True, "source": "C:\\Projects\\João", "scope": "baselines"}
+        for encoding in (None, "utf-8", "cp1252"):
+            with self.subTest(encoding=encoding):
+                code, output = self.json_output("status", "graph_status", result, encoding)
+                self.assertEqual(code, 0)
+                self.assertEqual(output, json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+
+        unicode_result = {**result, "source": "C:\\Projects\\東京 🚙"}
+        code, output = self.json_output("status", "graph_status", unicode_result, "utf-8")
+        self.assertEqual(code, 0)
+        self.assertEqual(output, json.dumps(unicode_result, ensure_ascii=False, indent=2) + "\n")
+
+        advisory = {"recommend": False, "decision": "skip", "reason": "Small task"}
+        code, output = self.json_output("recommend", "recommend_graph", advisory, "ascii")
+        self.assertEqual(code, 0)
+        self.assertEqual(output, json.dumps(advisory, ensure_ascii=False, indent=2) + "\n")
+
+
 class GraphifyProjectTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

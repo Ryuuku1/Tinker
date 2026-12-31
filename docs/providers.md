@@ -406,8 +406,12 @@ limits from project context; a disposable feature/delegation probe timed out aft
 240 seconds without changing its target; a smaller delegation probe exited 0 without
 enough native worker detail to verify the team case. Windows checks do not establish
 macOS or Linux behavior: the unit suite, hook self-tests included, passed on Linux on
-2026-11-17. `.github/workflows/tests.yml` (added then, not yet run) runs it on Windows,
-Linux and macOS with Python 3.11; no install has been observed on macOS. See the [evaluation guide](../evals/README.md); preserve
+2026-11-17. `.github/workflows/tests.yml` (added then, not yet run at that observation)
+runs the suite on Windows, Linux and macOS with Python 3.11. A later
+[2026-12-31 push CI run](https://github.com/Ryuuku1/Tinker/actions/runs/52987543972)
+for `33bcc510` passed on all three platforms. These are unit-suite results, not
+native installed-host verification; the cited host observations include no
+macOS installation. See the [evaluation guide](../evals/README.md); preserve
 failures and missing capabilities. Use a [checkpoint](../templates/job.md) after the
 old host and helpers stop or pause.
 

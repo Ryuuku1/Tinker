@@ -306,7 +306,9 @@ they do not edit the crontab or provide catch-up. Check the scheduling message
 separately: successful app installation or uninstallation does not prove that
 the daily check was created or removed.
 
-`/tinker status` shows any app still running an older copy. Your local state under
+`/tinker status` shows the installer's recorded app status, including stale or
+unknown records, not which revision a running chat has loaded. A current record
+is not proof that the host discovered or trusted its hooks. Your local state under
 `.tinker/` (notes, checkpoints, retros, graphs, eval results) is git-ignored and
 survives pulls.
 
@@ -638,8 +640,10 @@ python scripts/graphify_project.py <absolute-primary-path> --action cleanup --wo
 `status` returns graph and HTML paths only when the recorded source and revision
 match the clean `HEAD` and recorded baseline commit (a baseline records its own
 `HEAD` as its seed). Explicit status and extraction also check that the graph and
-manifest are readable JSON objects. This is a revision and file-format check, not
-proof of semantic graph completeness. Recommendation remains metadata-only;
+manifest are readable JSON objects. On output streams that cannot represent this
+JSON text losslessly, the helper escapes it so decoding keeps the exact path.
+This is a revision and file-format check, not proof of semantic graph completeness.
+Recommendation remains metadata-only;
 queries do not fall back to an older graph. Cleanup removes only that worktree's
 transient `cache/`. Each graph records the
 Graphify release that built it; after an upgrade the baseline is extracted from scratch
