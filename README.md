@@ -641,8 +641,10 @@ runs without a gate prompt in attended chats. In Claude Code and Codex
 `bypassPermissions` and `auto` modes the gate skips prompts and denials for judged
 calls, and in Antigravity it sends `allow` on normal judged calls so your permission
 preset (Turbo, Auto or Request Review) governs without `force_ask` overriding Turbo.
-Unjudged calls (`payload.incomplete`) and unmarked schedules (`schedule.unmarked`)
-never pass silently, and tampering with Tinker's runtime, state, plugin or installer
+Unjudged calls (`payload.incomplete`), unmarked schedules (`schedule.unmarked`) and
+the Tinker update (`tinker.update`) never pass silently. An agent can ask to run the
+update only as `python <Tinker>/scripts/update.py`, optionally with `--no-packages`,
+alone in its call. Any other tampering with Tinker's runtime, state, plugin or installer
 and unattended (`[tinker scheduled run]`) sessions (including local cleanup, commits
 and pushes) remain denied in every host and mode. It also
 schedules the daily update check of [section 7](#7-keep-it-up-to-date). See

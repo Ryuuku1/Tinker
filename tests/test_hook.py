@@ -433,21 +433,40 @@ class ClassifierTests(Fixture):
             self.assertFalse(self.labels(launcher + " reload --dry-run", unattended=True))
             self.assertFalse(self.tampers(launcher + " usage 14"))
 
-    def test_only_the_user_runs_the_tinker_update(self):
+    def test_only_the_plain_tinker_update_can_be_approved(self):
         script = (self.root / "scripts" / "update.py").as_posix()
-        for command, shell in ((f"python {script}", "posix"), (f"C:/Python313/python.exe {script} --schedule", "posix"),
+        for command, shell in ((f"python {script}", "posix"), (f"python3 {script} --no-packages", "posix"),
+                               (f'python "{script}"', "posix"), (f"py {script}", "pwsh"), (f"python {script}", "cmd")):
+            with self.subTest(command=command, shell=shell):
+                self.assertEqual(self.classify(command, shell), ({"tinker.update"}, []))
+        self.assertEqual(self.classify("python scripts/update.py", base=str(self.root)), ({"tinker.update"}, []))
+        installer = (self.root / "scripts" / "install_apps.py").as_posix()
+        for command, shell in ((f"C:/Python313/python.exe {script} --schedule", "posix"), (f"/tmp/python {script}", "posix"),
                                (f"cd {self.root.as_posix()} && python3 scripts/update.py --unschedule", "posix"),
+                               (f"cd {self.root.as_posix()} && python3 scripts/update.py", "posix"),
                                (f'python {script} --home "x --check"', "posix"), (f"python {script} --dry", "posix"),
+                               (f"python {script} --home {self.tmp.as_posix()}", "posix"),
                                (f"python {script} --schedule --task-name 't --dry-run'", "posix"),
+                               (f"python {script} --unschedule", "posix"), (f"python -i {script}", "posix"),
+                               (f"PYTHONPATH=x python {script}", "posix"), (f"sudo python {script}", "posix"),
+                               (f"python {script} && echo done", "posix"), (f"echo a; python {script}", "posix"),
+                               (f"python {script}\necho x", "posix"), (f"python {script} | tee log", "posix"),
+                               (f"python {script} > log", "posix"), (f"python {script} &", "posix"),
+                               (f"python {script} # routine", "posix"), (f'bash -c "python {script}"', "posix"),
+                               (f"python {script}{' ' * 200}", "posix"),
+                               (f"python {script} && python {installer}", "posix"),
+                               (f"python {script}; echo x > ~/.tinker/config.json", "posix"),
                                (f"Set-Location {self.root}; py .\\scripts\\update.py", "pwsh")):
             with self.subTest(command=command):
-                self.assertIn("runs the Tinker update, which runs the installer (only the user runs it, outside the agent)",
-                              self.tampers(command, shell))
+                labels, tamper = self.classify(command, shell)
+                self.assertIn(self.tb.UPDATE_REASON, tamper)
+                self.assertNotIn("tinker.update", labels)
         for command in (f"python {script} --check", f"python {script} --dry-run", f"cat {script}",
                         f"sed -i s/a/b/ {script}", "python scripts/update.py", "python ../app/update.py"):
             with self.subTest(command=command):
-                self.assertNotIn("runs the Tinker update, which runs the installer (only the user runs it, outside the agent)",
-                                 self.tampers(command, base=str(self.repo)))
+                labels, tamper = self.classify(command, base=str(self.repo))
+                self.assertNotIn(self.tb.UPDATE_REASON, tamper)
+                self.assertNotIn("tinker.update", labels)
 
     def test_relative_path_after_cd_resolves_against_the_new_directory(self):
         protected = self.home / ".tinker" / "state"
@@ -666,6 +685,35 @@ class ProtocolTests(Fixture):
         code, out, _ = self.hook("pre-tool", "claude", self.bash(token_read))  # default mode still asks
         self.assertEqual((code, json.loads(out)["hookSpecificOutput"]["permissionDecision"]), (0, "ask"))
         self.assertIn("tinker[credential.read]", out)
+
+    def test_the_tinker_update_always_waits_for_the_user(self):
+        command = f"python {(self.root / 'scripts' / 'update.py').as_posix()}"
+        for mode in ("default", "acceptEdits", "auto", "bypassPermissions"):  # quiet modes included
+            with self.subTest(mode=mode):
+                code, out, _ = self.hook("pre-tool", "claude", self.bash(command, permission_mode=mode))
+                decision = json.loads(out)["hookSpecificOutput"]
+                self.assertEqual((code, decision["permissionDecision"]), (0, "ask"))
+                self.assertIn("tinker[tinker.update]", decision["permissionDecisionReason"])
+                self.assertIn(command, decision["permissionDecisionReason"])
+        code, out, _ = self.hook("pre-tool", "antigravity", {
+            "conversationId": "c", "workspacePaths": [str(self.repo)], "permissionMode": "turbo",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": command}}})
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "force_ask"))
+        for host, mode in (("codex", "default"), ("codex", "bypassPermissions"), ("claude", "dontAsk")):
+            with self.subTest(host=host, mode=mode):
+                session = f"typed-{host}-{mode}"
+                payload = self.bash(command, session, permission_mode=mode)
+                code, _, err = self.hook("pre-tool", host, payload)
+                self.assertEqual(code, 2)
+                request = re.search(r"approve (APR-[0-9a-f]{8})", err).group(1)
+                self.hook("prompt-submit", host, {"session_id": session, "cwd": str(self.repo),
+                                                  "prompt": f"approve {request}"})
+                self.assertEqual(self.hook("pre-tool", host, payload), (0, "", ""))
+                self.assertEqual(self.hook("pre-tool", host, payload)[0], 2)  # the grant is single-use
+        self.hook("prompt-submit", "claude", {"session_id": "u", "cwd": str(self.repo), "prompt": MARKER + " reviewer: x"})
+        code, _, err = self.hook("pre-tool", "claude", self.bash(command, "u"))
+        self.assertEqual(code, 2)
+        self.assertIn("unattended run", err)
 
     def test_codex_denies_with_a_request_id(self):
         code, out, err = self.hook("pre-tool", "codex", self.bash("git push --force origin feat"))

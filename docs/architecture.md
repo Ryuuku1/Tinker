@@ -90,8 +90,10 @@ pre-tool, stop and session end for all three hosts. A gated call passes four ste
    -d/-D/-M/-f`, `git worktree remove` including `-f`/`--force`, `git restore`,
    `scripts/reload.py` and `scripts/cleanup.py`) is ungated in attended chats (only
    remote branch deletes remain `git.deleteBranch`) and denied in unattended scheduled
-   runs along with commits and pushes. Tampering with Tinker's runtime, state, plugin
-   or installer is never grantable.
+   runs along with commits and pushes. The plain update, `python
+   <Tinker>/scripts/update.py [--no-packages]` alone in its call, gets
+   `tinker.update`. Any other tampering with Tinker's runtime, state, plugin or
+   installer is never grantable.
 3. **Session state.** Presence (state, directory, last action) is rewritten by every
    hook. The unattended restriction lives in its own sticky file under
    `~/.tinker/state/unattended/`, written by the scheduled-run marker, by an
@@ -100,8 +102,8 @@ pre-tool, stop and session end for all three hosts. A gated call passes four ste
    state is simply a new chat. This fails closed: an attended chat whose state became
    unreadable stays restricted, and the user approves in a new chat instead.
 4. **Decide and respond.** Tampering and restricted (`[tinker scheduled run]`) runs
-   are denied in every host and mode with no grant path, and `payload.incomplete` and
-   `schedule.unmarked` never pass silently. For judged calls in attended chats, Claude
+   are denied in every host and mode with no grant path, and `payload.incomplete`,
+   `schedule.unmarked` and `tinker.update` never pass silently. For judged calls in attended chats, Claude
    Code and Codex both skip gate prompts and denials in `bypassPermissions` and `auto`
    modes (leaving `auto` to the host's own classifier). Otherwise Claude Code asks
    through its own prompt (exit 2 denies) or uses a typed `approve <id>` grant in
@@ -110,7 +112,7 @@ pre-tool, stop and session end for all three hosts. A gated call passes four ste
    `allow` for judged calls in normal payloads so the user's permission preset (Turbo,
    Auto or Request Review) governs without `force_ask` overriding Turbo (the
    Antigravity CLI reads `{}` as a deny); `force_ask` is used for
-   `payload.incomplete` and `schedule.unmarked`, and `ask` when an explicit review
+   `payload.incomplete`, `schedule.unmarked` and `tinker.update`, and `ask` when an explicit review
    mode is passed.
 
 A typed grant binds to a versioned operation fingerprint: host, chat, tool, working

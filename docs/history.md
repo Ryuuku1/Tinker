@@ -7,6 +7,16 @@ governs where they differ.
 The [2026-10-01 workflow improvements](reference-sync-2026-10-01.md) record generic
 guidance changes, verification and scope boundaries.
 
+## 2026-12-31: the user can approve the Tinker update from a chat
+
+The gate refused every agent run of `scripts/update.py`, so a user away from the
+computer could not update Tinker. The plain command, alone in its call, now asks in
+every mode and stays denied in unattended runs. Chained, wrapped or redirected
+forms, other options, the `tinker update` launcher and the installer itself remain
+refused. The cost: one mistaken approval now lets an agent start the installer. The
+hook does not check what the checkout's `update.py` contains, so an agent that edited
+it first would have its edit run on approval.
+
 ## 2026-12-29: audit evaluation integrity, cleanup and evidence
 
 A round of independent investigations reproduced failures that ordinary green

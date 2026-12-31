@@ -27,8 +27,9 @@ Antigravity sends `allow` on normal judged calls so the user's permission preset
 (Turbo, Auto or Request Review) governs without `force_ask` overriding Turbo, using
 `force_ask` for unjudged calls (`payload.incomplete`) and unmarked schedules
 (`schedule.unmarked`), and `ask` if an explicit review mode is passed. Unjudged
-calls and unmarked schedules never pass silently, and tampering with Tinker's
-runtime, state, plugin or installer and unattended (`[tinker scheduled run]`)
+calls, unmarked schedules and the plain `python <Tinker>/scripts/update.py`
+(`tinker.update`, alone in its call) never pass silently; any other tampering with
+Tinker's runtime, state, plugin or installer and unattended (`[tinker scheduled run]`)
 sessions (including local cleanup, commits and pushes) remain denied in every host
 and mode. It classifies
 command text, so it is a guard, not a sandbox; the

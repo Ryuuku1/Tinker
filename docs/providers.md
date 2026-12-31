@@ -86,8 +86,8 @@ in bypass mode, where the user chose no prompts), pre-allowed edits under `.tink
 delete therefore prompts only in default mode, where no rule allows it. Deny rules
 hold in every permission mode, including bypass; the installed hook gate covers other
 projects, and in `bypassPermissions` and `auto` modes (in Codex too) it skips prompts
-and denials for judged calls while still gating `payload.incomplete` and
-`schedule.unmarked` and denying tampering with Tinker's state and unattended runs.
+and denials for judged calls while still gating `payload.incomplete`,
+`schedule.unmarked` and `tinker.update` and denying tampering with Tinker's state and unattended runs.
 Install the browser plugin once with
 `claude plugin install playwright@claude-plugins-official`. Project settings do not
 reach chats opened elsewhere, so add the same `env` block to `~/.claude/settings.json`
@@ -189,7 +189,8 @@ structured tool input: a guard against mistakes and naive injection, not a sandb
 | Force or protected-branch push, remote branch deletion, discarding work, recursive deletion, `gh`/`az` remote changes, publishing, credential changes, remote or encoded scripts, `codex exec`/`resume`, an `agy` run (`-p`, `-i`, `--continue`, `--resume`) | Claude asks (typed approval in `dontAsk`; skipped in `bypassPermissions` and `auto`); Codex denies with a request id for a typed, single-use approval of that exact operation (skipped in `bypassPermissions` and `auto`); Antigravity sends `allow` on normal payloads so the user's preset (Turbo, Auto or Request Review) governs (`ask` if an explicit review mode is passed) | Instructions: explicit authorization |
 | The same in an unattended (`[tinker scheduled run]`) session, plus local cleanup (`git branch -d/-D/-M/-f`, `git worktree remove`, `git restore`, `scripts/reload.py`, `scripts/cleanup.py`) and any commit or push | Denied in every host and mode; no grant path | Instructions |
 | Writing host hook settings | Gated like judged calls above; always refused when it could disable Tinker | Instructions |
-| Changing Tinker's runtime, state, plugin or installer | Always refused in every host and mode | Instructions |
+| Running the plain Tinker update (`python <Tinker>/scripts/update.py`, optionally `--no-packages`, alone in its call) | Never passes silently (`tinker.update`), even in quiet modes: Claude asks (typed in `dontAsk`), Codex typed, Antigravity `force_ask`; denied in unattended sessions | Instructions |
+| Changing Tinker's runtime, state, plugin or installer in any other way | Always refused in every host and mode | Instructions |
 | Creating or updating a schedule without the unattended marker | Never passes silently (`schedule.unmarked`), even in quiet modes: Claude asks (typed in `dontAsk`); Codex best-effort (`automation_update` is not a documented hook tool); Antigravity uses `force_ask` (`schedule` gated, arguments undocumented) | Instructions |
 | A gated call the gate cannot judge (missing or malformed fields, unknown tool) | Visible restriction (`payload.incomplete`); never passes silently in any mode (Claude asks or typed, Codex typed, Antigravity `force_ask`) | Not applicable |
 | Attended commits, feature-branch pushes, local cleanup (`git branch -d/-D/-M/-f`, `git worktree remove` including `-f`/`--force`, `git restore`, `scripts/reload.py`, `scripts/cleanup.py`), ordinary edits, tests and builds | Not gated | Instructions and host permissions |

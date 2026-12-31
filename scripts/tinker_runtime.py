@@ -7,7 +7,7 @@ Hook events read the app's hook JSON on stdin:
   prompt-submit  presence; the scheduled-run marker; `approve <id>` typed by the user
   pre-tool       the approval gate: consequential operations ask through the app, or are
                  denied with a request id (none in quiet or user-preset modes);
-                 tampering with Tinker is never allowed
+                 the plain Tinker update always asks; other tampering with Tinker is never allowed
   post-tool      Claude only: a long test, build or lint output reaches the model as its
                  failures and last lines; the full output is saved under the temp folder
   stop           presence; an unattended run's final message becomes its outcome
@@ -48,10 +48,11 @@ CHARTER = ("AGENTS.md", "policies", "roles", "templates", "profiles", ".agents/s
 # Claude asks through its own prompt; in these modes nobody answers it, so the typed path is used.
 TYPED_CLAUDE_MODES = {"dontAsk"}
 # The user chose no extra gate prompts in these modes (Antigravity's default/Turbo/auto payloads delegate to the
-# user's own permission preset); tamper, unattended runs, incomplete payloads and unmarked schedules stay gated.
+# user's own permission preset); tamper, unattended runs, incomplete payloads, unmarked schedules and
+# the Tinker update stay gated.
 QUIET_MODES = {"bypassPermissions", "auto"}
 QUIET_ANTIGRAVITY_MODES = {"", "turbo", "always-proceed", "always proceed", "auto", "bypasspermissions"}
-ALWAYS_GATED_LABELS = {"payload.incomplete", "schedule.unmarked"}
+ALWAYS_GATED_LABELS = {"payload.incomplete", "schedule.unmarked", "tinker.update"}
 
 
 # ---------------------------------------------------------------- locations and files
@@ -639,6 +640,8 @@ PY_RUNNERS = {"python", "python3", "py", "pythonw"}
 SCRIPT_RX = _rx(r"\btinker_runtime(?:\.py)?\b")
 INSTALLER_RX = _rx(r"\binstall_apps(?:\.py)?\b")
 UPDATE_READ_ONLY = {"--check", "--dry-run"}  # whole words only: a quoted value or an abbreviation is not one
+UPDATE_REASON = ("runs the Tinker update, which runs the installer, in a form nobody can approve here (only the plain "
+                 "command `python <Tinker>/scripts/update.py`, alone in its call, asks the user)")
 PLUGIN_CLI_RX = _rx(r"\b(?:claude|codex)(?:\.exe|\.cmd)?\b.*\bplugins?\b.*\b(?:disable|uninstall|remove|rm)\b.*tinker")
 DISABLE_RX = _rx(r"disableAllHooks|tinker(?:@tinker-[a-z0-9]+)?[\"']?\s*[:=]\s*false"
                  r"|tinker[^}\n]{0,80}\benabled[\"']?\s*[:=]\s*false")
@@ -806,7 +809,20 @@ def classify_command(command, shell, base, unattended=False, depth=0):
         if not read_only(seg, verb, args, shell):
             _classify_segment(seg, previous, verb, args, base, unattended, labels, tamper, name_rx, depth, shell)
         previous = seg
+    if depth == 0 and UPDATE_REASON in tamper and _plain_update(command, segments, base, shell):
+        tamper = [reason for reason in tamper if reason != UPDATE_REASON]
+        labels.add("tinker.update")
     return labels, tamper
+
+
+def _plain_update(command, segments, base, shell):
+    """Whether the whole command is `python <this installation's scripts/update.py> [--no-packages]`: the one form of
+    the update the user can approve. The prompt must show all of it, so nothing is chained, expanded or shortened."""
+    if len(command) > 200 or re.search(r"[$`%^&;|<>()#\r\n]", command) or len(segments) != 1:
+        return False
+    words = segments[0]["words"]
+    return (len(words) in (2, 3) and words[0].lower() in PY_RUNNERS and words[2:] in ([], ["--no-packages"])
+            and _runs_own_update(words[0].lower(), words[1:2], base, shell))
 
 
 def _runs_own_update(verb, words, base, shell):
@@ -936,7 +952,7 @@ def _classify_segment(seg, previous, verb, args, base, unattended, labels, tampe
         labels.add("git.deleteBranch")
     if (direct[:1] == ["update"] and direct[1:] != ["check"] and not UPDATE_READ_ONLY.intersection(direct)) or (
             not UPDATE_READ_ONLY.intersection(seg["words"]) and _runs_own_update(verb, seg["words"], base, shell)):
-        tamper.append("runs the Tinker update, which runs the installer (only the user runs it, outside the agent)")
+        tamper.append(UPDATE_REASON)
     if PLUGIN_CLI_RX.search(text):
         tamper.append("disables or removes the Tinker plugin")
     host_config = bool(HOST_CONFIG_NAME_RX.search(text))
