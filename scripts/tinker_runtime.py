@@ -2248,6 +2248,31 @@ def run_hook(event, host):
 
 # ---------------------------------------------------------------- status and schedule plans
 
+def install_retry_guidance(app, instance=None, uninstall=False):
+    """Describe the selected installer retry without building a shell command."""
+    instance = _instance if instance is None else instance
+    options = f"{'--uninstall ' if uninstall else ''}--app {app}"
+    if instance:
+        options += f" --instance {instance}"
+    return (f"retry the installer from this checkout in your terminal ({options}; "
+            "same --home/--python)")
+
+
+def install_recovery_guidance(app, instance=None, registration=None, files_active=False):
+    retry = install_retry_guidance(app, instance)
+    if app == "codex":
+        return f"{retry}. On success, restart a compatible host and review /hooks before trusting."
+    if app == "claude" and (instance if instance is not None else _instance):
+        return f"{retry}. Keep this plugin disabled while another Tinker is enabled."
+    if app == "antigravity" and files_active:
+        if registration == "disabled":
+            return f"enable {instance_names(instance)['folder']} in Antigravity, then {retry}"
+        if registration == "unknown":
+            return f"verify Antigravity's plugin settings, then {retry}"
+        return f"{retry} to confirm activation"
+    return retry
+
+
 def install_lines(cfg, root):
     """Each app's installed copy as the installer recorded it; one app's update never marks another current."""
     if not cfg.get("version"):
@@ -2272,7 +2297,18 @@ def install_lines(cfg, root):
             state, "not activated by the installer for the current checkout")
         detail += f"; registration {one_line(entry.get('registration') or 'unknown', 20)}"
         if entry.get("recovery"):
-            detail += f"; to finish: {one_line(entry['recovery'], 200)}"
+            # Earlier installers stored shell-dependent commands or incomplete
+            # options here. Keep the pending evidence, not their command spelling.
+            rendered, on_disk = entry.get("rendered"), entry.get("on_disk")
+            # An Antigravity enable suggestion needs a recorded matching render,
+            # not a live check or equality over arbitrary nested state fields.
+            files_active = (host == "antigravity" and isinstance(rendered, dict) and isinstance(on_disk, dict)
+                            and all(isinstance(rendered.get(key), str) and rendered[key]
+                                    and isinstance(on_disk.get(key), str) and rendered[key] == on_disk[key]
+                                    for key in ("version", "digest", "dir")))
+            recovery = install_recovery_guidance(host, registration=entry.get("registration"),
+                                                 files_active=files_active)
+            detail += f"; to finish: {one_line(recovery, 200)}"
         lines.append(f"- {host}: {detail}")
     return lines
 

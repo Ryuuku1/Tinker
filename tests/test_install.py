@@ -131,6 +131,150 @@ class InstallCase(unittest.TestCase):
         return root
 
 
+class RecoveryGuidanceTests(unittest.TestCase):
+    def test_scoped_recovery_describes_options_not_shell_commands(self):
+        for home in (PurePosixPath("/home/Example User"), PureWindowsPath(r"C:\Users\Example User")):
+            for instance in ("", "personal", "abcdefghijklmnopqrst"):
+                installer = object.__new__(install_apps.Installer)
+                installer.home, installer.instance = home, instance
+                installer.names = install_apps.tinker_runtime.instance_names(instance)
+                installer.plugin_id = installer.names["plugin_id"]
+                installer.state = home / installer.names["home"]
+                installer.beside = {"claude": ["tinker@tinker-local"]}
+                suffix = f" --instance {instance}" if instance else ""
+                with self.subTest(home=home, instance=instance):
+                    for app in ("claude", "codex", "antigravity"):
+                        message = (installer.antigravity_recovery("disabled") if app == "antigravity"
+                                   else installer.recovery(app))
+                        self.assertIn(f"(--app {app}{suffix}; same --home/--python)", message)
+                        self.assertIn("from this checkout in your terminal", message)
+                        self.assertNotIn(str(home), message)
+                        self.assertNotIn("plugin marketplace add", message)
+                        self.assertLessEqual(len(message), 200)  # status's existing display bound
+                        retry = install_apps.tinker_runtime.install_retry_guidance(app, instance, uninstall=True)
+                        self.assertIn(f"(--uninstall --app {app}{suffix}; same --home/--python)", retry)
+                        if app == "codex":
+                            self.assertIn("restart a compatible host and review /hooks before trusting", message)
+                        elif app == "claude" and instance:
+                            self.assertIn("Keep this plugin disabled while another Tinker is enabled.", message)
+                        elif app == "antigravity":
+                            self.assertIn(f"enable {installer.names['folder']} in Antigravity", message)
+                    for registration, expected in (("unknown", "verify Antigravity's plugin settings"),
+                                                   ("enabled", "confirm activation")):
+                        message = installer.antigravity_recovery(registration)
+                        self.assertIn(expected, message)
+                        self.assertIn(f"--app antigravity{suffix}", message)
+                        self.assertLessEqual(len(message), 200)
+
+    def test_missing_host_cli_is_reported_as_not_run(self):
+        installer = object.__new__(install_apps.Installer)
+        installer.dry = installer.skip_cli = installer.failed = False
+        installer.steps = []
+        args = ["plugin", "marketplace", "add", "/home/Example User/.tinker/plugin"]
+        with mock.patch.object(install_apps.shutil, "which", return_value=None), \
+                mock.patch.object(install_apps.subprocess, "run") as run:
+            self.assertFalse(installer.cli("claude", "claude", args))
+        run.assert_not_called()
+        self.assertEqual(installer.steps[0][:2], ("claude", "Skipped"))
+        self.assertIn("not on PATH; command not run:", installer.steps[0][2])
+        self.assertNotIn("run later:", installer.steps[0][2])
+
+    def test_partial_uninstall_retry_keeps_app_and_instance(self):
+        installer = object.__new__(install_apps.Installer)
+        installer.unreadable = installer.dry = installer.failed = False
+        installer.instance = "personal"
+        installer.names = install_apps.tinker_runtime.instance_names(installer.instance)
+        installer.plugin_id = installer.names["plugin_id"]
+        installer.state = PurePosixPath("/fixture-home/.tinker-personal")
+        installer.apps = {"claude": {"registration": "enabled"}, "codex": {"registration": "enabled"}}
+        installer.steps = []
+        installer.config_root_matches = mock.Mock(return_value=True)
+        installer.recorded_scope_matches = mock.Mock(return_value=True)
+        installer.migrate = mock.Mock()
+        installer.cli = mock.Mock(return_value=False)
+        installer.registration = mock.Mock(return_value="enabled")
+        installer.plugins = mock.Mock(return_value={installer.plugin_id: True})
+        installer.finish = mock.Mock(return_value=1)
+        self.assertEqual(installer.uninstall(["codex"]), 1)
+        self.assertEqual(set(installer.apps), {"claude", "codex"})
+        installer.cli.assert_called_once_with("codex", "codex", ["plugin", "remove", installer.plugin_id],
+                                              may_fail=True)
+        self.assertTrue(installer.failed)
+        self.assertEqual(installer.steps[0][:2], ("codex", "Kept"))
+        self.assertIn("--uninstall --app codex --instance personal", installer.steps[0][2])
+
+    def test_status_projects_scoped_recovery_from_legacy_and_current_records(self):
+        runtime = install_apps.tinker_runtime
+        for instance in ("", "personal", "abcdefghijklmnopqrst"):
+            suffix = f" --instance {instance}" if instance else ""
+            for registration in ("disabled", "unknown", "enabled"):
+                for observed in ("missing", "malformed", "different", "matching"):
+                    known_rendered = observed == "matching"
+                    for legacy in (False, True):
+                        rendered = {"version": "fixture-version", "digest": "fixture-digest", "dir": "/fixture/plugin"}
+                        agy = {"registration": registration, "rendered": rendered,
+                               "recovery": "re-run the installer with --app antigravity"}
+                        if observed == "malformed":
+                            agy["rendered"] = agy["on_disk"] = {}
+                        elif observed == "different":
+                            agy["on_disk"] = dict(rendered, digest="previous-digest")
+                        elif known_rendered:
+                            agy["on_disk"] = dict(rendered)
+                        if not legacy:
+                            retry = (f"retry the installer from this checkout in your terminal "
+                                     f"(--app antigravity{suffix}; same --home/--python)")
+                            if known_rendered and registration == "disabled":
+                                retry = f"enable {runtime.instance_names(instance)['folder']} in Antigravity, then {retry}"
+                            elif known_rendered and registration == "unknown":
+                                retry = f"verify Antigravity's plugin settings, then {retry}"
+                            elif known_rendered:
+                                retry += " to confirm activation"
+                            agy["recovery"] = retry
+                        record = {"files": {}, "apps": {
+                            "claude": {"registration": "unknown", "recovery": "old shell-dependent recovery text"},
+                            "antigravity": agy,
+                            "codex": {"registration": "enabled", "recovery": None},
+                        }}
+                        before = json.loads(json.dumps(record))
+                        with self.subTest(instance=instance, registration=registration,
+                                          observed=observed, legacy=legacy), \
+                                mock.patch.object(runtime, "_instance", instance), \
+                                mock.patch.object(runtime, "state_dir", return_value=Path("fixture-home")), \
+                                mock.patch.object(runtime, "read_state", return_value=("ok", record)), \
+                                mock.patch.object(runtime, "install_state", return_value="stale"), \
+                                mock.patch.object(runtime, "write_json") as write:
+                            lines = runtime.install_lines({"version": "fixture-version"}, Path("fixture-root"))
+                            write.assert_not_called()
+                        self.assertEqual(record, before)  # legacy text is not rewritten
+                        claude, codex, agy_line = lines[1:]
+                        self.assertIn(f"--app claude{suffix}; same --home/--python", claude)
+                        self.assertNotIn("old shell-dependent recovery text", claude)
+                        self.assertNotIn("to finish:", codex)
+                        self.assertIn(f"registration {registration}; to finish:", agy_line)
+                        self.assertIn(f"--app antigravity{suffix}; same --home/--python", agy_line)
+                        if known_rendered and registration == "disabled":
+                            self.assertIn(f"enable {runtime.instance_names(instance)['folder']} in Antigravity", agy_line)
+                        elif known_rendered and registration == "unknown":
+                            self.assertIn("verify Antigravity's plugin settings", agy_line)
+                        else:
+                            self.assertNotIn("enable tinker", agy_line)
+
+
+    def test_status_legacy_codex_pending_keeps_full_trust_guidance(self):
+        runtime = install_apps.tinker_runtime
+        instance = "abcdefghijklmnopqrst"
+        record = {"files": {}, "apps": {"codex": {"registration": "disabled", "recovery": "old recovery text"}}}
+        with mock.patch.object(runtime, "_instance", instance), \
+                mock.patch.object(runtime, "state_dir", return_value=Path("fixture-home")), \
+                mock.patch.object(runtime, "read_state", return_value=("ok", record)), \
+                mock.patch.object(runtime, "install_state", return_value="unknown"):
+            result = runtime.install_lines({"version": "fixture-version"}, Path("fixture-root"))
+        line = result[2]
+        self.assertIn(f"--app codex --instance {instance}; same --home/--python", line)
+        self.assertTrue(line.endswith("restart a compatible host and review /hooks before trusting."))
+        self.assertNotIn("old recovery text", line)
+
+
 class GeneratorTests(unittest.TestCase):
     def test_charter_leaves_out_third_party_skills_installed_beside_tinkers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -950,7 +1094,9 @@ class ActivationTests(InstallCase):
         self.assertTrue(any("restored" in line for line in self.steps("Failed")), "\n".join(self.lines))
         self.assert_manifest_matches_disk()
         for app in ("claude", "codex"):  # registering now would load the restored, older bundle
-            self.assertEqual(self.record()["apps"][app]["recovery"], "re-run the installer")
+            recovery = self.record()["apps"][app]["recovery"]
+            self.assertIn(f"--app {app}; same --home/--python", recovery)
+            self.assertIn("from this checkout in your terminal", recovery)
         self.lines.clear()
         self.assertEqual(self.install(skip_cli=True), 0, "\n".join(self.lines))
         self.assert_manifest_matches_disk()
@@ -1073,7 +1219,8 @@ class ActivationTests(InstallCase):
         claude = self.record()["apps"]["claude"]
         self.assertIsNone(claude.get("activated", "missing"))
         self.assertEqual(claude.get("registration"), "disabled")
-        self.assertIn("claude plugin install", claude.get("recovery") or "")
+        self.assertIn("--app claude; same --home/--python", claude.get("recovery") or "")
+        self.assertNotIn("plugin marketplace add", claude.get("recovery") or "")
         self.assertTrue((self.bundle() / ".claude-plugin" / "plugin.json").is_file())  # kept: recovery needs it
         self.assertFalse(self.steps("Next"))
 
@@ -1894,7 +2041,7 @@ class InstanceTests(InstallCase):
         self.assertFalse((self.home / ".gemini" / "config" / "plugins" / "tinker-personal").exists())
         self.assertEqual({p: p.read_bytes() for p in theirs}, theirs)
 
-    def test_without_app_clis_the_finish_command_turns_it_off(self):
+    def test_without_app_clis_the_scoped_retry_explains_the_disabled_plugin(self):
         self.other_installation()
         self.assertEqual(self.install(apps=("claude",), dry_run=True, instance="personal"), 0, "\n".join(self.lines))
         self.assertTrue(any("claude plugin disable tinker@tinker-personal --scope user" in line
@@ -1902,7 +2049,8 @@ class InstanceTests(InstallCase):
         self.assertFalse((self.home / ".tinker-personal").exists())
         self.lines.clear()
         self.assertEqual(self.install(apps=("claude",), skip_cli=True, instance="personal"), 0, "\n".join(self.lines))
-        self.assertTrue(any(line.endswith("claude plugin disable tinker@tinker-personal --scope user")
+        self.assertTrue(any("--app claude --instance personal" in line and
+                            "Keep this plugin disabled while another Tinker is enabled." in line
                             for line in self.steps("Pending")), "\n".join(self.lines))
 
     def test_its_own_plugin_id_enabled_without_its_records_is_refused(self):

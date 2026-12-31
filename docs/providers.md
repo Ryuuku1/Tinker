@@ -279,10 +279,17 @@ the staged hook must deny a tamper payload through the own shell of each app in 
 run and each app already running the shared runtime. Files are replaced behind a
 journal that restores the previous files if a replacement fails, and an interrupted
 run is recovered by the next one. Codex is re-registered by removing and adding the
-plugin: if the add fails, Codex runs without Tinker's hooks until the recorded
-recovery command succeeds. Installation is per app and never
-atomic across apps: `status` shows each app as current, stale or not activated, with
-its registration (`enabled`, `disabled`, `unknown`) and any recovery command. An app
+plugin: if the add fails, Codex runs without Tinker's hooks until registration
+succeeds and a compatible host discovers the trusted hooks. Installation is per app
+and never atomic across apps: `status` shows each app as current, stale or not activated,
+with its registration (`enabled`, `disabled`, `unknown`) and any recovery guidance.
+For a pending app, re-run the installer yourself in a trusted terminal from the same
+checkout, using the indicated `--app` and, for a named installation, `--instance`;
+retain any selected `--home` and `--python` options. Omit `--skip-app-cli` when you
+want native registration. Printed host commands in a plan or failure report are
+diagnostics, not shell-escaped commands to copy. After recovery, check the installer
+result and restart the host; Codex needs a compatible host and a review of the
+discovered Tinker hooks before trusting them. An app
 whose settings cannot be read is refused while another Tinker installation might be
 enabled there. The installer also refuses an app where another Tinker installation is
 enabled, including one that uses this plugin's id or folder without this installer's
@@ -292,7 +299,9 @@ checkout in project mode: the runtime ignores the other installation's `config.j
 takes the checkout as its root, and `status` says whose home it is.
 
 Uninstall removes an app's files once its CLI or its own settings show the plugin
-gone; the bundle stays while Claude or Codex still registers it. It never deletes
+gone; the bundle stays while Claude or Codex still registers it. If removal is not
+confirmed, retry with `--uninstall` and the indicated app and instance, not the
+default all-app removal. It never deletes
 the runtime script: open chats keep running it, and a missing script makes Python
 exit 2, which Claude and Codex treat as a block. `apps.json` stays as the runtime's
 ownership record. Keep the instance's home and runtime while any of its apps remain

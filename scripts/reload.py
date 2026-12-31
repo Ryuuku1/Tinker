@@ -682,10 +682,12 @@ def project(argv, instance):
         elif name in data:
             raise ValueError(f"already registered: {name}")
         elif args.action == "add" and len(values) == 1:
-            top = native_path(values[0], "rev-parse", "--show-toplevel")
-            if not top or not runtime.inside(values[0], top):
-                raise ValueError(f"not a Git repository: {values[0]}")
-            data[name] = str(top)
+            # Names identify repositories, not disposable linked worktrees. Use
+            # the same verified main checkout that reload will operate on.
+            selected = main_worktree(values[0])
+            if not selected:
+                raise ValueError(f"could not verify the main Git worktree: {values[0]}")
+            data[name] = str(selected[0])
         elif args.action == "group" and values and all(isinstance(data.get(key), str) for key in values):
             data[name] = list(dict.fromkeys(values))
         else:

@@ -41,6 +41,72 @@ def working_directory(path):
         os.chdir(before)
 
 
+class ProjectRegistryPathsTests(unittest.TestCase):
+    """Repository aliases remain useful when a linked checkout is retired."""
+
+    def setUp(self):
+        # Paths and registry snapshots are synthetic; no Git call or write is needed.
+        self.main = Path.cwd() / "fixture-main"
+        self.linked = Path.cwd() / "fixture-linked"
+        self.common = self.main / ".git"
+        self.file = Path.cwd() / "fixture-registry.json"
+        self.selection = (self.main, self.common, [])
+
+    def test_new_names_remember_the_verified_main_checkout(self):
+        for selected, top in ((self.main, self.main), (self.main / "nested", self.main),
+                              (self.linked, self.linked), (self.linked / "nested", self.linked)):
+            with self.subTest(selected=selected):
+                data = {}
+                with mock.patch.object(reload, "registry_file", return_value=self.file), \
+                        mock.patch.object(reload, "state_lock", return_value=contextlib.nullcontext()), \
+                        mock.patch.object(reload, "registry", return_value=(self.file, data)), \
+                        mock.patch.object(reload, "main_worktree", return_value=self.selection) as resolve, \
+                        mock.patch.object(reload, "native_path", return_value=top), \
+                        mock.patch.object(reload.runtime, "inside", return_value=True), \
+                        mock.patch.object(reload.runtime, "write_json") as save:
+                    self.assertEqual(reload.project(["add", "app", str(selected)], "personal"), 0)
+                    self.assertEqual(data, {"app": str(self.main)})
+                    save.assert_called_once_with(self.file, {"app": str(self.main)})
+                    resolve.assert_called_once_with(str(selected))
+
+                    # The linked checkout is no longer available but the main
+                    # checkout remains verified. A new named project still resolves.
+                    resolve.reset_mock()
+                    resolve.side_effect = lambda path: self.selection if path == str(self.main) else None
+                    self.assertEqual(list(reload.targets(["@app"], "personal")), [str(self.main)])
+                    resolve.assert_called_once_with(str(self.main))
+
+    def test_unverified_main_is_not_registered(self):
+        data = {"existing": str(self.main)}
+        with mock.patch.object(reload, "registry_file", return_value=self.file), \
+                mock.patch.object(reload, "state_lock", return_value=contextlib.nullcontext()), \
+                mock.patch.object(reload, "registry", return_value=(self.file, data)), \
+                mock.patch.object(reload, "main_worktree", return_value=None), \
+                mock.patch.object(reload, "native_path", return_value=self.linked), \
+                mock.patch.object(reload.runtime, "inside", return_value=True), \
+                mock.patch.object(reload.runtime, "write_json") as save:
+            with self.assertRaisesRegex(ValueError, "could not verify the main Git worktree"):
+                reload.project(["add", "app", str(self.linked)], "personal")
+            self.assertEqual(data, {"existing": str(self.main)})
+            save.assert_not_called()
+
+    def test_existing_names_and_direct_targets_are_not_rewritten(self):
+        data = {"old": str(self.linked), "pair": ["old"]}
+        out = io.StringIO()
+        with mock.patch.object(reload, "registry", return_value=(self.file, data)), \
+                mock.patch.object(reload, "main_worktree", return_value=self.selection) as resolve, \
+                mock.patch.object(reload, "state_lock") as lock, \
+                mock.patch.object(reload.runtime, "write_json") as save, contextlib.redirect_stdout(out):
+            self.assertEqual(reload.project(["list"], "personal"), 0)
+            self.assertEqual(out.getvalue().splitlines(), [f"@old: {self.linked}", "@pair: old"])
+            resolve.assert_not_called()
+            lock.assert_not_called()
+            self.assertEqual(list(reload.targets(["@pair", str(self.main)], "personal")), [str(self.linked)])
+            self.assertEqual(list(reload.targets([str(self.linked)], "personal")), [str(self.linked)])
+            self.assertEqual(data, {"old": str(self.linked), "pair": ["old"]})
+            save.assert_not_called()
+
+
 class ReloadTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

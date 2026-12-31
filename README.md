@@ -7,7 +7,7 @@ repository it is for. It sizes the job, brings in only the specialists it needs
 the work you authorized, and hands back the result with its evidence: the gates it
 ran, what failed or was skipped, and what is still open. Nothing runs outside your
 app: no daemon, server or launcher. Tinker works on any number of unrelated projects;
-it keeps no list of them, and each project carries its own facts.
+it keeps no automatic project list, and each project carries its own facts.
 
 | You ask for | You get back |
 | --- | --- |
@@ -439,6 +439,10 @@ directly. With no targets, reload uses the current repository. It validates all
 names and repositories before fetching, then handles each checkout separately.
 It preserves linked worktrees with active, paused or blocked Tinker checkpoints.
 Use `--keep` for work outside Tinker. Preview still fetches with prune.
+`tinker project add NAME PATH` remembers the repository's verified main checkout,
+even when PATH selects a linked worktree that reload may later retire. Existing
+names are not rewritten. If an older name points to a removed worktree, remove
+and re-add the name at the main checkout (recreate any groups that used it).
 `tinker project remove NAME` forgets a name without deleting files. Remove groups
 before their members. The registry lives in the checkout's ignored `.tinker/projects/`.
 On a local filesystem with reliable native locks, cooperating project commands
@@ -653,7 +657,9 @@ The installer renders a small bundle under `~/.tinker/` (`~/.tinker-<name>/` wit
 registers it with `claude`, `codex` and as an Antigravity plugin. It replaces or
 deletes only files it recorded with their hash, restores the previous files if an
 update fails, and reports each app separately: one app can be current while another
-is stale or waiting for a recovery command. Force pushes, protected-branch pushes,
+is stale or waiting for a scoped installer retry. Recovery guidance identifies the
+app and instance; repeat the same home and interpreter options in your terminal.
+Force pushes, protected-branch pushes,
 remote branch deletion, discarding work, recursive deletes, remote changes, publishing
 and credential changes are gated, while local branch, worktree and `restore` cleanup
 runs without a gate prompt in attended chats. In Claude Code and Codex

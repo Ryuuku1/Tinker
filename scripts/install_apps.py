@@ -796,7 +796,7 @@ class Installer:
             return False
         exe = shutil.which(name)
         if not exe:
-            self.step(app, "Skipped", f"{name} is not on PATH; run later: {shown}")
+            self.step(app, "Skipped", f"{name} is not on PATH; command not run: {shown}")
             return False
         env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), **(env or {}))
         try:
@@ -985,19 +985,11 @@ class Installer:
                          registration="unknown", recovery=None)
 
     def recovery(self, app):
-        bundle = self.state / "plugin"
-        if app == "claude":
-            off = f"; claude plugin disable {self.plugin_id} --scope user" if app in self.beside else ""
-            return f"claude plugin marketplace add {bundle}; claude plugin install {self.plugin_id} --scope user{off}"
-        return (f"codex plugin marketplace add {bundle}; codex plugin add {self.plugin_id}; then restart a compatible "
-                "Codex host, verify the Tinker hooks appear in /hooks, and trust them")
+        return tinker_runtime.install_recovery_guidance(app, self.instance)
 
     def antigravity_recovery(self, registration):
-        if registration == "disabled":
-            return f"enable {self.names['folder']} in Antigravity, then re-run the installer with --app antigravity"
-        if registration == "unknown":
-            return "verify Antigravity's plugin settings, then re-run the installer with --app antigravity"
-        return "re-run the installer with --app antigravity to confirm activation"
+        return tinker_runtime.install_recovery_guidance("antigravity", self.instance,
+                                                        registration=registration, files_active=True)
 
     def switch(self, app):
         """How to make this installation the enabled one in Claude, everywhere or in one project."""
@@ -1217,7 +1209,7 @@ class Installer:
                 if registered:
                     recovery = None
                 elif not files_active:
-                    recovery = "re-run the installer"
+                    recovery = tinker_runtime.install_retry_guidance(app, self.instance)
                 else:
                     recovery = self.antigravity_recovery(registration)
             else:
@@ -1227,7 +1219,8 @@ class Installer:
                 registration = self.registration(app)
                 previous = entry.get("activated")
                 # Registering after a failed activation would load the restored, older files: re-run instead.
-                recovery = None if registered else self.recovery(app) if files_active else "re-run the installer"
+                recovery = None if registered else self.recovery(app) if files_active else \
+                    tinker_runtime.install_retry_guidance(app, self.instance)
             entry.update(rendered=rendered, activated=rendered if registered else previous,
                          registration=registration, recovery=recovery)
             if app == "codex" and "agents" in active:
@@ -1392,10 +1385,11 @@ class Installer:
             plugins = self.plugins(app) if app != "antigravity" else None
             removed = state == "disabled" if app == "antigravity" else isinstance(plugins, dict) and not plugins
             if not removed:
+                retry = tinker_runtime.install_retry_guidance(app, self.instance, uninstall=True)
                 self.step(app, "Kept", f"registration {state}, not confirmed removed; " + (
                     "files it could not remove stay in its plugin folder, so Antigravity may still load them; remove "
-                    "them yourself, then re-run --uninstall" if app == "antigravity" else
-                    f"its files stay so the app keeps working. Remove {self.plugin_id} with the app, then re-run --uninstall"))
+                    f"them yourself, then {retry}" if app == "antigravity" else
+                    f"its files stay so the app keeps working. Remove {self.plugin_id} with the app, then {retry}"))
                 self.failed = True
                 continue
             if app in ("claude", "codex"):
