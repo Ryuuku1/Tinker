@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1143,6 +1144,134 @@ class UsageReportTests(unittest.TestCase):
         self.assert_response_usage(host, 1, 1, 0.0002)
         self.assertEqual(host["usage_quality"]["unidentified_snapshots"], 1)
         self.assertTrue(host["usage_quality"]["partial"])
+
+    def make_scope_link(self, path, destination):
+        try:
+            path.symlink_to(destination, target_is_directory=destination.is_dir())
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlink unavailable on this test host: {error}")
+
+    def test_linked_descendants_are_not_read_and_do_not_change_attribution(self):
+        local_claude = self.write(self.project / "parent.jsonl",
+                                  [assistant("local", "local", timestamp=at(), input_tokens=31)])
+        local_codex = self.codex_snapshot("ordinary", "ordinary", [self.counters(47)], session="ordinary")
+        outside = Path(self.tmp.name) / "outside-selected-roots"
+        external_claude = self.write(outside / "foreign.jsonl",
+                                     [assistant("external", "external", timestamp=at(), input_tokens=700)])
+        external_codex = self.write(outside / "rollout-foreign.jsonl", [
+            {"type": "session_meta", "payload": {"id": "external", "session_id": "external"}},
+            self.codex_count_event(self.counters(900)),
+        ])
+        helper = self.project / "parent" / "subagents"
+        helper.mkdir(parents=True)
+        self.make_scope_link(helper / "agent-linked.jsonl", external_claude)
+        self.make_scope_link(self.claude / "linked-project", outside)
+        self.make_scope_link(self.codex / "rollout-linked.jsonl", external_codex)
+        self.make_scope_link(self.codex / "linked-date", outside)
+        with mock.patch.object(usage_report, "read_jsonl", wraps=usage_report.read_jsonl) as read:
+            report = usage_report.build_report(7, self.claude, self.codex)
+        self.assertCountEqual([call.args[0] for call in read.call_args_list], [local_claude, local_codex])
+        claude, codex = report["hosts"][:2]
+        self.assertEqual((claude["workflows"][0]["input"], codex["workflows"][0]["input"]), (31, 47))
+        self.assertEqual(claude["cache"]["helpers"]["requests"], 0)
+        for host in (claude, codex):
+            self.assertEqual(host["usage_quality"]["skipped_redirected_entries"], 2)
+            self.assertFalse(host["usage_quality"]["partial"])
+        text = usage_report.render(report)
+        self.assertEqual(text.count("Skipped 2 linked/reparse descendant entries without following them."), 2)
+        self.assertNotIn(str(outside), text)
+        self.assertNotIn(str(outside), json.dumps(report))
+
+    def test_reparse_directory_and_leaf_are_skipped_before_descent_or_read(self):
+        local_claude = self.write(self.project / "ordinary.jsonl",
+                                  [assistant("local", "local", timestamp=at(), input_tokens=31)])
+        local_codex = self.codex_snapshot("ordinary", "ordinary", [self.counters(47)], session="ordinary")
+        blocked_project = self.claude / "redirected-project"
+        blocked_date = self.codex / "redirected-date"
+        blocked_claude_leaf = self.write(self.project / "redirected.jsonl",
+                                         [assistant("ignored", "ignored", timestamp=at(), input_tokens=700)])
+        blocked_codex_leaf = self.write(self.codex / "rollout-redirected.jsonl", [
+            {"type": "session_meta", "payload": {"id": "ignored", "session_id": "ignored"}},
+            self.codex_count_event(self.counters(900)),
+        ])
+        self.write(blocked_project / "hidden.jsonl", [assistant("hidden", "hidden", timestamp=at(), input_tokens=800)])
+        self.write(blocked_date / "rollout-hidden.jsonl", [
+            {"type": "session_meta", "payload": {"id": "hidden", "session_id": "hidden"}},
+            self.codex_count_event(self.counters(1100)),
+        ])
+        blocked = {blocked_project, blocked_date, blocked_claude_leaf, blocked_codex_leaf}
+        lstat, iterdir = Path.lstat, Path.iterdir
+
+        def inspect_path(path):
+            result = lstat(path)
+            if path in blocked:
+                return mock.Mock(st_mode=result.st_mode, st_mtime=result.st_mtime, st_file_attributes=0x400)
+            return result
+
+        def children(path):
+            self.assertNotIn(path, blocked)
+            return iterdir(path)
+
+        with mock.patch.object(Path, "lstat", new=inspect_path), \
+                mock.patch.object(Path, "iterdir", new=children), \
+                mock.patch.object(usage_report, "read_jsonl", wraps=usage_report.read_jsonl) as read:
+            report = usage_report.build_report(7, self.claude, self.codex)
+        self.assertCountEqual([call.args[0] for call in read.call_args_list], [local_claude, local_codex])
+        for host, expected in zip(report["hosts"][:2], (31, 47)):
+            self.assertEqual(host["workflows"][0]["input"], expected)
+            self.assertEqual(host["usage_quality"]["skipped_redirected_entries"], 2)
+            self.assertFalse(host["usage_quality"]["partial"])
+
+    def test_deliberately_selected_root_aliases_remain_supported(self):
+        self.write(self.project / "ordinary.jsonl", [assistant("local", "local", timestamp=at(), input_tokens=31)])
+        self.codex_snapshot("ordinary", "ordinary", [self.counters(47)], session="ordinary")
+        claude_alias, codex_alias = Path(self.tmp.name) / "claude-alias", Path(self.tmp.name) / "codex-alias"
+        self.make_scope_link(claude_alias, self.claude)
+        self.make_scope_link(codex_alias, self.codex)
+        report = usage_report.build_report(7, claude_alias, codex_alias)
+        for host, expected in zip(report["hosts"][:2], (31, 47)):
+            self.assertEqual(host["workflows"][0]["input"], expected)
+            self.assertNotIn("skipped_redirected_entries", host["usage_quality"])
+
+    def test_discovery_preserves_platform_matching_and_file_cutoff(self):
+        now = time.time()
+        files = [self.write(self.project / filename, []) for filename in
+                 ("ordinary.jsonl", "upper.JSONL", "rollout-ordinary.jsonl", "Rollout-upper.JSONL", "other.txt")]
+        old = self.write(self.project / "rollout-old.jsonl", [])
+        for path in files:
+            os.utime(path, (now - 60, now - 60))
+        os.utime(old, (now - 8 * 86400, now - 8 * 86400))
+        for pattern in ("*.jsonl", "rollout-*.jsonl"):
+            with self.subTest(pattern=pattern), mock.patch.object(usage_report.time, "time", return_value=now):
+                expected = sorted(path for path in self.claude.rglob(pattern)
+                                  if path.is_file() and path.stat().st_mtime >= now - 7 * 86400)
+                self.assertEqual(usage_report.recent(self.claude, pattern, 7), expected)
+
+    def test_empty_explicit_host_directory_is_rejected_before_report(self):
+        for flag in ("--claude-dir", "--codex-dir"):
+            for options in ((flag, ""), (flag + "=",)):
+                with self.subTest(options=options), mock.patch.object(usage_report, "build_report") as report, \
+                        contextlib.redirect_stderr(io.StringIO()) as error:
+                    with self.assertRaises(SystemExit) as exc:
+                        usage_report.main(list(options))
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("non-empty directory path", error.getvalue())
+                    report.assert_not_called()
+
+    def test_directory_options_preserve_default_dot_whitespace_and_missing_paths(self):
+        home = Path(self.tmp.name)
+        with mock.patch.object(Path, "home", return_value=home), \
+                mock.patch.object(usage_report, "build_report", return_value={}) as report, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(usage_report.main(["--json"]), 0)
+            report.assert_called_once_with(7, str(home / ".claude" / "projects"), str(home / ".codex" / "sessions"))
+            report.reset_mock()
+            self.assertEqual(usage_report.main(["--json", "--claude-dir", ".", "--codex-dir", " "]), 0)
+            report.assert_called_once_with(7, ".", " ")
+            report.reset_mock()
+            missing = str(home / "missing")
+            self.assertEqual(usage_report.main(["--json", "--claude-dir", missing, "--codex-dir", missing]), 0)
+            report.assert_called_once_with(7, missing, missing)
 
     def test_json_output_shape(self):
         self.write(self.project / "s1.jsonl", [assistant("m1", "r1")])

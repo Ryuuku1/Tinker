@@ -2,8 +2,11 @@
 
     python scripts/usage_report.py [--days 7] [--json] [--cache-detail] [--claude-dir DIR] [--codex-dir DIR]
 
-Claude Code: every *.jsonl under the projects folder (subagent transcripts count toward their parent session) changed
-in the last N days; one compatible observed usage receipt per response across eligible files. A session is attributed
+Both hosts scan ordinary descendants of their selected roots (the roots themselves may be aliases); linked/reparse
+entries below those roots are skipped without following them; the optional diagnostic counts observed skipped entries,
+not missing transcripts. Pathname checks are not atomic with concurrent filesystem changes.
+Claude Code: *.jsonl under the projects folder (subagent transcripts count toward their parent session) changed in
+the last N days; one compatible observed usage receipt per response across eligible files. A session is attributed
 to the first Tinker workflow it used (a Skill tool call or slash command naming tinker); a plain tinker is the front door; anything else is "other". The workflow
 table counts resolved responses in those files, so a chat that began before the window counts in full. The cache lines count
 only requests made inside the window, by request time, each response once across all files: the share read from the
@@ -26,6 +29,7 @@ import argparse
 import json
 import math
 import re
+import stat
 import statistics
 import sys
 import time
@@ -429,16 +433,31 @@ def read_claude_session(files, session, ledger=None, seen=None):
                     session["cost"] += cost
 
 
-def recent(directory, pattern, days):
+def recent(directory, pattern, days, scope=None):
     cutoff = time.time() - days * 86400
     found = []
-    if Path(directory).is_dir():
-        for path in Path(directory).rglob(pattern):
+    root = Path(directory)
+    pending = [root] if root.is_dir() else []
+    # Only the selected root may be an alias. Inspect descendants before descending or reading.
+    while pending:
+        folder = pending.pop()
+        try:
+            children = list(folder.iterdir())
+        except OSError:
+            continue
+        for path in children:
             try:
-                if path.is_file() and path.stat().st_mtime >= cutoff:
-                    found.append(path)
+                info = path.lstat()
             except OSError:
                 continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                if scope is not None:
+                    scope["skipped_redirected_entries"] = scope.get("skipped_redirected_entries", 0) + 1
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) and path.match(pattern) and info.st_mtime >= cutoff:
+                found.append(path)
     return sorted(found)
 
 
@@ -707,7 +726,8 @@ def codex_sessions(directory, days, quality=None):
                              "conflicting_threads", "deduplicated_snapshots", "context_window_limited_threads",
                              "incomplete_event_threads"), 0)
     by_thread, forked, observed_threads = {}, set(), set()
-    for path in recent(directory, "rollout-*.jsonl", days):
+    scope = {}
+    for path in recent(directory, "rollout-*.jsonl", days, scope):
         thread, root, workflow, history, invalid, fork, limited, incomplete_event = read_codex_file(path)
         if thread and fork:
             forked.add(thread)
@@ -755,6 +775,8 @@ def codex_sessions(directory, days, quality=None):
         session["output"] += output
     if quality is not None:
         quality.update(observed, partial=any(value for key, value in observed.items() if key != "deduplicated_snapshots"))
+        quality.pop("skipped_redirected_entries", None)
+        quality.update(scope)
     return list(groups.values())
 
 
@@ -783,7 +805,9 @@ def aggregate(sessions, priced):
 
 
 def build_report(days, claude_dir, codex_dir):
-    ledger = claude_ledger(recent(claude_dir, "*.jsonl", days), Path(claude_dir))
+    scope = {}
+    ledger = claude_ledger(recent(claude_dir, "*.jsonl", days, scope), Path(claude_dir))
+    ledger[3].update(scope)
     claude_rows, unpriced = aggregate(claude_sessions(claude_dir, days, ledger), True)
     codex_quality = {}
     codex_rows, _ = aggregate(codex_sessions(codex_dir, days, codex_quality), False)
@@ -863,6 +887,9 @@ def render(report, cache_detail=False):
                            "only observed compatible pre-event prefixes are counted.")
             if quality.get("deduplicated_snapshots"):
                 out.append(f"Deduplicated {quality['deduplicated_snapshots']} compatible thread snapshot(s).")
+        skipped = host.get("usage_quality", {}).get("skipped_redirected_entries", 0)
+        if skipped:
+            out.append(f"Skipped {skipped} linked/reparse descendant entries without following them.")
         out.append("| Workflow | Sessions | Requests | Avg context | Output | Est. USD | USD/session |")
         out.append("| --- | --- | --- | --- | --- | --- | --- |")
         for row in host["workflows"]:
@@ -879,14 +906,20 @@ def render(report, cache_detail=False):
     return "\n".join(out)
 
 
+def selected_directory(value):
+    if not value:
+        raise argparse.ArgumentTypeError("must be a non-empty directory path (use '.' explicitly for the current directory)")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--days", type=int, default=7,
                         help="workflows: transcripts changed in the last N days; cache lines: requests made in them")
     parser.add_argument("--cache-detail", action="store_true", help="add tool-call shares and every folder's first request")
     parser.add_argument("--json", action="store_true", help="print JSON instead of tables")
-    parser.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
-    parser.add_argument("--codex-dir", default=str(Path.home() / ".codex" / "sessions"))
+    parser.add_argument("--claude-dir", type=selected_directory, default=str(Path.home() / ".claude" / "projects"))
+    parser.add_argument("--codex-dir", type=selected_directory, default=str(Path.home() / ".codex" / "sessions"))
     args = parser.parse_args(argv)
     report = build_report(args.days, args.claude_dir, args.codex_dir)
     print(json.dumps(report, indent=2) if args.json else render(report, args.cache_detail))

@@ -347,8 +347,12 @@ temp root to run concurrent cleanup against the same targets.
 `--dry-run` never creates the guard or lease; a preview without one is advisory
 and is not serialized with another sweep.
 
-`usage_report.py` reads
-Claude Code and Codex session logs; Claude rows are priced at list prices, Codex rows
+`usage_report.py` reads ordinary descendant files under the selected Claude Code and
+Codex session-log roots (the roots themselves may be aliases). Linked/reparse descendants
+are skipped without following them. If encountered, the report counts skipped entries,
+not missing transcripts; pathname checks are not atomic with concurrent filesystem changes.
+An explicit empty `--claude-dir` or `--codex-dir` is rejected; use `.` intentionally for the
+current directory. Claude rows are priced at list prices, Codex rows
 show tokens only, and Antigravity is not measured. Claude workflow and cache views share
 one observed compatible usage receipt per response identity across eligible files,
 including resumed copies and cumulative streaming observations. Unidentifiable or
