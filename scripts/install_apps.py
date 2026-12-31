@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -502,8 +503,45 @@ def digest(files):
     return total.hexdigest()
 
 
-def is_link(path):
-    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+def lexical_parts(folder, path):
+    """Exact relative components; None for a different or ambiguous lexical root."""
+    folder, path = Path(folder), Path(path)
+    try:
+        parts = path.relative_to(folder).parts
+    except ValueError:
+        return None
+    if ".." in parts or path.parts[:len(folder.parts)] != folder.parts:
+        return None
+    return parts
+
+
+def managed_path(home, path, directory=False):
+    """Classify a direct managed descendant without following links below the selected home.
+
+    The user-selected home itself may be an alias. An unreadable, special, linked or out-of-scope
+    component is unsafe, not absent; these pathname checks are not atomic with later operations.
+    """
+    home, path = Path(home), Path(path)
+    parts = lexical_parts(home, path)
+    if not parts:
+        return "unsafe"
+    current = home
+    for i, part in enumerate(parts):
+        current /= part
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            return "absent"
+        except (OSError, ValueError):
+            return "unsafe"
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+            return "unsafe"  # Windows junctions/reparse points, including on Python 3.11
+        if directory or i < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                return "unsafe"
+        elif not stat.S_ISREG(st.st_mode):
+            return "unsafe"
+    return "directory" if directory else "file"
 
 
 class Installer:
@@ -526,10 +564,13 @@ class Installer:
         self.beside = {}  # app -> the other Tinker plugin ids that stay enabled there; ours is installed but off
         self.state = self.home / self.names["home"]
         self.apps_file = self.state / "apps.json"
-        status, previous = tinker_runtime.read_state(self.apps_file)
+        if managed_path(self.home, self.apps_file) == "unsafe":
+            status, previous = "unsafe", None
+        else:
+            status, previous = tinker_runtime.read_state(self.apps_file)
         if status == "ok" and tinker_runtime.foreign_records(previous):
             status, previous = "foreign", None  # another installation's records: never read, never rewritten
-        self.unreadable = status in ("unreadable", "foreign")
+        self.unreadable = status in ("unreadable", "foreign", "unsafe")
         self.records = status
         self.previous = previous or {}
         files, pending, apps = (self.previous.get(k) for k in ("files", "pending", "apps"))
@@ -541,6 +582,7 @@ class Installer:
         artifacts = self.previous.get("artifacts")
         self.artifacts = dict(artifacts) if isinstance(artifacts, dict) else {}
         self.staging, self.staged_count = None, 0
+        self.keep_staging = False
 
     def step(self, app, action, detail):
         self.steps.append((app, action, detail))
@@ -551,24 +593,36 @@ class Installer:
     def owner(self, path):
         """'absent', 'owned' (recorded and unmodified, or mid-activation), 'changed' or 'foreign'."""
         path = Path(path)
-        if not path.exists() and not is_link(path):
-            return "absent"
-        if is_link(path) or not path.is_file():
+        kind = managed_path(self.home, path)
+        if kind != "file":
+            return "absent" if kind == "absent" else "foreign"
+        try:
+            current = sha256(path.read_bytes())
+        except OSError:
             return "foreign"
-        key, current = str(path), sha256(path.read_bytes())
+        key = str(path)
         if self.files.get(key) == current or current in self.pending.get(key, []):
             return "owned"
         return "changed" if key in self.files or key in self.pending else "foreign"
 
     def recorded_under(self, folder):
-        return sorted({p for p in (*self.files, *self.pending) if Path(p).is_relative_to(folder)})
+        return sorted({p for p in (*self.files, *self.pending) if lexical_parts(folder, p)})
+
+    def ambiguous_recorded_under(self, folder):
+        # Windows Path containment folds case even on a case-sensitive directory.
+        # Do not silently drop such records, or delete an exact record which might alias them.
+        return sorted({p for p in (*self.files, *self.pending)
+                       if Path(p).is_relative_to(folder) and not lexical_parts(folder, p)})
 
     def conflicts(self, files, folder=None):
         """Why a unit cannot be activated. Nothing is written."""
-        if folder is not None and (folder.exists() or is_link(folder)):
-            if is_link(folder) or not folder.is_dir():
-                return [f"{folder} is a link or a file; move it away and re-run"]
-            if not self.recorded_under(folder) and any(folder.iterdir()):
+        if folder is not None:
+            if self.ambiguous_recorded_under(folder):
+                return [f"{folder} has ambiguous recorded path spellings; repair the records and re-run"]
+            kind = managed_path(self.home, folder, directory=True)
+            if kind == "unsafe":
+                return [f"{folder} cannot be checked through ordinary managed directories; repair the path and re-run"]
+            if kind == "directory" and not self.recorded_under(folder) and any(folder.iterdir()):
                 return [f"{folder} exists and holds nothing recorded as Tinker's; move it away and re-run"]
         found = []
         for path in files:
@@ -583,7 +637,10 @@ class Installer:
     def stage(self, files):
         """Write candidates to this run's staging folder and validate them; {target: staged copy}."""
         if self.staging is None:
-            self.staging = self.state / "staging" / f"{os.getpid()}-{os.urandom(4).hex()}"
+            staging = self.state / "staging" / f"{os.getpid()}-{os.urandom(4).hex()}"
+            if managed_path(self.home, staging, directory=True) != "absent":
+                raise ValueError(f"{staging} is not a fresh ordinary managed staging path")
+            self.staging = staging
         staged = {}
         for target, content in files.items():
             data = encode(content)
@@ -594,6 +651,8 @@ class Installer:
                 tomllib.loads(data.decode("utf-8"))
             copy = self.staging / str(self.staged_count) / target.name
             self.staged_count += 1
+            if managed_path(self.home, copy) != "absent":
+                raise ValueError(f"{copy} is not a fresh ordinary managed staging path")
             copy.parent.mkdir(parents=True)
             copy.write_bytes(data)
             if sha256(copy.read_bytes()) != sha256(data):
@@ -602,15 +661,27 @@ class Installer:
         return staged
 
     def activate(self, name, staged, stale=(), top=None):
-        """Replace one unit's files from staging, all or nothing. Returns True when the unit is active."""
-        changed = {t: s for t, s in staged.items() if not (t.is_file() and t.read_bytes() == s.read_bytes())}
-        moved = [str(t) for t in changed if self.owner(t) not in ("absent", "owned")]
-        if moved:  # changed by someone else since preflight: never replace it
-            self.step(name, "Refused", f"{', '.join(moved)} changed during the install; nothing in {name} was replaced")
+        """Activate one unit from staging, rolling back ordinary replacement failures; verify before recording."""
+        # Equality is not ownership: a foreign file (even byte-identical) can appear after preflight.
+        owners = {t: self.owner(t) for t in staged}
+        moved = [str(t) for t, owner in owners.items() if owner not in ("absent", "owned")]
+        if moved:
+            self.step(name, "Refused", f"{', '.join(moved)} changed during the install or is not owned; "
+                                      f"nothing in {name} was replaced")
+            return False
+        try:
+            if any(managed_path(self.home, source) != "file" for source in staged.values()):
+                raise OSError("a staged path is unsafe or missing")
+            data = {t: source.read_bytes() for t, source in staged.items()}
+            expected = {t: sha256(content) for t, content in data.items()}
+            changed = {t: source for t, source in staged.items()
+                       if owners[t] == "absent" or t.read_bytes() != data[t]}
+        except OSError as error:
+            self.step(name, "Failed", f"could not check staged content ({error}); nothing in {name} was replaced")
             return False
         previous = {str(t): self.pending.get(str(t)) for t in changed}
-        for target, source in changed.items():  # journal: every hash that is ours stays ours until it settles
-            known = [self.files.get(str(target)), *self.pending.get(str(target), []), sha256(source.read_bytes())]
+        for target in changed:  # journal: every hash that is ours stays ours until it settles
+            known = [self.files.get(str(target)), *self.pending.get(str(target), []), expected[target]]
             self.pending[str(target)] = list(dict.fromkeys(h for h in known if h))
         self.save()
         done = []
@@ -619,6 +690,8 @@ class Installer:
                 backup = None
                 if target.exists():
                     backup = self.staging / "backup" / name / str(len(done)) / target.name
+                    if managed_path(self.home, backup) != "absent":
+                        raise OSError(f"{backup} is not a fresh ordinary managed backup path")
                     backup.parent.mkdir(parents=True)
                     shutil.copy2(target, backup)
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -638,9 +711,20 @@ class Installer:
             self.save()
             self.step(name, "Failed", f"activation failed ({type(error).__name__}: {error}); previous files restored")
             return False
-        for target in staged:  # every staged file is now on disk exactly as staged
+        try:
+            verified = all(managed_path(self.home, target) == "file" and sha256(target.read_bytes()) == expected[target]
+                           for target in staged)
+        except OSError:
+            verified = False
+        if not verified:
+            # Keep the journal and backups instead of adopting unverified disk bytes or overwriting a raced edit.
+            self.keep_staging = True
+            self.step(name, "Failed", "installed files could not be verified against staged content; "
+                                      "ownership journal and staging copies retained for review")
+            return False
+        for target in staged:
             self.pending.pop(str(target), None)
-            self.files[str(target)] = sha256(target.read_bytes())
+            self.files[str(target)] = expected[target]
         for path in stale:
             self.remove_owned(Path(path), name, top)
         return True
@@ -648,17 +732,22 @@ class Installer:
     # ---- removal
     def remove_owned(self, path, app, top=None):
         """Delete one file only while it is recorded as Tinker's and unmodified."""
+        if top is not None and not lexical_parts(top, path):
+            self.step(app, "Refused", f"{path} has an ambiguous managed unit path; kept")
+            return False
         state = self.owner(path)
         if state == "absent":
             self.forget(path)
             return True
         if state != "owned":
-            self.step(app, "Kept", f"{path} changed since install or is not Tinker's; not removed")
+            self.step(app, "Kept", f"{path} changed since install, is not Tinker's or has an unsafe path; not removed")
             return False
         if not self.dry:
             path.unlink()
             directory = path.parent
-            while top is not None and directory.is_relative_to(top):  # empty folders this removal left behind
+            while top is not None and lexical_parts(top, directory) is not None:  # empty folders left behind
+                if managed_path(self.home, directory, directory=True) != "directory":
+                    break
                 try:
                     directory.rmdir()
                 except OSError:
@@ -673,8 +762,15 @@ class Installer:
 
     def remove_folder(self, folder, app):
         """Remove the recorded, unmodified files under folder; anything else keeps its folder."""
+        if self.ambiguous_recorded_under(folder):
+            self.step(app, "Refused", f"{folder} has ambiguous recorded path spellings; all records and files kept")
+            return False
+        if managed_path(self.home, folder, directory=True) == "unsafe":
+            self.step(app, "Kept", f"{folder} has an unsafe managed path; not removed")
+            return False
         removed = [self.remove_owned(Path(p), app, folder) for p in self.recorded_under(folder)]
-        if not self.dry and folder.is_dir() and any(p.is_file() for p in folder.rglob("*")):
+        if (not self.dry and managed_path(self.home, folder, directory=True) == "directory"
+                and any(p.is_file() for p in folder.rglob("*"))):
             self.step(app, "Kept", f"{folder}: it still holds files Tinker did not write")
         return all(removed)
 
@@ -794,6 +890,8 @@ class Installer:
         return [key for key, value in values.items() if value is True] if isinstance(values, dict) else []
 
     UNKNOWN_RECORDS = {
+        "unsafe": "{} has an unsafe managed path; repair the linked or unreadable descendant of the selected home "
+                  "and re-run. Nothing was changed",
         "unreadable": "{} cannot be read, so which files are Tinker's is unknown; nothing was changed. Repair it "
                       "and re-run",
         "foreign": "{} was written by another Tinker installation (the same product name, another installer), "
@@ -858,7 +956,9 @@ class Installer:
         missing evidence stays missing and never becomes an ownership or activation claim."""
         if self.previous.get("schema") == 2:
             return
-        status, config = tinker_runtime.read_state(self.state / "config.json")
+        config_path = self.state / "config.json"
+        status, config = ("unreadable", None) if managed_path(self.home, config_path) == "unsafe" \
+            else tinker_runtime.read_state(config_path)
         config = config if status == "ok" else {}
         for entry in self.apps.values():
             if "rendered" in entry:
@@ -893,6 +993,29 @@ class Installer:
         return (f"{off}; claude plugin enable {self.plugin_id} --scope user. For one project only, put "
                 f"\"enabledPlugins\": {{{local}}} in its .claude/settings.local.json")
 
+    def recorded_scope_matches(self, app):
+        """Stale app metadata cannot select a different home or Antigravity instance for removal."""
+        entry = self.apps.get(app, {})
+        if app == "antigravity":
+            expected = self.home / ".gemini" / "config" / "plugins" / self.names["folder"]
+            rendered = entry.get("rendered")
+            if rendered is not None and not isinstance(rendered, dict):
+                return False
+            return all(folder is None or folder == "" or isinstance(folder, str) and str(Path(folder)) == str(expected)
+                       for folder in (entry.get("dir"), (rendered or {}).get("dir")))
+        if app == "codex":
+            parent = self.home / ".codex" / "agents"
+            paths = entry.get("agents")
+            paths = [] if paths is None else paths
+            return isinstance(paths, list) and all(isinstance(p, str) and str(Path(p).parent) == str(parent)
+                                                   and re.fullmatch(r"tinker-[a-z][a-z-]*\.toml", Path(p).name)
+                                                   for p in paths)
+        return True
+
+    def refuse_recorded_scope(self, app):
+        self.step(app, "Refused", "recorded paths do not match this home's managed app location; "
+                                  "repair the stale installation records before retrying")
+
     # ---- install
     def install(self, apps):
         apps = list(apps)
@@ -902,6 +1025,9 @@ class Installer:
         for app in list(apps):
             if not self.config_root_matches(app):
                 self.refuse_config_override(app)
+                apps.remove(app)
+            elif not self.recorded_scope_matches(app):
+                self.refuse_recorded_scope(app)
                 apps.remove(app)
         if not apps:
             return self.finish(save=False)
@@ -930,7 +1056,11 @@ class Installer:
         if not apps:
             return self.finish()
         staging = self.state / "staging"
-        for leftover in sorted(staging.iterdir()) if staging.is_dir() else []:
+        staging_kind = managed_path(self.home, staging, directory=True)
+        if staging_kind == "unsafe":
+            self.step("all", "Refused", f"{staging} has an unsafe managed path; repair it and re-run")
+            return self.finish(save=False)
+        for leftover in sorted(staging.iterdir()) if staging_kind == "directory" else []:
             self.step("all", "Noted", f"{leftover} was left by an interrupted install (copies and backups); delete it once this run succeeds")
         version = f"0.3.{time.strftime('%Y%m%d%H%M%S', time.gmtime())}"
         charter = tinker_runtime.charter_digest(self.root)
@@ -1218,13 +1348,23 @@ class Installer:
             if not self.config_root_matches(app):
                 self.refuse_config_override(app)
                 selected.remove(app)
+            elif not self.recorded_scope_matches(app):
+                self.refuse_recorded_scope(app)
+                selected.remove(app)
+            elif app == "antigravity":
+                folder = self.home / ".gemini" / "config" / "plugins" / self.names["folder"]
+                if self.ambiguous_recorded_under(folder):
+                    self.step(app, "Refused", f"{folder} has ambiguous recorded path spellings; repair the records and re-run")
+                    selected.remove(app)
+                elif managed_path(self.home, folder, directory=True) == "unsafe":
+                    self.step(app, "Refused", f"{folder} has an unsafe managed path; repair it and re-run")
+                    selected.remove(app)
         if not selected and self.failed:
             return self.finish(save=False)
         self.migrate()
         for app in selected:
             if app == "antigravity":
-                folder = Path(self.apps[app].get("dir") or (self.apps[app].get("rendered") or {}).get("dir")
-                              or self.home / ".gemini" / "config" / "plugins" / self.names["folder"])
+                folder = self.home / ".gemini" / "config" / "plugins" / self.names["folder"]
                 self.remove_folder(folder, app)
             elif app == "claude":
                 self.cli("claude", "claude", ["plugin", "uninstall", self.plugin_id, "--scope", "user"], may_fail=True)
@@ -1250,11 +1390,15 @@ class Installer:
                 for path in self.apps[app].get("agents") or []:
                     self.remove_owned(Path(path), "codex")
             self.apps.pop(app)
-            self.step(app, "Removed", "registration and rendered files")
-        if not self.dry and not ({"claude", "codex"} & set(self.apps)) and self.recorded_under(self.state / "plugin"):
-            self.remove_folder(self.state / "plugin", "bundle")
-            self.artifacts.pop("bundle", None)
-            self.step("bundle", "Removed", f"{self.state / 'plugin'} (files Tinker wrote)")
+            self.step(app, "Removed", "registration; removable recorded files")
+        bundle = self.state / "plugin"
+        if (not self.dry and not ({"claude", "codex"} & set(self.apps))
+                and (self.recorded_under(bundle) or self.ambiguous_recorded_under(bundle))):
+            if self.remove_folder(bundle, "bundle"):
+                self.artifacts.pop("bundle", None)
+                self.step("bundle", "Removed", f"{bundle} (files Tinker wrote)")
+            else:
+                self.step("bundle", "Kept", "some recorded files were not removed; their ownership records stay")
         if not self.dry and not self.apps:
             self.remove_owned(self.state / "config.json", "all")
             runtime = self.state / "runtime" / "tinker_runtime.py"
@@ -1267,6 +1411,8 @@ class Installer:
     def save(self):
         if self.dry:
             return
+        if managed_path(self.home, self.apps_file) == "unsafe":
+            raise OSError(f"{self.apps_file} has an unsafe managed path; records not written")
         self.state.mkdir(parents=True, exist_ok=True)
         tinker_runtime.write_json(self.apps_file, {"schema": 2, "root": str(self.root), "apps": self.apps,
                                                "artifacts": self.artifacts, "files": self.files, "pending": self.pending})
@@ -1275,11 +1421,16 @@ class Installer:
         if save and not self.dry and (self.previous or self.files or self.apps):
             self.save()
         if cleanup and self.staging is not None:
-            shutil.rmtree(self.staging, ignore_errors=True)  # this run's own copies; activation no longer needs them
-            try:
-                self.staging.parent.rmdir()
-            except OSError:
-                pass
+            kind = managed_path(self.home, self.staging, directory=True)
+            if self.keep_staging or kind == "unsafe":
+                self.step("all", "Kept", f"{self.staging}: retained for review; not removed")
+            elif kind == "directory":
+                shutil.rmtree(self.staging, ignore_errors=True)  # this run's own copies
+                if managed_path(self.home, self.staging.parent, directory=True) == "directory":
+                    try:
+                        self.staging.parent.rmdir()
+                    except OSError:
+                        pass
         width = max((len(a) for a, _, _ in self.steps), default=3)
         for app, action, detail in self.steps:
             self.out(f"{app:<{width}}  {action:<12} {detail}")

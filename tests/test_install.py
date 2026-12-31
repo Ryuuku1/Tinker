@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1283,6 +1284,347 @@ class ActivationTests(InstallCase):
         self.lines.clear()
         self.assertEqual(self.install(skip_cli=True, apps=("claude",)), 1)
         self.assertTrue(any("tinker_runtime.py" in line for line in self.steps("Refused")), "\n".join(self.lines))
+
+
+class ManagedOwnershipTests(InstallCase):
+    """Direct ownership checks use disposable paths, never a real host or its provider CLI."""
+
+    def make_link(self, path, destination):
+        try:
+            path.symlink_to(destination, target_is_directory=destination.is_dir())
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlink unavailable on this test host: {error}")
+
+    def test_descendant_links_preserve_external_files_and_refuse_missing_targets(self):
+        external = self.tmp / "other-checkout"
+        external.mkdir()
+        (external / "SKILL.md").write_bytes(b"identical shipped skill")
+        link = self.home / ".tinker" / "plugin" / "skills"
+        link.parent.mkdir(parents=True)
+        self.make_link(link, external)
+        installer = self.installer(skip_cli=True)
+        existing, absent = link / "SKILL.md", link / "new.md"
+        installed_hash = install_apps.sha256(b"identical shipped skill")
+        installer.files[str(existing)] = installed_hash
+        for path in (existing, absent):
+            with self.subTest(path=path):
+                self.assertEqual(installer.owner(path), "foreign")
+                self.assertTrue(installer.conflicts({path: b"new"}))
+                staged = installer.stage({path: b"new"})
+                self.assertFalse(installer.activate("bundle", staged))
+        self.assertFalse(installer.remove_owned(existing, "bundle", link.parent))
+        self.assertEqual((external / "SKILL.md").read_bytes(), b"identical shipped skill")
+        self.assertFalse((external / "new.md").exists())
+        self.assertEqual(installer.files[str(existing)], installed_hash)
+        # A foreign leaf link with equal bytes must not be adopted as a no-op either.
+        leaf = link.parent / "leaf.md"
+        self.make_link(leaf, external / "SKILL.md")
+        staged = installer.stage({leaf: b"identical shipped skill"})
+        self.assertFalse(installer.activate("bundle", staged))
+        self.assertNotIn(str(leaf), installer.files)
+        self.assertTrue(leaf.is_symlink())
+        self.assertEqual((external / "SKILL.md").read_bytes(), b"identical shipped skill")
+
+    def test_selected_home_alias_remains_supported(self):
+        selected_alias = self.tmp / "selected-home"
+        ordinary = self.home / ".tinker" / "plugin" / "AGENTS.md"
+        ordinary.parent.mkdir(parents=True)
+        ordinary.write_bytes(b"recorded")
+        self.make_link(selected_alias, self.home)
+        through_alias = selected_alias / ordinary.relative_to(self.home)
+        installer = install_apps.Installer(selected_alias, PYTHON, skip_cli=True, out=self.lines.append)
+        installer.files[str(through_alias)] = install_apps.sha256(b"recorded")
+        self.assertEqual(installer.owner(through_alias), "owned")
+        self.assertEqual(ordinary.read_bytes(), b"recorded")
+
+    def test_reparse_descendant_is_refused_without_needing_native_symlink_privilege(self):
+        ordinary = self.home / ".tinker" / "plugin" / "AGENTS.md"
+        ordinary.parent.mkdir(parents=True)
+        ordinary.write_bytes(b"recorded")
+        installer = self.installer(skip_cli=True)
+        installer.files[str(ordinary)] = install_apps.sha256(b"recorded")
+        # A Windows junction is a directory/reparse point, not necessarily a symlink.
+        redirected = ordinary.parent
+        real_lstat = os.lstat
+        r = mock.Mock(st_mode=stat.S_IFDIR, st_file_attributes=0x400)
+        with mock.patch.object(install_apps.os, "lstat",
+                               side_effect=lambda path, *a, **k: r if Path(path) == redirected
+                               else real_lstat(path, *a, **k)), \
+             mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must not read a redirected descendant")):
+            self.assertEqual(installer.owner(ordinary), "foreign")
+        self.assertEqual(ordinary.read_bytes(), b"recorded")
+
+    def test_relative_home_path_scope_uses_only_descendants(self):
+        relative_home = Path("selected-home")
+        target = relative_home / ".tinker" / "plugin" / "AGENTS.md"
+        folder = mock.Mock(st_mode=stat.S_IFDIR, st_file_attributes=0)
+        file = mock.Mock(st_mode=stat.S_IFREG, st_file_attributes=0)
+        with mock.patch.object(install_apps.os, "lstat",
+                               side_effect=lambda path: file if Path(path) == target else folder) as inspect_path:
+            self.assertEqual(install_apps.managed_path(relative_home, target), "file")
+            self.assertEqual(install_apps.managed_path(relative_home, relative_home / ".." / "elsewhere"), "unsafe")
+            self.assertNotIn(mock.call(relative_home), inspect_path.call_args_list)
+
+    def test_windows_casefold_only_unit_records_refuse_without_forgetting(self):
+        # PureWindowsPath folds case for containment even when a native directory is
+        # case-sensitive. Ambiguous spellings may also alias one ordinary Windows file.
+        home = PureWindowsPath("C:/selected-home")
+        folder = home / ".gemini" / "config" / "plugins" / "tinker"
+        exact, ambiguous = folder / "plugin.json", folder.parent / "Tinker" / "plugin.json"
+
+        def fixture(paths, app, directory):
+            installer = object.__new__(install_apps.Installer)
+            installer.home, installer.state = home, home / ".tinker"
+            installer.names = {"folder": "tinker"}
+            installer.plugin_id, installer.marketplace = "tinker@tinker-local", "tinker-local"
+            installer.steps, installer.failed, installer.unreadable, installer.dry = [], False, False, False
+            installer.files = {str(path): "recorded-hash" for path in paths}
+            installer.pending = {}
+            installer.apps = {app: {"dir": str(directory)} if app == "antigravity" else {}}
+            installer.artifacts = {"bundle": {"activated": {"version": "old"}}} if app == "claude" else {}
+            return installer
+
+        self.assertTrue(ambiguous.is_relative_to(folder))
+        self.assertNotEqual(ambiguous.parts[:len(folder.parts)], folder.parts)
+        with mock.patch.object(install_apps, "Path", PureWindowsPath), \
+             mock.patch.object(install_apps, "managed_path", return_value="absent"):
+            installer = fixture((exact, ambiguous), "antigravity", folder)
+            prior = dict(installer.files)
+            self.assertEqual(installer.recorded_under(folder), [str(exact)])
+            self.assertEqual(installer.ambiguous_recorded_under(folder), [str(ambiguous)])
+            with mock.patch.object(installer, "owner", return_value="owned") as owner, \
+                 mock.patch.object(installer, "remove_owned") as remove:
+                self.assertTrue(installer.conflicts({exact: b"new"}, folder))
+                self.assertFalse(installer.remove_folder(folder, "antigravity"))
+                owner.assert_not_called()
+                remove.assert_not_called()
+            self.assertEqual(installer.files, prior)
+            with mock.patch.object(installer, "owner", return_value="absent") as owner:
+                self.assertFalse(installer.remove_owned(ambiguous, "antigravity", folder))
+                owner.assert_not_called()
+            self.assertEqual(installer.files, prior)
+
+            # Exact lexical records still reach normal ownership/removal checks.
+            ordinary = fixture((exact,), "antigravity", folder)
+            with mock.patch.object(ordinary, "remove_owned", return_value=True) as remove:
+                self.assertTrue(ordinary.remove_folder(folder, "antigravity"))
+                remove.assert_called_once()
+                self.assertEqual(str(remove.call_args.args[0]), str(exact))
+
+            # A selected AGY uninstall cannot discard its app record or run a CLI.
+            installer = fixture((exact, ambiguous), "antigravity", folder)
+            prior_apps, prior_files = dict(installer.apps), dict(installer.files)
+            with mock.patch.object(installer, "config_root_matches", return_value=True), \
+                 mock.patch.object(installer, "finish", side_effect=lambda **_: int(installer.failed)) as finish, \
+                 mock.patch.object(installer, "cli") as cli, mock.patch.object(installer, "remove_folder") as remove:
+                self.assertEqual(installer.uninstall(["antigravity"]), 1)
+                finish.assert_called_once_with(save=False)
+                cli.assert_not_called()
+                remove.assert_not_called()
+            self.assertEqual(installer.apps, prior_apps)
+            self.assertEqual(installer.files, prior_files)
+
+            # Even an ambiguous-only orphan bundle retains its artifact and ownership record.
+            bundle = home / ".tinker" / "plugin"
+            other = bundle.parent / "Plugin" / "AGENTS.md"
+            installer = fixture((other,), "claude", bundle)
+            prior_artifacts, prior_files = dict(installer.artifacts), dict(installer.files)
+            with mock.patch.object(installer, "config_root_matches", return_value=True), \
+                 mock.patch.object(installer, "migrate"), mock.patch.object(installer, "cli"), \
+                 mock.patch.object(installer, "registration", return_value="disabled"), \
+                 mock.patch.object(installer, "plugins", return_value={}), \
+                 mock.patch.object(installer, "finish", side_effect=lambda **_: int(installer.failed)), \
+                 mock.patch.object(installer, "remove_owned", return_value=True) as remove:
+                self.assertEqual(installer.uninstall(["claude"]), 1)
+                self.assertEqual([str(call.args[0]) for call in remove.call_args_list],
+                                 [str(home / ".tinker" / "config.json")])
+            self.assertEqual(installer.artifacts, prior_artifacts)
+            self.assertEqual(installer.files, prior_files)
+
+    def test_identical_late_foreign_file_is_not_enrolled_as_owned(self):
+        installer = self.installer(skip_cli=True)
+        target = self.home / ".tinker" / "plugin" / "AGENTS.md"
+        content = b"same candidate content"
+        self.assertEqual(installer.conflicts({target: content}), [])
+        staged = installer.stage({target: content})
+        target.parent.mkdir(parents=True)
+        target.write_bytes(content)  # user creates it after preflight
+        self.assertEqual(installer.owner(target), "foreign")
+        self.assertFalse(installer.activate("bundle", staged))
+        self.assertNotIn(str(target), installer.files)
+        self.assertFalse(installer.remove_owned(target, "bundle"))
+        self.assertEqual(target.read_bytes(), content)
+        # A genuinely recorded previous or pending file remains an eligible no-op.
+        key = str(target)
+        digest = install_apps.sha256(content)
+        installer.pending[key] = [digest]
+        self.assertTrue(installer.activate("bundle", staged))
+        self.assertEqual(installer.files[key], digest)
+        self.assertNotIn(key, installer.pending)
+
+    def test_post_replacement_drift_does_not_record_the_users_bytes(self):
+        installer = self.installer(skip_cli=True)
+        target = self.home / ".tinker" / "plugin" / "AGENTS.md"
+        content = b"our staged content"
+        staged = installer.stage({target: content})
+        real_replace = install_apps.replace
+
+        def replace_then_edit(source, destination):
+            real_replace(source, destination)
+            if destination == target:
+                target.write_bytes(b"user changed this during activation")
+
+        with mock.patch.object(install_apps, "replace", replace_then_edit):
+            self.assertFalse(installer.activate("bundle", staged))
+        self.assertNotIn(str(target), installer.files)
+        self.assertEqual(installer.pending[str(target)], [install_apps.sha256(content)])
+        self.assertTrue(installer.keep_staging)
+        self.assertFalse(installer.remove_owned(target, "bundle"))
+        self.assertEqual(target.read_bytes(), b"user changed this during activation")
+        installer.finish(cleanup=True, save=False)
+        self.assertTrue(installer.staging.is_dir())
+
+    def test_ordinary_owned_activation_rollback_retains_original_revisions(self):
+        installer = self.installer(skip_cli=True)
+        folder = self.home / ".tinker" / "plugin"
+        folder.mkdir(parents=True)
+        first, second = folder / "first.md", folder / "second.md"
+        old = {first: b"first old", second: b"second old"}
+        for path, content in old.items():
+            path.write_bytes(content)
+            installer.files[str(path)] = install_apps.sha256(content)
+        prior = dict(installer.files)
+        staged = installer.stage({first: b"first new", second: b"second new"})
+        real_replace = install_apps.replace
+        failed = False
+
+        def fail_second_once(source, destination):
+            nonlocal failed
+            if destination == second and not failed:
+                failed = True
+                raise PermissionError("fixture replacement failure")
+            real_replace(source, destination)
+
+        with mock.patch.object(install_apps, "replace", fail_second_once):
+            self.assertFalse(installer.activate("bundle", staged))
+        self.assertEqual({p: p.read_bytes() for p in old}, old)
+        self.assertEqual(installer.files, prior)
+        self.assertEqual(installer.pending, {})
+        self.assertFalse(installer.keep_staging)
+        self.assertTrue(any("previous files restored" in detail for _, _, detail in installer.steps))
+
+    def test_copied_stale_app_paths_are_refused_before_removal_or_registration(self):
+        other = self.tmp / "old-home"
+        paths = {
+            "antigravity": other / ".gemini" / "config" / "plugins" / "tinker" / "plugin.json",
+            "codex": other / ".codex" / "agents" / "tinker-engineer.toml",
+        }
+        for path in paths.values():
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"previously recorded external file")
+        state = self.home / ".tinker"
+        state.mkdir()
+        record = state / "apps.json"
+        records = {"apps": {"antigravity": {"dir": str(paths["antigravity"].parent)},
+                            "codex": {"agents": [str(paths["codex"])]}},
+                   "files": {str(p): install_apps.sha256(p.read_bytes()) for p in paths.values()}}
+        record.write_text(json.dumps(records), encoding="utf-8")
+        before = record.read_bytes()
+        with mock.patch.object(install_apps.Installer, "cli") as cli:
+            for action in ("uninstall", "install"):
+                with self.subTest(action=action):
+                    installer = self.installer(skip_cli=True)
+                    self.assertEqual(getattr(installer, action)(["antigravity", "codex"]), 1)
+                    self.assertEqual(record.read_bytes(), before)
+                    cli.assert_not_called()
+        self.assertTrue(all(path.read_bytes() == b"previously recorded external file" for path in paths.values()))
+        # Another AGY instance under the same home must not be selected either.
+        installer = self.installer(skip_cli=True)
+        installer.apps["antigravity"]["dir"] = str(self.home / ".gemini" / "config" / "plugins" / "tinker-personal")
+        self.assertFalse(installer.recorded_scope_matches("antigravity"))
+        named = self.installer(skip_cli=True, instance="personal")
+        named.apps = {"antigravity": {"dir": str(self.home / ".gemini" / "config" / "plugins" / "tinker-personal")},
+                      "codex": {"agents": [str(self.home / ".codex" / "agents" / "tinker-old-role.toml")]}}
+        self.assertTrue(named.recorded_scope_matches("antigravity"))
+        self.assertTrue(named.recorded_scope_matches("codex"))
+
+    def test_linked_record_and_staging_paths_are_not_read_written_or_cleaned(self):
+        external = self.tmp / "external-state"
+        external.mkdir()
+        record = external / "apps.json"
+        record.write_text(json.dumps({"apps": {}, "files": {}, "keep": True}), encoding="utf-8")
+        before = record.read_bytes()
+        state = self.home / ".tinker"
+        self.make_link(state, external)
+        with mock.patch.object(install_apps.tinker_runtime, "read_state",
+                               side_effect=AssertionError("must not read external records")):
+            installer = self.installer(skip_cli=True)
+            self.assertEqual(installer.uninstall([]), 1)
+        self.assertEqual(record.read_bytes(), before)
+        # A state link appearing after the installer inspected its original location cannot be saved through.
+        fresh_home = self.tmp / "fresh-home"
+        fresh_home.mkdir()
+        fresh = install_apps.Installer(fresh_home, PYTHON, skip_cli=True, out=self.lines.append)
+        self.make_link(fresh_home / ".tinker", external)
+        with mock.patch.object(install_apps.tinker_runtime, "write_json") as write:
+            with self.assertRaises(OSError):
+                fresh.save()
+            write.assert_not_called()
+        # A linked staging ancestor is neither a fresh write location nor a cleanup target.
+        another_home = self.tmp / "another-home"
+        staging = another_home / ".tinker" / "staging"
+        staging.parent.mkdir(parents=True)
+        self.make_link(staging, external)
+        other = install_apps.Installer(another_home, PYTHON, skip_cli=True, out=self.lines.append)
+        with self.assertRaises(ValueError):
+            other.stage({another_home / ".tinker" / "plugin" / "AGENTS.md": b"test"})
+        run = external / "run"
+        run.mkdir()
+        sentinel = run / "keep.txt"
+        sentinel.write_bytes(b"not Tinker's staging")
+        other.staging = staging / "run"
+        with mock.patch.object(install_apps.shutil, "rmtree") as remove:
+            other.finish(cleanup=True, save=False)
+            remove.assert_not_called()
+        self.assertEqual(sentinel.read_bytes(), b"not Tinker's staging")
+        self.assertEqual(record.read_bytes(), before)
+
+
+    def test_legacy_config_unsafe_path_is_not_imported_by_unrelated_uninstall(self):
+        for instance in ("", "personal"):
+            state = self.home / install_apps.tinker_runtime.instance_names(instance)["home"]
+            state.mkdir()
+            config, record = state / "config.json", state / "apps.json"
+            version = "legacy-version"
+            legacy = {"apps": {"codex": {"version": version, "registered": True}}, "files": {}}
+            for kind in ("symlink", "reparse", "ordinary"):
+                with self.subTest(instance=instance, kind=kind):
+                    record.write_text(json.dumps(legacy), encoding="utf-8")
+                    digest = "LOCAL-DIGEST" if kind == "ordinary" else "OTHER-HOME-DIGEST"
+                    config.write_text(json.dumps({"version": version, "charter_sha256": digest}), encoding="utf-8")
+                    real_lstat = os.lstat
+                    unsafe = mock.Mock(st_mode=stat.S_IFLNK if kind == "symlink" else stat.S_IFREG,
+                                       st_file_attributes=0x400 if kind == "reparse" else 0)
+
+                    def inspect(path, *args, **kwargs):
+                        if kind != "ordinary" and Path(path) == config:
+                            return unsafe
+                        return real_lstat(path, *args, **kwargs)
+
+                    rt = install_apps.tinker_runtime
+                    with mock.patch.object(install_apps.os, "lstat", side_effect=inspect), \
+                         mock.patch.object(rt, "read_state", wraps=rt.read_state) as read, \
+                         mock.patch.object(install_apps.Installer, "cli") as cli:
+                        installer = self.installer(skip_cli=True, instance=instance)
+                        self.assertEqual(installer.uninstall(["claude"]), 0)
+                        cli.assert_not_called()
+                        self.assertEqual(mock.call(config) in read.call_args_list, kind == "ordinary")
+                    saved = json.loads(record.read_text(encoding="utf-8"))
+                    self.assertEqual(saved["schema"], 2)
+                    revision = {"version": version, "charter_sha256": digest if kind == "ordinary" else None}
+                    self.assertEqual(saved["apps"]["codex"]["rendered"], revision)
+                    self.assertEqual(saved["apps"]["codex"]["activated"], revision)
+                    self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["charter_sha256"], digest)
 
 
 class LegacyInstallStatusTests(InstallCase):

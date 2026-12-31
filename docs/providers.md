@@ -258,7 +258,15 @@ actual shell's quoting syntax if it differs from the example. The Antigravity
 hook path limit above is unchanged.
 
 `~/.tinker/apps.json` records every file written with its hash, and ownership is
-that record alone. Before writing, every unit is checked: an unrecorded or modified
+that record alone: identical unrecorded content does not establish ownership. Direct
+installer file paths are checked through ordinary managed descendants of the selected
+home (the selected home itself may be an alias); linked/reparse or unsafe paths are
+refused or kept, and a stale recorded app location cannot select another home or
+Antigravity instance for removal. A recorded path that only appears to be inside a
+unit (for example, through Windows case folding) is ambiguous: that unit and its
+records are kept. Unsafe legacy config paths do not supply a charter digest when
+migrating older records. These pathname checks are not atomic with concurrent
+filesystem changes. Before writing, every unit is checked: an unrecorded or modified
 file refuses its unit and the apps that need it. Candidates are staged and validated;
 the staged hook must deny a tamper payload through the own shell of each app in the
 run and each app already running the shared runtime. Files are replaced behind a
