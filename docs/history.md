@@ -20,7 +20,9 @@ it first would have its edit run on approval.
 The update was also missed when another command ran it: `echo "$(python
 <Tinker>/scripts/update.py)"` passed without a prompt. Substitutions, subshells,
 `eval`, pipes into Python and launchers such as `timeout` or `Start-Process` are now
-refused too, while text that only mentions the update still passes. A path that code
+refused too, while text that only mentions the update still passes. Literal Git
+grep and log search patterns with an explicit pathspec are distinguished from
+program invocations; ambiguous syntax retains the conservative check. A path that code
 computes (`runpy`, `python "$(...)"`) stays out of reach of a guard that reads text.
 
 ## 2026-12-29: audit evaluation integrity, cleanup and evidence

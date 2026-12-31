@@ -508,6 +508,31 @@ class ClassifierTests(Fixture):
             with self.subTest(command=command):
                 self.assertEqual(self.classify(command, shell)[1], [])
 
+    def test_literal_git_search_patterns_and_pathspecs_are_not_update_invocations(self):
+        for shell in ("posix", "pwsh", "cmd"):
+            for command in (
+                    "git grep -n python -- scripts/update.py",
+                    "git grep -n -e python -- scripts/update.py",
+                    "git log --grep python -- scripts/update.py",
+                    'git --no-pager grep --line-number -e "python" -- "scripts/update.py"',
+                    'git log --grep "python" -- "scripts/update.py"',
+                    "git grep -n documentation -- scripts/update.py"):
+                with self.subTest(command=command, shell=shell):
+                    self.assertEqual(self.classify(command, shell, base=self.root), (set(), []))
+
+    def test_other_git_reads_are_not_recognized_as_literal_search_roles(self):
+        # The new helper is not a blanket Git exemption. Only the supported explicit pattern and path layout qualifies.
+        for shell in ("posix", "pwsh", "cmd"):
+            for command in (
+                    "git status --short",
+                    "git log --oneline -- README.md",
+                    "git grep -n documentation README.md",
+                    "git grep -n -i documentation -- README.md"):
+                with self.subTest(command=command, shell=shell):
+                    segment, = self.tb.lex(command, shell)
+                    self.assertFalse(self.tb._literal_git_search(segment, shell))
+                    self.assertEqual(self.classify(command, shell, base=self.root), (set(), []))
+
     def test_relative_path_after_cd_resolves_against_the_new_directory(self):
         protected = self.home / ".tinker" / "state"
         protected.mkdir(parents=True)

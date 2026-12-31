@@ -848,6 +848,39 @@ def _names_own_update(words, base, shell):
     return bool(script) and any(normalize(word, base, shell) == script for word in words)
 
 
+def _literal_git_search(seg, shell):
+    """Recognize the static query-pattern/pathspec roles of ordinary Git grep and log searches.
+
+    This is only for the visible-argument update check, not an exemption from nested commands,
+    pipes or the rest of the classifier. Keep ambiguous syntax with the original conservative check.
+    """
+    words = seg["words"]
+    if not words or words[0].lower() not in ("git", "git.exe"):
+        return False
+    if re.search(r"[$`%^!;&|<>()#\r\n*?\[\]{}~]", seg["raw"]):
+        return False  # no shell expansion, control syntax or globbing in this literal form
+    args = words[1:]
+    if not read_only(seg, "git", args, shell):
+        return False
+    rest = git_command(args)
+    if not rest or "--" not in rest:
+        return False
+    separator = rest.index("--")
+    query, paths = rest[1:separator], rest[separator + 1:]
+    if not paths or "--" in paths:
+        return False
+    if rest[0] == "grep":
+        while query and query[0] in ("-n", "--line-number"):
+            query = query[1:]
+        if query[:1] == ["-e"]:
+            query = query[1:]
+    elif rest[0] == "log" and query[:1] == ["--grep"]:
+        query = query[1:]
+    else:
+        return False
+    return len(query) == 1 and bool(query[0]) and not query[0].startswith("-")
+
+
 def _hides_update(command, segments, base, shell, unattended, depth):
     """Whether the update runs somewhere other than as a segment's own command: behind another program
     (timeout 60 python ..., Start-Process python ...), through a pipe into Python, or inside $( ), ( ), backticks,
@@ -870,7 +903,8 @@ def _hides_update(command, segments, base, shell, unattended, depth):
             words = " ".join(words).replace(",", " ").split()
         named = _names_own_update(words, base, shell)
         reads = verb in READ_ONLY and not FIND_ACTIONS.intersection(args)
-        if not reads and not UPDATE_READ_ONLY.intersection(words) and _python_runs_update(words, base, shell):
+        if (not reads and not UPDATE_READ_ONLY.intersection(words) and _python_runs_update(words, base, shell)
+                and not _literal_git_search(seg, shell)):
             return True
         # cat update.py | python, echo update.py | xargs python
         if piped and not reads and seg["op"] == "|" and PY_RUNNER_RX.fullmatch(base_name(words[-1] if words else "")):
