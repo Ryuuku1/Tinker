@@ -522,8 +522,8 @@ def spread(values):
     return {"median": int(statistics.median(values)), "p25": values[len(values) // 4], "max": values[-1]}
 
 
-def cache_lines(directory, days, ledger=None):
-    """Prompt-cache measures for requests made in the last N days, by request time."""
+def cache_lines(directory, days, ledger=None, display_costs=None):
+    """Prompt-cache measures by request time; optional unrounded costs for the text display."""
     directory = Path(directory)
     ledger = claude_ledger(recent(directory, "*.jsonl", days), directory) if ledger is None else ledger
     since = ledger[2] - days * 86400
@@ -572,7 +572,8 @@ def cache_lines(directory, days, ledger=None):
                     main["tools"][min(r["tools"], 2)] += 1
                     main["tools"][3] += r["tools"]
                     if history_known and first and index == 0:
-                        folders.setdefault(parts[0], []).append(size)
+                        folder = parts[0] if len(parts) > 1 else (directory.name or ".")
+                        folders.setdefault(folder, []).append(size)
                     if history_known and prev and prev["size"] >= 5_000 and usage["cache_read"] < prev["size"] / 2:
                         if ttl and usage["cache_write"] and r["start"] - prev["end"] > ttl * 60:
                             rebuilds[0] += 1
@@ -593,6 +594,8 @@ def cache_lines(directory, days, ledger=None):
                 prev = {"end": r["end"], "size": size, "model": r["model"]}
     requests = main["requests"] or 1
     main_usd = sum(main["usd"].values())
+    if display_costs is not None:
+        display_costs.update(main["usd"])  # presentation only; keep report fields rounded as before
     return {
         "window": f"requests made in the last {days} days, by request time",
         "main": {
@@ -804,7 +807,7 @@ def aggregate(sessions, priced):
     return result, sorted(unpriced)
 
 
-def build_report(days, claude_dir, codex_dir):
+def build_report(days, claude_dir, codex_dir, display_costs=None):
     scope = {}
     ledger = claude_ledger(recent(claude_dir, "*.jsonl", days, scope), Path(claude_dir))
     ledger[3].update(scope)
@@ -813,13 +816,14 @@ def build_report(days, claude_dir, codex_dir):
     codex_rows, _ = aggregate(codex_sessions(codex_dir, days, codex_quality), False)
     return {"days": days, "prices_as_of": PRICES_AS_OF,
             "hosts": [{"host": "claude", "workflows": claude_rows, "unpriced_models": unpriced,
-                       "cache": cache_lines(Path(claude_dir), days, ledger) if Path(claude_dir).is_dir() else None,
+                       "cache": cache_lines(Path(claude_dir), days, ledger, display_costs)
+                       if Path(claude_dir).is_dir() else None,
                        "usage_quality": ledger[3]},
                       {"host": "codex", "workflows": codex_rows, "unpriced_models": [], "usage_quality": codex_quality},
                       {"host": "antigravity", "supported": False, "workflows": [], "unpriced_models": []}]}
 
 
-def render_cache(cache, detail):
+def render_cache(cache, detail, display_costs=None):
     main, helpers = cache["main"], cache["helpers"]
     out = [f"Cache, main chats ({cache['window']}):"]
     if not main["requests"] and not helpers["requests"]:
@@ -828,14 +832,18 @@ def render_cache(cache, detail):
         out.append(f"  no main-chat requests; {helpers['requests']} helper requests in {helpers['threads']} threads, "
                    f"${helpers['est_usd']:,.2f}")
     else:
-        split, total = main["usd_split"], main["est_usd"] or 1
+        split = main["usd_split"] if display_costs is None else display_costs
+        total = sum(split.values())
+        # A deserialized report has only rounded amounts; normalize those and label the approximation.
+        heading = "cost (from rounded totals)" if display_costs is None else "cost"
+        shares = (f"{heading}: read {split['read'] / total:.0%}, write {split['write'] / total:.0%}, "
+                  f"output {split['output'] / total:.0%}") if total else "cost split unavailable (no priced cost)"
         rebuilds, compactions, folders = main["expired_rebuilds"], main["compactions"], main["first_request_by_folder"]
         after = compactions["median_context_after"]
         families = sorted(helpers["requests_by_family"].items(), key=lambda item: -item[1])
         out += [f"  {main['chats']} chats, {main['requests']:,} requests, ${main['est_usd']:,.2f}; per request "
                 f"${main['usd_per_request']:.3f} and at least {main['tool_calls_per_request']:.2f} observed tool calls",
-                f"  {main['hit_rate']:.1%} of input read from the cache; cost: read {split['read'] / total:.0%}, "
-                f"write {split['write'] / total:.0%}, output {split['output'] / total:.0%}",
+                f"  {main['hit_rate']:.1%} of input read from the cache; {shares}",
                 f"  likely expired-cache rebuilds {rebuilds['count']} (${rebuilds['est_usd']:,.2f}); compactions "
                 f"{compactions['count']} (${compactions['est_usd']:,.2f})"
                 + (f", median {after / 1000:.0f}k left after" if after else ""),
@@ -857,7 +865,7 @@ def render_cache(cache, detail):
     return out
 
 
-def render(report, cache_detail=False):
+def render(report, cache_detail=False, display_costs=None):
     out = [f"Usage, last {report['days']} days (estimates at API list prices as of {report['prices_as_of']})"]
     for host in report["hosts"]:
         out.append("")
@@ -902,7 +910,7 @@ def render(report, cache_detail=False):
         if host["unpriced_models"]:
             out.append("Unpriced models (tokens counted, no cost): " + ", ".join(host["unpriced_models"]))
         if host.get("cache"):
-            out += [""] + render_cache(host["cache"], cache_detail)
+            out += [""] + render_cache(host["cache"], cache_detail, display_costs)
     return "\n".join(out)
 
 
@@ -921,8 +929,13 @@ def main(argv=None):
     parser.add_argument("--claude-dir", type=selected_directory, default=str(Path.home() / ".claude" / "projects"))
     parser.add_argument("--codex-dir", type=selected_directory, default=str(Path.home() / ".codex" / "sessions"))
     args = parser.parse_args(argv)
-    report = build_report(args.days, args.claude_dir, args.codex_dir)
-    print(json.dumps(report, indent=2) if args.json else render(report, args.cache_detail))
+    if args.json:
+        report = build_report(args.days, args.claude_dir, args.codex_dir)
+        print(json.dumps(report, indent=2))
+    else:
+        display_costs = {}
+        report = build_report(args.days, args.claude_dir, args.codex_dir, display_costs=display_costs)
+        print(render(report, args.cache_detail, display_costs=display_costs))
     return 0
 
 

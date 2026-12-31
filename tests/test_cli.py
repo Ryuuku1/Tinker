@@ -451,6 +451,106 @@ class StatusAnimationTests(unittest.TestCase):
             write.assert_not_called()
 
 
+class StatusInstallerRecordTests(unittest.TestCase):
+    def invoke(self, config, manifest, animate):
+        """Actual CLI, status formatter and JSON readers with only synthetic bytes."""
+        runtime = tinker.runtime
+        home = Path("fixture-home")
+        raw_config = json.dumps(dict(config, root=str(tinker.ROOT))).encode("utf-8")
+        files = {home / "config.json": raw_config}
+        if manifest is not None:
+            files[home / "apps.json"] = manifest
+
+        def read_bytes(path):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return files[path]
+
+        def read_text(path, encoding="utf-8", **_):
+            return read_bytes(path).decode(encoding)
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            stack.enter_context(mock.patch.object(runtime, "_instance", ""))
+            stack.enter_context(mock.patch.object(runtime, "state_dir", return_value=home))
+            stack.enter_context(mock.patch.object(Path, "read_bytes", autospec=True, side_effect=read_bytes))
+            stack.enter_context(mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text))
+            stack.enter_context(mock.patch.object(Path, "is_dir", return_value=False))
+            stack.enter_context(mock.patch.object(runtime, "charter_digest", return_value="fixture-digest"))
+            stack.enter_context(mock.patch.object(runtime, "update_lines", return_value=[]))
+            stack.enter_context(mock.patch.object(runtime, "maintenance_lines", return_value=[]))
+            stack.enter_context(mock.patch.object(runtime, "pending_requests", return_value=[]))
+            stack.enter_context(mock.patch.object(tinker.update, "same_path", return_value=True))
+            stack.enter_context(mock.patch.object(tinker, "status_animation_allowed", return_value=True))
+            animation = stack.enter_context(mock.patch.object(tinker, "animate_status"))
+            write = stack.enter_context(mock.patch.object(runtime, "write_json"))
+            args = ["status", "--instance", ""] + (["--animate"] if animate else [])
+            code = tinker.main(args)
+            write.assert_not_called()
+            if animate and code == 0:
+                animation.assert_called_once_with([])
+            else:
+                animation.assert_not_called()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_unavailable_manifest_does_not_claim_not_installed_or_break_status(self):
+        config = {"version": "fixture-v1", "hosts": {"claude": {"charter_sha256": "fixture-digest"}}}
+        for raw, reason in ((None, "missing"), (b"{", "unreadable"), (b"[]", "unreadable"),
+                            (b'["fixture"]', "unreadable"), (b'"fixture"', "unreadable"),
+                            (b"1", "unreadable"), (b"true", "unreadable"), (b"null", "unreadable")):
+            with self.subTest(raw=raw):
+                plain = self.invoke(config, raw, False)
+                animated = self.invoke(config, raw, True)
+                self.assertEqual(plain, animated)
+                code, out, err = plain
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn(f"- apps.json {reason}; app installation status unknown", out)
+                self.assertNotIn(": not installed", out)
+                self.assertNotIn("claude: current", out)
+                self.assertIn("Chats (0):", out)
+        # A foreign-format manifest remains a controlled refusal at the CLI boundary.
+        for animate in (False, True):
+            code, out, err = self.invoke(config, b'{"foreign":{}}', animate)
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("belongs to another checkout", err)
+
+    def test_owned_manifest_distinguishes_absent_invalid_and_healthy_hosts(self):
+        config = {"version": "fixture-v1", "hosts": {"claude": {"charter_sha256": "fixture-digest"},
+                                                    "codex": {"charter_sha256": "older-digest"}}}
+        records = {"claude": {"version": "fixture-v1", "registered": True, "registration": "enabled"},
+                   "codex": {"version": "fixture-v1", "registered": True, "registration": "enabled"}}
+        cases = (
+            (config, {}, ("- claude: not installed", "- codex: not installed", "- antigravity: not installed")),
+            (config, records, ("- claude: current; registration enabled", "- codex: stale:", "- antigravity: not installed")),
+            (config, dict(records, antigravity=[]),
+             ("- claude: current; registration enabled", "- codex: stale:", "- antigravity: unknown; invalid installer record")),
+            ({"version": "fixture-v1", "charter_sha256": "fixture-digest"},
+             dict(records, codex=dict(records["codex"], version="older")),
+             ("- claude: current; registration enabled",
+              "- codex: not activated by the installer for the current checkout", "- antigravity: not installed")),
+        )
+        for cfg, apps, expected in cases:
+            with self.subTest(apps=apps, config=cfg):
+                manifest = json.dumps({"apps": apps, "files": {}}).encode("utf-8")
+                plain, animated = self.invoke(cfg, manifest, False), self.invoke(cfg, manifest, True)
+                self.assertEqual(plain, animated)
+                code, out, err = plain
+                self.assertEqual((code, err), (0, ""))
+                for line in expected:
+                    self.assertIn(line, out)
+
+        # A manifest can change between the CLI's earlier ownership read and display.
+        # The formatter itself must not claim any foreign record's status.
+        with mock.patch.object(tinker.runtime, "state_dir", return_value=Path("fixture-home")), \
+                mock.patch.object(tinker.runtime, "read_state", return_value=("ok", {"apps": records})), \
+                mock.patch.object(tinker.runtime, "read_json", return_value={"apps": records}):
+            self.assertEqual(tinker.runtime.install_lines(config, tinker.ROOT),
+                             ["Apps (the installer's records, not a live check):",
+                              "- apps.json unrecognized format; app installation status unknown"])
+
+
 class TeachViewTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

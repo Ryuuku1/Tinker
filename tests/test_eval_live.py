@@ -328,7 +328,7 @@ class InitialPlanTests(unittest.TestCase):
             arms["without"] = [attempt() for _ in range(without)]
         return {"name": name, "arms": arms}
 
-    def run_report(self, specs, cases, *options, status=0, partial=False):
+    def run_report(self, specs, cases, *options, status=0, partial=False, baseline_override=None):
         root = Path("synthetic-root")
         folders = [Path(name) for name in sorted(specs)]
         inventory = {name: {"case": "fixture-v2:" + name, "set": eval_live.case_set(spec)}
@@ -341,6 +341,8 @@ class InitialPlanTests(unittest.TestCase):
         baseline = {"model": eval_live.CLAUDE_MODEL, "judgeModel": eval_live.JUDGE_MODEL,
                     "adaptive": "--adaptive" in options, "cases": baseline_cases,
                     "sets": eval_live.summarize_means(baseline_cases)}
+        if baseline_override is not None:
+            baseline = baseline_override
         raw = {"suite": {"modelOverride": eval_live.CLAUDE_MODEL}, "cases": cases,
                "costUsd": 0.01, "partial": partial}
         saved, output = [], io.StringIO()
@@ -360,12 +362,13 @@ class InitialPlanTests(unittest.TestCase):
             host = stack.enter_context(mock.patch.object(eval_live.subprocess, "run",
                                        return_value=subprocess.CompletedProcess(["fake"], status)))
             stack.enter_context(mock.patch.object(Path, "is_file", return_value=True))
-            stack.enter_context(mock.patch.object(Path, "read_text", return_value=json.dumps(raw)))
+            stack.enter_context(mock.patch.object(Path, "read_text", autospec=True,
+                 side_effect=lambda path, **kw: json.dumps(baseline if path.name == "synthetic-baseline.json" else raw)))
             stack.enter_context(mock.patch.object(Path, "write_text", autospec=True,
                                  side_effect=lambda path, content, **kw: saved.append(json.loads(content))))
             stack.enter_context(mock.patch.object(Path, "mkdir"))
             stack.enter_context(mock.patch.object(eval_live.shutil, "copyfile"))
-            stack.enter_context(mock.patch.object(eval_live, "read_accepted", return_value=baseline))
+            stack.enter_context(mock.patch.object(eval_live, "accepted_file", return_value=Path("synthetic-baseline.json")))
             stack.enter_context(mock.patch.object(eval_live, "case_hash", side_effect=lambda tree, name: inventory[name]["case"]))
             rerun = stack.enter_context(mock.patch.object(eval_live, "auxiliary_runs",
                                          side_effect=lambda *a, **kw: [{"score": 1.0, "costUsd": 0.001, "turns": 2}]
@@ -470,6 +473,38 @@ class InitialPlanTests(unittest.TestCase):
         self.assertEqual((code, reruns), (0, 1))
         self.assertEqual(doc["initialRunPlan"], {"cases": {"alpha": 1}, "ablation": "none"})
         self.assertEqual(len(doc["cases"][0]["arms"]["with"]), 3)
+
+    def test_malformed_optional_baseline_cannot_lose_result_or_steer_reruns(self):
+        specs = {"alpha": {"runs": 1}}
+        case = self.case("alpha")
+        row = {"case": "fixture-v2:alpha", "set": "regression", "score": 0.5,
+               "costPerRunUsd": 0.001, "runs": 1}
+        base = {"model": eval_live.CLAUDE_MODEL, "judgeModel": eval_live.JUDGE_MODEL,
+                "adaptive": True, "cases": {"alpha": row},
+                "sets": eval_live.summarize_means({"alpha": row})}
+        malformed = (
+            {**base, "cases": None},
+            {**base, "cases": []},
+            {**base, "cases": {"alpha": "invalid"}},
+            {**base, "cases": {"alpha": {**row, "case": 17}}},
+            {**base, "cases": {"alpha": {**row, "score": -0.5}}},
+            {**base, "cases": {"alpha": {**row, "costPerRunUsd": -1}}},
+            {**base, "cases": {"alpha": {**row, "runs": "1"}}},
+            {**base, "sets": []},
+        )
+        for baseline in malformed:
+            with self.subTest(baseline=baseline):
+                code, doc, gate, output, gate_output, reruns = self.run_report(
+                    specs, [case], "--adaptive", baseline_override=baseline)
+                self.assertEqual((code, doc["suiteExitStatus"], gate, reruns), (0, 0, 2, 0),
+                                 output + gate_output)
+                self.assertEqual(doc["cases"], [case])
+                self.assertEqual(doc["initialRunPlan"], {"cases": {"alpha": 1}, "ablation": "none"})
+                self.assertIn("INVALID", gate_output)
+        # A valid short baseline still selects the adaptive rerun, even when
+        # the new initial attempt is perfect.
+        code, doc, _, _, _, reruns = self.run_report(specs, [case], "--adaptive", baseline_override=base)
+        self.assertEqual((code, reruns, len(doc["cases"][0]["arms"]["with"])), (0, 1, 3))
 
     def test_same_total_selection_and_count_drift_is_refused_before_host(self):
         for planned, frozen in (({"alpha": 2}, {"beta": 2}), ({"alpha": 1, "beta": 2}, {"alpha": 2, "beta": 1})):
