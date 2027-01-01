@@ -62,10 +62,23 @@ These apply whether or not the skills are listed.
   user-supplied URLs go through an allowlist. Model output is untrusted input. Changes
   to authentication, roles, CORS, uploads, rate limits or new kinds of personal data
   are named in the final message for the user's attention.
+- **Compatibility:** for a changed public API or shared payload, compare accepted
+  inputs, responses (including errors), defaults and ordering with what consumers
+  expect. Test current and older supported consumers where versions can overlap;
+  report who or what could not be verified.
 - **Removal:** expand, migrate, then contract. Add the new path, move every caller
   and consumer, then remove the old path in a later change. A schema rename or drop
   never happens in one deploy. Find consumers outside the repository before removing
   a public contract, or name them as unknown.
+  For schema changes, check constraints and new writes from app versions that may
+  overlap. Keep writing required legacy fields until the schema accepts new writes
+  without them. Verify repeatable backfills on representative existing data and
+  check locking on the target engine. For destructive steps, test data recovery
+  or a safe forward fix; reversing the schema alone cannot restore lost data.
+- **Reliability:** for changed jobs and external calls, bound waits and follow the
+  project's cancellation conventions. Retry only transient failures of operations
+  safe to repeat, within a limit. Test relevant failures, including unknown
+  completion or duplicate delivery; a timeout does not prove no effect.
 - **Observability:** a new request path, job or external call logs failures with
   enough context to find the request (a correlation or request identifier, never
   secrets or personal data). It keeps the product's existing metrics and traces

@@ -10,10 +10,29 @@ permissions:
 
 jobs:
   unittest:
+    name: unittest (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            python: '3.11'
+            label: windows-latest
+          - os: ubuntu-latest
+            python: '3.11'
+            label: ubuntu-latest
+          - os: macos-latest
+            python: '3.11'
+            label: macos-latest
+          - os: macos-15-intel
+            python: '3.11'
+            label: macos-15-intel
+          - os: ubuntu-latest
+            python: '3.12'
+            label: 'ubuntu-latest, Python 3.12'
+          - os: ubuntu-latest
+            python: '3.15'
+            label: 'ubuntu-latest, Python 3.15'
     runs-on: ${{ matrix.os }}
     env:  # some tests make commits in temporary repositories
       GIT_AUTHOR_NAME: CI
@@ -22,8 +41,8 @@ jobs:
       GIT_COMMITTER_EMAIL: ci@example.invalid
     steps:
       - run: git config --global core.autocrlf false  # the checkout stays LF on Windows, as the files are
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"  # the oldest Python Tinker supports
+          python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests

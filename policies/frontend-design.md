@@ -76,6 +76,9 @@ say so. The user installs the skills by running
    `:root` never replace a product's tokens.
 4. `ui-ux-pro-max` data.
 
+Check version-sensitive advice against the project's actual dependency versions
+and official documentation before applying a skill's example.
+
 ## Anti-generic floor
 
 Every UI change meets this floor, whichever skill ran. The first three items are look
@@ -105,10 +108,14 @@ study.
   - reduced motion hides nothing.
 - Every interactive part has default, hover, focus-visible, active, disabled, loading,
   empty and error states where they apply.
+- Prefer native web controls when they fit. Give changed controls accessible names
+  and expose relevant states and feedback, including async results and errors, to
+  assistive technology. Keyboard users must be able to operate them and see focus.
 - Contrast is at least 4.5:1 for text and 3:1 for large text and controls, with dark mode
   checked on its own. Touch targets are at least 44 px, and focus is never hidden.
-- Pages work at 375 px (320 px for public sites), at 1440 px and in landscape, without
-  horizontal scroll.
+- Changed web layouts reflow at 320 CSS px (or equivalent zoom), at 1440 px and in
+  relevant landscape sizes without loss of content or function or page-wide horizontal
+  scrolling. Keep genuinely two-dimensional content scrollable in its own region.
 - Never use a real brand's look as a product's style.
 - Screenshot test: someone outside the team could name the product from a screenshot.
 
@@ -116,6 +123,12 @@ study.
 
 - Take screenshots at phone and desktop widths, plus the states the change touches, per
   [application verification](app-verification.md).
+- For changed interactions, use the project's existing tests or an available manual
+  check for keyboard operation, focus order and relevant status or error feedback.
+  Screenshots and static or automated accessibility scans alone do not verify that
+  interaction works. Report checks you could not run as `not-verified`.
+- For a material web performance change, compare available evidence before and after
+  under the same conditions; distinguish local measurements from field data.
 - Name each skill used next to its evidence. A checker's or detector's output counts only
   when it actually ran. This covers Impeccable's audit or critique and Taste's checker or
   gate.

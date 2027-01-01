@@ -35,7 +35,7 @@ Re-running `python scripts/install_apps.py --design-skills` after this change:
   `822e0b9d872e10deb931afad2c6c2bd943cf4c7b` (v2.5.0), which has no hook. Its content
   hash equals the `design-taste-frontend` entry in the lock reviewed on 2026-11-04;
 - adds `ui-ux-pro-max` (Python standard library only, no network);
-- leaves Impeccable on CLI 4.8.0 with its hook off.
+- pins the Impeccable installer to CLI 4.10.0, with its hook off.
 
 ## Why the output came out generic
 
@@ -234,13 +234,22 @@ not requesting a full commit SHA.
 
 | Source | Ref | Upstream label | Skills | Reviewed |
 | --- | --- | --- | --- | --- |
-| `emilkowalski/skill` | `64eb3deb9a5fbfa041faf783e0bc3fd635872e9c` | HEAD of 2026-11-15 (no tags) | all 20 | 2026-11-19 |
+| `emilkowalski/skill` | `64eb3deb9a5fbfa041faf783e0bc3fd635872e9c` | HEAD of 2026-11-15 (no tags) | 20 pinned skills | 2026-11-19 |
 | `Leonxlnx/taste-skill` | `f6b76575f949707b4e3c37cd86cb44b0b98643e8` | v2.5.1 | `design-taste-frontend` | 2026-11-19 |
 | `nextlevelbuilder/ui-ux-pro-max-skill` | `2de1134dc4d1cfe112934611ae5803ae17a1bd7e` | after v2.15.0 | `ui-ux-pro-max` only | 2026-11-19 |
 | `addyosmani/agent-skills` | `8c99fa36d90068c82d547f7c12a9d67a3e95f4ee` | 0.6.17 | `security-and-hardening`, `deprecation-and-migration` | 2026-11-19 |
 | `trailofbits/skills` | `149d7b21f4067765b82e67029730b42d228ef4b4` | HEAD of 2026-11-19 | `sharp-edges` only | 2026-11-19 |
 | Impeccable CLI (npm) | `impeccable@4.10.0` | 4.10.0 (skill downloaded at install) | `impeccable` | 2026-11-19 |
-| skills CLI (npm) | `skills@1.7.6` | 1.7.6 (npm latest 1.9.0) | installer | 2026-11-19 |
+| skills CLI (npm) | `skills@1.7.6` | 1.7.6 | installer | 2026-11-19 |
+
+The five GitHub sources account for 25 entries in `skills-lock.json`: 22 design and
+three engineering. Impeccable is separate from this count.
+
+The upstream Emil Kowalski repository is now
+[`emilkowalski/skills`](https://github.com/emilkowalski/skills). Keep the original
+`emilkowalski/skill` source identifier for this pin: the updater matches it against
+existing installation records. A future repin must account for skills upstream has
+merged or removed.
 
 Tags can move, so the requested refs are full commits and the table records the tag only
 as a label. The pinned skills CLI 1.7.6 accepts `owner/repo#<ref>`, tries a shallow branch/tag

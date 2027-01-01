@@ -86,10 +86,12 @@ baseline. `tests/test_eval_live.py` checks every case's structure and scaffold w
 a model. The learn pass follows the same rules automatically
 ([learning policy](../policies/learning.md)).
 
-Codex and Antigravity have no behavioral eval: structural checks verify packaging,
-not agent compliance. Keep failed comparisons
-visible; changing the accepted baseline cannot turn a regression into evidence of
-improvement. Report missing live runs as `not-verified` for each affected host.
+For other supported hosts, [optional live evaluations](../evals/README.md#live-evals-on-codex-and-antigravity)
+are separate from structural checks, which verify packaging, not agent compliance.
+Live comparisons need the corresponding host, version and baseline. Support does
+not establish that a live evaluation ran. Keep failed comparisons visible; changing
+the accepted baseline cannot turn a regression into evidence of improvement.
+Report missing live runs as `not-verified` for each affected host.
 Scheduled runs (a role's task on a repository, or the daily graph refresh) are opt-in;
 [routines](../templates/routines.md) says how to create one.
 
