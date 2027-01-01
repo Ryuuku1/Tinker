@@ -44,6 +44,7 @@ it keeps no automatic project list, and each project carries its own facts.
 
 ## Contents
 
+- [Quickstart](docs/quickstart.md) - first verified task in a disposable folder
 - [Set up](#set-up) - prerequisites, install, first project, optional extras
 - [Use it](#use-it) - requests, the `/tinker` front door, the team
 - [How a task runs](#how-a-task-runs) - playbooks, task start, retros and learning
@@ -596,6 +597,8 @@ repository's instructions link it.
    Substantial or delegated work keeps a checkpoint in `.tinker/tasks/`.
 4. **Deliver.** Changes are left as the playbook says. Commits, pushes, publishing
    and remote changes happen only when you ask.
+   The [Evidence Card](docs/evidence-card.md) shows an optional summary with a
+   worked visual comparison.
 5. **Retro.** The final message ends with a short retro, also saved to the ignored
    `.tinker/retros/`. It may propose one small edit; nothing is applied then.
 6. **Learn.** `/tinker learn` reads recent retros, applies at most three edits to
