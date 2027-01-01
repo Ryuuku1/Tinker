@@ -84,9 +84,38 @@ def state_dir():
     return Path.home() / instance_names()["home"]
 
 
+# Runtime JSON holds local records, settings and lock files, not arbitrary documents.
+# Keep their structural limit independent of the interpreter's decoder recursion policy.
+_MAX_RUNTIME_JSON_DEPTH = 128
+
+
+def _load_runtime_json(text):
+    """Bound container nesting before decoding; leave JSON syntax to json.loads."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
+            depth += 1
+            if depth > _MAX_RUNTIME_JSON_DEPTH:
+                raise ValueError("JSON state nesting limit exceeded")
+        elif char in "}]":
+            depth -= 1
+    return json.loads(text)
+
+
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return _load_runtime_json(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -106,7 +135,7 @@ def read_state(path):
         except OSError:
             return "unreadable", None
     try:
-        value = json.loads(data.decode("utf-8"))
+        value = _load_runtime_json(data.decode("utf-8"))
     except (ValueError, RecursionError):
         return "unreadable", None
     return ("ok", value) if isinstance(value, dict) else ("unreadable", None)
