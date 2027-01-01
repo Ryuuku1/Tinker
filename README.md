@@ -61,6 +61,7 @@ it keeps no automatic project list, and each project carries its own facts.
 | At least one host, signed in | running the team | `claude --version`, `codex --version`, or the Antigravity app |
 | [Graphify](https://github.com/Graphify-Labs/graphify#install) (optional) | code graphs for big repositories | `uv tool install graphifyy`, then `graphify --version` |
 | Node.js 18+ (optional) | browser live passes in Claude Code | `node --version` |
+| Node.js 22.20+ with `npx` (optional) | design and engineering skills (`--skills`) | `node --version` and `npx --version` |
 | bash (optional) | live evals; on Windows, Git Bash | `bash --version` |
 
 On Windows, if `python` opens the Microsoft Store, the store alias is shadowing a real
@@ -187,7 +188,9 @@ UI work loads third-party design skills ([frontend design](policies/frontend-des
 Impeccable for every UI edit, Emil Kowalski's motion and polish skills, Taste for sites
 with no design system, and UI UX Pro Max as a lookup. Code work loads three pinned
 engineering skills (below). They are not part of this repository; install them at user
-level, for every project, with Node.js 18+ (re-run after a pin changes):
+level, for every project, with Node.js 22.20+ and `npx`, as required by the
+[pinned skills CLI](https://github.com/vercel-labs/skills/blob/v1.7.6/package.json).
+Re-run after a pin changes:
 
 ```bash
 python scripts/install_apps.py --skills --dry-run   # shows the npx commands
