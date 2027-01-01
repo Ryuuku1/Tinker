@@ -366,8 +366,37 @@ No Gemini installation or extension manifest is added.
 
 ## Evidence status
 
-Evidence is kept separate per kind; one kind never stands in for another. Local
-observations: Codex CLI 0.146.0 and 0.171.0, Claude Code 2.1.266 and 2.1.280, Antigravity desktop
+Evidence is kept separate per kind; one kind never stands in for another.
+
+### Package compatibility observations
+
+These dated package unit-suite runs are identified by their reported head
+revisions. They do not establish live-host acceptance or blanket compatibility.
+
+| CI runner / Python | [2026-12-31, master `4005597`](https://github.com/Ryuuku1/Tinker/actions/runs/53055765023) | [2027-01-01, PR #55 candidate, head `277e984c`](https://github.com/Ryuuku1/Tinker/actions/runs/53181617550) |
+| --- | --- | --- |
+| `windows-latest` / 3.11 | Passed | Passed |
+| `ubuntu-latest` / 3.11 | Passed | Passed |
+| `macos-latest` / 3.11 | Passed | Passed |
+| `macos-15-intel` / 3.11 | Not included | Passed |
+| `ubuntu-latest` / 3.12 | Not included | Passed |
+| `ubuntu-latest` / 3.15 | Not included | Failed |
+
+The PR #55 run failed overall despite five passing jobs. Its additional results
+are candidate evidence, not master results. "Not included" means the combination
+was not part of that run. Other runner/Python combinations are not established
+by these runs. Python 3.11 has the broadest package-test coverage shown here;
+the installer's minimum version does not prove compatibility with later versions.
+Check the Actions run for your own revision for newer results.
+
+Earlier evidence: the unit suite, including hook self-tests, passed on Linux on
+2026-11-17 (not yet a CI observation). The [2026-12-31 push CI run](https://github.com/Ryuuku1/Tinker/actions/runs/52987543972)
+for `33bcc510` passed on all three platforms. None of these package checks proves
+that an installed host has loaded Tinker or that a live task works.
+
+### Native host observations
+
+Local observations: Codex CLI 0.146.0 and 0.171.0, Claude Code 2.1.266 and 2.1.280, Antigravity desktop
 2.15.1, Antigravity CLI 1.5.17 (observations, not version pins). No host is fully verified until its live
 acceptance cases succeed.
 
@@ -404,13 +433,8 @@ force-removing a worktree. They ran on 2026-11-23 on Windows with Codex CLI 0.17
 Earlier Codex notes: a read-only smoke run recognized the Lead, roles, skills and
 limits from project context; a disposable feature/delegation probe timed out after
 240 seconds without changing its target; a smaller delegation probe exited 0 without
-enough native worker detail to verify the team case. Windows checks do not establish
-macOS or Linux behavior: the unit suite, hook self-tests included, passed on Linux on
-2026-11-17. `.github/workflows/tests.yml` (added then, not yet run at that observation)
-runs the suite on Windows, Linux and macOS with Python 3.11. A later
-[2026-12-31 push CI run](https://github.com/Ryuuku1/Tinker/actions/runs/52987543972)
-for `33bcc510` passed on all three platforms. These are unit-suite results, not
-native installed-host verification; the cited host observations include no
+enough native worker detail to verify the team case. Windows host checks do not
+establish macOS or Linux host behavior; the cited host observations include no
 macOS installation. See the [evaluation guide](../evals/README.md); preserve
 failures and missing capabilities. Use a [checkpoint](../templates/job.md) after the
 old host and helpers stop or pause.
