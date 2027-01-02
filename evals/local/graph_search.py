@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import graphify_project as graph  # noqa: E402
 
+AREAS = ("sales", "pricing", "tax")
+DISTRACTORS_PER_AREA = 19
+CONTEXT_BYTE_CAP = 4096
 SEED = "checkout_total"
 SYMBOLS = (SEED, "price_after_discount", "add_tax")
 NARROW = ("def checkout_total sales/checkout.py:3",)
@@ -24,6 +27,12 @@ BROAD = (*NARROW, "def price_after_discount pricing/quote.py:3", "def add_tax ta
          "call checkout_total -> price_after_discount sales/checkout.py:4",
          "call price_after_discount -> add_tax pricing/quote.py:4")
 EXPECTED = {"narrow": NARROW, "cross_module": BROAD}
+# Complete inventory of definition and extracted-call facts in this fixture.
+# Imports and dynamic behavior are outside the parsers' supported grammar.
+FIXTURE_FACTS = frozenset(BROAD) | frozenset(
+    f"def {area}_step_{i:02} {area}/service_{i:02}.py:1"
+    for area in AREAS for i in range(DISTRACTORS_PER_AREA)
+)
 ARMS = {"narrow": ("graph_seed", "rg_seed"),
         "cross_module": ("graph_seed", "rg_seed", "rg_oracle")}
 IDENT = r"[A-Za-z_]\w*"
@@ -111,8 +120,28 @@ def search_rg(work, exe, scope, oracle=False):
 
 def evaluate(scope, facts):
     needed = set(EXPECTED[scope])
+    extras = facts - needed
     return {"found": sorted(needed & facts), "missing": sorted(needed - facts),
-            "other_facts": sorted(facts - needed), "complete": needed <= facts}
+            "other_facts": sorted(extras), "complete": needed <= facts,
+            "correct_extra_facts": sorted(extras & FIXTURE_FACTS),
+            "false_fixture_facts": sorted(extras - FIXTURE_FACTS)}
+
+
+def bounded_context(scope, arm, output, budget_bytes=CONTEXT_BYTE_CAP):
+    """Grade the longest prefix of whole lines under a common UTF-8 byte cap."""
+    if budget_bytes < 0:
+        raise ValueError("context byte cap must be nonnegative")
+    lines, retained_bytes = [], 0
+    for line in output.splitlines(keepends=True):
+        size = len(line.encode("utf-8"))
+        if retained_bytes + size > budget_bytes:
+            break
+        lines.append(line)
+        retained_bytes += size
+    prefix = "".join(lines)
+    facts = graph_facts(prefix) if arm == "graph_seed" else source_facts(prefix)[0]
+    return {"retained_bytes": retained_bytes, "truncated": prefix != output,
+            **evaluate(scope, facts)}
 
 
 def summarize(rows):
@@ -134,11 +163,11 @@ def fixture(root):
     package, base, linked = (root / name for name in ("tinker", "product", "task-worktree"))
     package.mkdir()
     base.mkdir()
-    for area in ("sales", "pricing", "tax"):
+    for area in AREAS:
         directory = base / area
         directory.mkdir()
         (directory / "__init__.py").write_bytes(b"")
-        for i in range(19):
+        for i in range(DISTRACTORS_PER_AREA):
             (directory / f"service_{i:02}.py").write_bytes(
                 f"def {area}_step_{i:02}(value):\n    return value + {i}\n".encode())
     (base / "sales" / "checkout.py").write_bytes(
@@ -202,14 +231,16 @@ def experiment(root, graphify_bin, rg_bin, repeats, seed):
         else:
             output, facts, terms = search_rg(linked, rg_bin, scope, oracle=(arm == "rg_oracle"))
         rows.append({"scope": scope, "arm": arm, "repeat": repeat, "ms": round((time.perf_counter() - start) * 1000, 3),
-                     "bytes": len(output.encode("utf-8")), "search_terms": terms, **evaluate(scope, facts)})
+                     "bytes": len(output.encode("utf-8")), "search_terms": terms, **evaluate(scope, facts),
+                     "bounded_context": bounded_context(scope, arm, output)})
     if any(git(path, "status", "--porcelain") or git(path, "rev-parse", "HEAD") != revision
            for path in (base, linked)):
         raise RuntimeError("Experiment changed the source fixture")
     return {"schema": 1, "fixture_revision": revision, "graphify": release,
             "rg": subprocess.check_output([rg_bin, "--version"], text=True, timeout=30).splitlines()[0],
             "git": git(base, "--version"), "platform": platform.system(), "python": platform.python_version(),
-            "seed": seed, "repeats": repeats, "graph_query_budget": 1200, "recommendation": recommendation,
+            "seed": seed, "repeats": repeats, "graph_query_budget": 1200, "context_byte_cap": CONTEXT_BYTE_CAP,
+            "recommendation": recommendation,
             "recommend_ms": round(recommend_ms, 3), "cold_graph_build_ms": round(cold_ms, 3),
             "expected": EXPECTED, "rows": rows, "summary": summarize(rows)}
 

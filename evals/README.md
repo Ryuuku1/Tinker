@@ -231,6 +231,30 @@ checked offline against the grader evidence stored in past results. A case that 
 code can outlast the 300-second default; give it `timeout_seconds: 600` under
 `execution`.
 
+For an optional research comparison of **ordinary code-review quality**, keep the
+measures separate from the live workflow gate. Use paired, synthetic functional
+fixtures with a known defect and a corresponding correct case. Establish the
+expected behavior independently before measuring (a focused test should fail
+on the defective version and pass on the correct one). Keep the answer evidence
+out of the reviewer's input. Match the source, model, effort, supplied context
+and trial budget where possible; report actual cost and unequal budgets.
+
+Count a distinct confirmed defect only when the finding explains the same
+failure, trigger and consequence, not merely the same file or line. Report
+known defects found and missed separately from confirmed false alarms on the
+verified correct controls (claims contradicted by the checked behavior),
+unconfirmed findings, and incomplete runs. A merged change, a clean review or
+green CI alone does not establish a correct control.
+If its label proves wrong, disclose the changed label and reassess on sufficient
+valid controls; call the affected comparison inconclusive when it is not
+supported. Do not claim that more comments, blockers or repeated passes prove
+better review quality. For example, an
+[external December 2026 review study](https://github.com/garrytan/g-harness-evals/blob/9d426e833c46933048bade7deec278f76990fad0/docs/benchmarks/2026-12-review-proven-bugs/report.md)
+had to reclassify 25 of 48 nominally correct controls after confirming actual
+defects; its planned false-alarm comparison was therefore inconclusive. These
+are guidance for designing and interpreting a future study, not a new check,
+new reviewer tool access or a claim that Tinker has run or won that benchmark.
+
 Cost and usage: every agent run is a full Claude session on your own account, sharing
 one rate limit. A call that starts more than 20 agent runs first reads the five-hour
 window with one Haiku turn and refuses when the runs will not fit, at

@@ -58,6 +58,61 @@ class GraphSearchStudyTests(unittest.TestCase):
                 self.assertFalse(study.evaluate("cross_module", study.graph_facts(bad))["complete"])
         self.assertTrue(study.evaluate("narrow", study.graph_facts(output))["complete"])
 
+    def test_fact_labels_keep_completeness_and_distinguish_extras(self):
+        required = set(study.NARROW)
+        other_correct = {"def add_tax tax/rules.py:1", "def pricing_step_18 pricing/service_18.py:1"}
+        false = {"def checkout_total sales/checkout.py:99",
+                 "call checkout_total -> add_tax sales/checkout.py:4"}
+        self.assertEqual(len(study.FIXTURE_FACTS), 62)
+        self.assertEqual(study.evaluate("narrow", required | other_correct | false), {
+            "found": sorted(required), "missing": [], "other_facts": sorted(other_correct | false),
+            "complete": True, "correct_extra_facts": sorted(other_correct),
+            "false_fixture_facts": sorted(false),
+        })
+        empty = study.evaluate("cross_module", set())
+        self.assertEqual(empty["missing"], sorted(study.BROAD))
+        self.assertFalse(empty["complete"])
+        self.assertEqual(empty["correct_extra_facts"], [])
+        self.assertEqual(empty["false_fixture_facts"], [])
+
+    def test_common_budget_is_utf8_whole_line_prefix_not_a_selection(self):
+        first = "NODE checkout_total() [src=sales/checkout.py loc=L3]\n"
+        blocked = "é" * 100 + "\n"
+        last = "NODE add_tax() [src=tax/rules.py loc=L1]\n"
+        output = first + blocked + last
+        # The last record would fit if the middle line were skipped. Do not select
+        # facts opportunistically, and do not count Unicode characters as bytes.
+        cap = len((first + last).encode("utf-8"))
+        result = study.bounded_context("narrow", "graph_seed", output, cap)
+        self.assertEqual(result["retained_bytes"], len(first.encode("utf-8")))
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["found"], list(study.NARROW))
+        self.assertEqual(result["correct_extra_facts"], [])
+        exact = study.bounded_context("narrow", "graph_seed", output, len(output.encode("utf-8")))
+        self.assertEqual(exact["retained_bytes"], len(output.encode("utf-8")))
+        self.assertFalse(exact["truncated"])
+        self.assertEqual(exact["correct_extra_facts"], ["def add_tax tax/rules.py:1"])
+        unicode_line = "é\n"
+        self.assertEqual(study.bounded_context("narrow", "graph_seed", unicode_line, 2)["retained_bytes"], 0)
+        self.assertEqual(study.bounded_context("narrow", "graph_seed", unicode_line, 3)["retained_bytes"], 3)
+        empty = study.bounded_context("narrow", "graph_seed", output, 0)
+        self.assertTrue(empty["truncated"])
+        self.assertEqual(empty["found"], [])
+        with self.assertRaises(ValueError):
+            study.bounded_context("narrow", "graph_seed", output, -1)
+
+    def test_common_budget_grades_the_actual_arm_prefix(self):
+        first = "./sales/checkout.py:3:def checkout_total(value):\n"
+        output = first + "./sales/checkout.py-4-    return price_after_discount(value)\n"
+        short = study.bounded_context("cross_module", "rg_seed", output, len(first.encode("utf-8")))
+        self.assertEqual(short["found"], list(study.NARROW))
+        self.assertTrue(short["truncated"])
+        broad = study.bounded_context("cross_module", "rg_oracle", output)
+        self.assertEqual(broad["found"], sorted([*study.NARROW, study.BROAD[3]]))
+        self.assertFalse(broad["complete"])
+        self.assertFalse(broad["truncated"])
+        self.assertEqual(broad["false_fixture_facts"], [])
+
     def test_source_discovery_follows_actual_calls_not_the_oracle(self):
         samples = {
             study.SEED: "./sales/checkout.py:3:def checkout_total(value):\n"
