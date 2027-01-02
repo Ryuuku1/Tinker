@@ -110,3 +110,65 @@ require no regression in narrow lookup, complete required facts without
 false parsed facts, and repeatable net benefit after source verification
 and build/refresh costs. Provider tokens, task quality and end-to-end
 model cost remain unmeasured unless separately demonstrated.
+
+### Negative controls
+
+Keep **verified absence** separate from positive retrieval. Freeze a few
+ordinary cases with no relevant definition or caller in the requested scope;
+include a same-named symbol elsewhere in the fixture. Pair each with a
+positive case where the scoped definition or caller does exist. Keep
+wrong-repository counterfactuals separate from absence in the correct
+repository; [Agent Retrieval Bench](https://arxiv.org/abs/2607.24882v1)
+found that calibration on the former did not improve selective success on
+their natural no-result cases.
+
+Do not use an empty expected set to score these cases with `complete`:
+a subset check would pass even if the answer supplied a convincing wrong
+location or an unrelated correct fact. Score a successful, explicit no-result
+outcome separately, and count false abstentions on verified positives.
+Tool failure, unsupported evidence grammar or output hidden by a cap is
+inconclusive, not abstention. Keep the bounded and full outcomes together so
+a truncated prefix cannot turn a misleading answer into a verified absence.
+These are follow-up controls, not scores from the current fixture.
+
+## Optional paired delivery accounting
+
+`delivery_summary.py` is a pure offline helper for a predeclared, matched
+study, not a workflow gate or automatic collector. From the repository root,
+import `summarize_pairs` from `evals.local.delivery_summary` and call it with
+a nonempty list of unique planned task IDs, a baseline arm and a candidate arm.
+Use independent acceptance checks on the exact combined result, with the
+same predeclared deadline and unchanged verifier.
+
+Each arm supplies `identity` (matching `provider`, `model`, `tokenizer`)
+and `tasks` (one entry for every planned task, even if it did not finish).
+Each task has a `task_id`, `outcome` (one of `accepted`, `rejected`,
+`timeout`, `unresolved`, `infrastructure_invalid`), `elapsed_minutes`
+through qualification or observation cutoff, `active_minutes` for one
+operator's work (both nonnegative or null), an explicit `inventory_complete`
+flag and a list of `receipts`. Each receipt uses a globally unique
+`receipt_id`, `scope: "exclusive"` and integer nonnegative or null values
+for `input`, `cache_read`, `cache_write`, `output` (ordinary input excludes
+the cache buckets). Use opaque IDs and previously reconciled exclusive
+counts, including failed attempts, reviews and retries, not inclusive
+parents plus children or raw user transcripts. A complete empty inventory
+requires independently established zero use. Differently labeled overlap
+or wrong meter identities cannot be inferred by the helper.
+
+The summary reports outcome counts and paired observed acceptance by the
+agreed deadline (not a causal model-quality score), component
+subtotals, coverage, elapsed and active observations and the exact
+`tokens_per_accepted` numerator/denominator if all usage is comparable and
+complete and at least one task was accepted. Otherwise the ratio is null;
+never treat unmeasured usage as zero. For example, fictional arms with
+390 tokens/3 accepts and 520 tokens/2 accepts yield 130 and 260 tokens per
+accepted delivery when every assigned attempt is included. Report acceptance
+rate and incomplete/failed work alongside cost; report broken matched
+conditions as inconclusive. Mixed model/provider/tokenizer team accounting
+is outside this helper's scope. Time is summed per task,
+not wall-clock calendar time for concurrent tasks; unresolved observations
+are not completed latencies. Do not equate token counts with bills or infer
+real productivity from synthetic fixtures. Compare against frozen tasks and
+verify the final patch in a clean fixture as in the
+[SWE-bench Pro V2 replay protocol](https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/README.md).
+The unit tests use only fictional receipts; a native measured study is separate.
