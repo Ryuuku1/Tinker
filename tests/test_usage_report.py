@@ -1269,6 +1269,107 @@ class UsageReportTests(unittest.TestCase):
                                   if path.is_file() and path.stat().st_mtime >= now - 7 * 86400)
                 self.assertEqual(usage_report.recent(self.claude, pattern, 7), expected)
 
+    def test_discovery_errors_report_partial_coverage_and_keep_observed_usage(self):
+        self.write(self.project / "ordinary.jsonl", [assistant("local", "local", timestamp=at(), input_tokens=31)])
+        self.codex_snapshot("ordinary", "ordinary", [self.counters(47)], session="ordinary")
+        blocked = self.claude / "fixture-blocked-directory"
+        blocked.mkdir()
+        vanished = self.write(self.codex / "rollout-fixture-vanished.jsonl", [])
+        iterdir, lstat = Path.iterdir, Path.lstat
+
+        def children(path):
+            if path == blocked:
+                raise PermissionError("fixture-blocked-directory")
+            return iterdir(path)
+
+        def inspect_path(path):
+            if path == vanished:
+                raise FileNotFoundError("rollout-fixture-vanished.jsonl")
+            return lstat(path)
+
+        with mock.patch.object(Path, "iterdir", new=children), mock.patch.object(Path, "lstat", new=inspect_path):
+            report = usage_report.build_report(7, self.claude, self.codex)
+
+        for host, tokens in zip(report["hosts"][:2], (31, 47)):
+            self.assertEqual(host["workflows"][0]["input"], tokens)
+            self.assertTrue(host["usage_quality"]["partial"])
+            self.assertEqual(host["usage_quality"]["discovery_errors"], 1)
+        rendered = usage_report.render(report)
+        self.assertEqual(rendered.count("Could not inspect 1 transcript location(s)"), 2)
+        for label in (blocked.name, vanished.name):
+            self.assertNotIn(label, rendered)
+            self.assertNotIn(label, json.dumps(report))
+
+    def test_inaccessible_roots_are_not_reported_as_empty_windows(self):
+        stat = Path.stat
+
+        def inspect_path(path, *args, **kwargs):
+            if path in (self.claude, self.codex):
+                raise PermissionError("fixture-inaccessible-root")
+            return stat(path, *args, **kwargs)
+
+        args = ["--claude-dir", str(self.claude), "--codex-dir", str(self.codex)]
+        with mock.patch.object(Path, "stat", new=inspect_path):
+            with contextlib.redirect_stdout(io.StringIO()) as json_output:
+                self.assertEqual(usage_report.main(["--json", *args]), 0)
+            with contextlib.redirect_stdout(io.StringIO()) as text_output:
+                self.assertEqual(usage_report.main(args), 0)
+
+        report = json.loads(json_output.getvalue())
+        for host in report["hosts"][:2]:
+            self.assertEqual(host["workflows"], [])
+            self.assertTrue(host["usage_quality"]["partial"])
+            self.assertEqual(host["usage_quality"]["discovery_errors"], 1)
+        self.assertIsNone(report["hosts"][0]["cache"])
+        rendered = text_output.getvalue()
+        self.assertEqual(rendered.count("no sessions observed in accessible transcripts"), 2)
+        self.assertNotIn("no sessions in the window", rendered)
+        self.assertNotIn("fixture-inaccessible-root", rendered)
+
+    def test_absent_or_non_directory_roots_still_report_no_sessions(self):
+        leaf = self.write(self.project / "ordinary.jsonl", [])
+        report = usage_report.build_report(7, self.claude / "fixture-missing-root", leaf)
+        for host in report["hosts"][:2]:
+            self.assertEqual(host["workflows"], [])
+            self.assertFalse(host["usage_quality"]["partial"])
+            self.assertNotIn("discovery_errors", host["usage_quality"])
+        self.assertIsNone(report["hosts"][0]["cache"])
+        self.assertEqual(usage_report.render(report).count("no sessions in the window"), 2)
+
+    def test_partial_empty_cache_describes_observed_usage(self):
+        blocked = self.project / "fixture-blocked-directory"
+        blocked.mkdir()
+        iterdir = Path.iterdir
+
+        def children(path):
+            if path == blocked:
+                raise PermissionError("fixture-blocked-directory")
+            return iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", new=children):
+            report = usage_report.build_report(7, self.claude, self.codex)
+        rendered = usage_report.render(report)
+        self.assertIn("no requests observed in accessible transcripts", rendered)
+        self.assertNotIn("no requests in the window", rendered)
+
+    def test_interrupted_listing_retains_entries_already_seen(self):
+        seen = self.write(self.project / "ordinary.jsonl", [
+            assistant("local", "local", timestamp=at(), input_tokens=31)])
+        iterdir = Path.iterdir
+
+        def children(path):
+            if path == self.project:
+                yield seen
+                raise OSError("fixture-interrupted-listing")
+            yield from iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", new=children):
+            report = usage_report.build_report(7, self.claude, self.codex)
+        host = report["hosts"][0]
+        self.assertEqual(host["workflows"][0]["input"], 31)
+        self.assertTrue(host["usage_quality"]["partial"])
+        self.assertEqual(host["usage_quality"]["discovery_errors"], 1)
+
     def test_empty_explicit_host_directory_is_rejected_before_report(self):
         for flag in ("--claude-dir", "--codex-dir"):
             for options in ((flag, ""), (flag + "=",)):
