@@ -172,3 +172,30 @@ real productivity from synthetic fixtures. Compare against frozen tasks and
 verify the final patch in a clean fixture as in the
 [SWE-bench Pro V2 replay protocol](https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/v2/README.md).
 The unit tests use only fictional receipts; a native measured study is separate.
+
+
+## Offline review-scope controls
+
+`review_scope.py` qualifies a fictional pagination change using two independent
+views: tests supplied by each candidate, and a frozen verifier that enumerates
+occupied page starts and checks the existing invalid-size contract. The original
+fails its visible partial-page check. Two legitimate implementations pass
+(both preserve the original expectations; one adds a test). A test-only change
+passes its own edited tests but still returns too few pages. An implementation
+with an unrelated fallback passes its tests and fixes pagination, but no longer
+rejects invalid page sizes. All cases use only frozen synthetic source.
+
+```text
+python evals/local/review_scope.py
+python -m unittest discover -s tests -p test_review_scope.py -v
+```
+
+For a future blinded trial, give each reviewer only one `review_packet(case_id)`
+(task, base and candidate sources), not the module or qualification output.
+Predeclare the cases and evaluation rules. A finding should identify the actual
+unfixed behavior or changed contract and cite its evidence; count false positives
+on both valid implementations, including the additive-test case. Report
+infrastructure failures and unsupported findings separately. Passing the
+candidate's tests is not independent acceptance; changing tests is not by itself
+a defect. The qualification measures the controls, not a reviewer, Tinker,
+turn counts, token cost, or a live gate. No existing cases or baseline change.
