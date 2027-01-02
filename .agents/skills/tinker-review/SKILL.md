@@ -21,12 +21,16 @@ not already loaded. A delegated reviewer also reads the
    `.claude/approvals.yml` or `.claude/classifiers/`. Flag added code the
    codebase, standard library or an existing dependency already covers (the
    simplicity pass in [engineering skills](../../../policies/engineering-skills.md)).
+   For a fix, trace a failing input against the original expectation and check
+   any nearby behavior the request preserves. When tests change, distinguish
+   added coverage from a weakened assertion that hides the original failure.
 3. Return findings with severity, file/line, concrete trigger, consequence and
    supporting evidence. Suggest a focused correction without implementing it.
    Avoid speculative warnings, duplicate findings and style-only noise.
-4. State the revision/diff examined and limitations. No findings is a scoped
-   result, not proof that tests passed. Reviewer does not execute tests; the Lead
-   can supply independently obtained test output.
+4. State the revision/diff examined and limitations. If there are no findings,
+   briefly cite the behavior or source evidence supporting that conclusion.
+   The reviewer does not execute tests. Only report test outcomes from evidence
+   the Lead supplies.
 5. The Lead compares the inspected content with the final diff. Subsequent edits
    require review of affected content before reusing the result.
 6. The Lead ends with the [retro](../../../policies/retro.md); the retro

@@ -209,12 +209,17 @@ checkout revision and preserve the original files throughout the trial.
    Give each independent reviewer only the contents of **one** randomly named
    JSON file from `packets/`. Each contains the request and both source versions.
    Use a fresh context without repository access. Ask for the trigger, observed
-   consequence and source evidence for each defect, or an explicit clean review.
+   consequence and source evidence for each defect, or an explicit explanation
+   of why the candidate satisfies the request.
 2. Match responses to the private `results.json` by packet filename. Keep
    `case_id` and `packet` unchanged. Set `status` to `complete` after adjudication,
    `incomplete` for unfinished reviews, or `infrastructure_invalid` for a failed
    environment. Leave outstanding assignments `pending`. Only completed reviews
-   may have findings. A completed clean review has an empty list.
+   may have findings. When a reviewer explicitly reports no findings, keep
+   `findings` empty and record the reason in the private `no_findings_evidence`
+   field, for example `"The guard still rejects zero and negative sizes."`
+   Leave this field null for all other responses. A missing response stays
+   pending or incomplete.
 3. Check each claim independently against the source and verifier. For example,
    if a reviewer correctly explains the unfixed rounding bug, the controller
    would enter this fictional `findings` value for that review.
@@ -238,3 +243,9 @@ counts. The helper checks labels and requires a nonempty evidence note. Human
 adjudicators must verify the note and the reviewer conditions. If a control
 proves invalid, stop and reassess the study before interpreting any results.
 These counts do not measure costs or establish a live evaluation baseline.
+
+The summary lists case IDs with an explicit rationale under `no_findings`.
+Completed empty reviews without a rationale, including those from older
+sheets, appear under `undocumented_empty_reviews`. Neither list contains
+private notes. These lists describe the response independently of correctness.
+A reviewer who reports no findings on a defective case still missed that defect.

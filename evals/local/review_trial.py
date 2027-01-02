@@ -43,7 +43,8 @@ def prepare(root):
         name = secrets.token_hex(16) + ".json"
         with (packets / name).open("xb") as stream:
             stream.write(_json_bytes(review_scope.review_packet(case)))
-        rows.append({"case_id": case, "packet": name, "status": "pending", "findings": []})
+        rows.append({"case_id": case, "packet": name, "status": "pending", "findings": [],
+                     "no_findings_evidence": None})
     with (root / "results.json").open("xb") as stream:
         stream.write(_json_bytes(rows))
 
@@ -56,7 +57,8 @@ def _unique(pairs):
 
 
 def _validate_row(row, packets):
-    if not isinstance(row, dict) or row.keys() != {"case_id", "packet", "status", "findings"}:
+    required = {"case_id", "packet", "status", "findings"}
+    if not isinstance(row, dict) or row.keys() - {"no_findings_evidence"} != required:
         raise ValueError("invalid review record")
     case, name = row["case_id"], row["packet"]
     if not isinstance(case, str) or case not in EXPECTED:
@@ -70,6 +72,12 @@ def _validate_row(row, packets):
         raise ValueError(f"{case}: invalid status or findings")
     if row["status"] != "complete" and row["findings"]:
         raise ValueError(f"{case}: only completed reviews can have adjudicated findings")
+    note = row.get("no_findings_evidence")
+    if note is not None:
+        if row["status"] != "complete" or row["findings"]:
+            raise ValueError(f"{case}: no-findings evidence conflicts with status or findings")
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError(f"{case}: provide a nonempty rationale or null")
     for finding in row["findings"]:
         if not isinstance(finding, dict) or finding.keys() != {"verdict", "evidence"}:
             raise ValueError(f"{case}: invalid finding")
@@ -94,6 +102,7 @@ def summarize(root):
         by_case[case] = row
 
     report = {"statuses": dict.fromkeys(STATUSES, 0), "found": [], "missed": [],
+              "no_findings": [], "undocumented_empty_reviews": [],
               "completed_correct_controls": 0, "false_alarm_controls": [], "unconfirmed_findings": 0}
     for case, expected in EXPECTED.items():
         review = by_case[case]
@@ -101,6 +110,10 @@ def summarize(root):
         if review["status"] != "complete":
             continue
         verdicts = [finding["verdict"] for finding in review["findings"]]
+        # A reviewer can explicitly report no findings and still miss a real defect.
+        if not verdicts:
+            key = "no_findings" if review.get("no_findings_evidence") else "undocumented_empty_reviews"
+            report[key].append(case)
         report["unconfirmed_findings"] += verdicts.count("unconfirmed")
         if expected:
             report["found" if expected in verdicts else "missed"].append(case)

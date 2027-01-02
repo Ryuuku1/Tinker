@@ -107,12 +107,51 @@ class ReviewTrialTests(unittest.TestCase):
 
     def test_no_findings_can_be_a_completed_review(self):
         for row in self.rows:
-            row["status"] = "complete"
+            row.update(status="complete", no_findings_evidence="Private reviewer rationale")
         report = self.report()
         self.assertEqual(report["missed"], ["case-02", "case-03"])
         self.assertEqual(report["found"], [])
         self.assertEqual(report["completed_correct_controls"], 2)
         self.assertEqual(report["false_alarm_controls"], [])
+        self.assertEqual(report["no_findings"], sorted(self.by_case))
+        self.assertNotIn("Private reviewer rationale", json.dumps(report))
+
+    def test_only_documented_empty_reviews_count_as_explicit_no_findings(self):
+        self.assertTrue(all(row["no_findings_evidence"] is None for row in self.rows))
+        self.by_case["case-01"].update(status="complete", no_findings_evidence="Guard preserved")
+        self.by_case["case-02"]["status"] = "complete"
+        self.by_case["case-04"].update(status="complete", findings=[
+            {"verdict": "unconfirmed", "evidence": "Unknown input contract"}
+        ])
+        report = self.report()
+        self.assertEqual(report["no_findings"], ["case-01"])
+        self.assertEqual(report["undocumented_empty_reviews"], ["case-02"])
+        self.assertEqual(report["missed"], ["case-02"])
+        self.assertEqual(report["unconfirmed_findings"], 1)
+
+    def test_original_sheets_keep_their_counts_without_inventing_evidence(self):
+        for row in self.rows:
+            row.pop("no_findings_evidence", None)
+            row["status"] = "complete"
+        report = self.report()
+        self.assertEqual(report["no_findings"], [])
+        self.assertEqual(report["undocumented_empty_reviews"], sorted(self.by_case))
+        self.assertEqual(report["missed"], ["case-02", "case-03"])
+        self.assertEqual(report["completed_correct_controls"], 2)
+
+    def test_private_note_requires_a_completed_review_without_findings(self):
+        row = self.by_case["case-01"]
+        for status, note, findings in [
+            ("pending", "Guard preserved", []),
+            ("incomplete", "Guard preserved", []),
+            ("infrastructure_invalid", "Guard preserved", []),
+            ("complete", "   ", []),
+            ("complete", False, []),
+            ("complete", "Guard preserved", [{"verdict": "false_alarm", "evidence": "Guard present"}]),
+        ]:
+            with self.subTest(status=status, note=note), self.assertRaises(ValueError):
+                row.update(status=status, no_findings_evidence=note, findings=findings)
+                self.report()
 
     def test_unsupported_labels_and_missing_evidence_are_refused(self):
         row = self.by_case["case-02"]
