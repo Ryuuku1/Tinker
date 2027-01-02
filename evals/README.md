@@ -256,6 +256,8 @@ are guidance for designing and interpreting a future study. The optional
 [offline trial](local/README.md#prepare-a-blinded-review-trial) prepares four
 synthetic packets and summarizes manual judgments. It does not run reviewers,
 change the gate or demonstrate performance on the external benchmark.
+For a comparison across multiple tasks, the [paired review cases](local/README.md#paired-review-cases)
+cover money, Unicode, SQLite and single-use iterables.
 
 Cost and usage: every agent run is a full Claude session on your own account, sharing
 one rate limit. A call that starts more than 20 agent runs first reads the five-hour

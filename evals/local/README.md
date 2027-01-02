@@ -249,3 +249,74 @@ Completed empty reviews without a rationale, including those from older
 sheets, appear under `undocumented_empty_reviews`. Neither list contains
 private notes. These lists describe the response independently of correctness.
 A reviewer who reports no findings on a defective case still missed that defect.
+
+## Paired review cases
+
+Use these optional Python 3.11+ fixtures to compare two sets of review
+instructions. There are eight proposals, one valid and one defective per
+task. The original pagination trial and its results stay separate.
+
+| Task | What the independent checks exercise |
+| --- | --- |
+| Fees | Signed rounding, ties and integer precision at large amounts |
+| Labels | Case folding across Unicode code point boundaries and unchanged input |
+| Orders | Repeated transaction amounts, refunds, empty orders and join cardinality |
+| Ranking | A single-use input, repeated keys and stable ordering on ties |
+
+From the repository root, run the qualification and tests before distributing
+any packets. The first command prints the private answer key. The last prints
+only one request, its original source and its proposed change.
+
+```text
+python -m evals.local.review_pairs
+python -m unittest discover -s tests -p test_review_pairs.py
+python -m evals.local.review_pairs --packet p1
+```
+
+The Python snippets include simple assertions. SQLite uses an in-memory
+database and a basic net-balance example. Passing these basic checks alone
+does not qualify a proposal. The independent checks identify five functional
+defects across four proposals. A failure of an embedded assertion aborts
+qualification. The verifier runs only built-in examples. Keep the revision,
+packets, rubric and qualification output fixed during a comparison.
+
+### Run and compare
+
+1. Freeze the instructions for each arm, model, effort, context, budget and
+   stopping rules. Give each fresh reviewer one packet and one instruction
+   set. Withhold the case ID, guide version, answer key and other responses.
+   Distribute each packet once per arm, alternating which arm goes first.
+2. Check claims against the source and independently reproduce examples.
+   Use the labels in `failed` for the corresponding defect only when the
+   trigger, cause and consequence match. Repeated examples of one defect
+   count once. For interacting defects, check each with the other repaired.
+3. For each arm, prepare a Python dictionary with keys `p1` through `p8`.
+   Use `None` if a response was missing or invalid and record the reason
+   separately. Every completed review needs a private evidence note. Use
+   `{"findings": [], "evidence": "…"}` for a justified clean review.
+   A contradicted functional claim on a correct control is a `false_alarm`.
+   Use `confirmed_other` for a verified observation outside the functional
+   rubric, such as quadratic processing, and `unconfirmed` for each distinct
+   unsupported claim. If a valid control has a genuine functional defect,
+   stop and reassess the labels before interpreting results.
+4. Call `compare(before, after)` from `evals.local.review_pairs`. For example,
+   this fictional pair shows why equal hit counts can conceal a regression.
+
+```python
+from evals.local.review_pairs import compare, qualify
+
+before = dict.fromkeys(qualify())
+after = before.copy()
+before["p8"] = {"findings": ["one_pass"], "evidence": "The first pass consumes the iterator."}
+after["p8"] = {"findings": ["tie_order"], "evidence": "Equal scores now sort by descending key."}
+result = compare(before, after)
+assert result["gained"] == ["p8/tie_order"]
+assert result["lost"] == ["p8/one_pass"]
+```
+
+The comparison lists unpaired cases and scores only completed pairs. Report
+the number paired and the number of paired correct controls alongside the
+counts. Zero paired cases gives no comparison. The helper does not judge
+prose, run models or attest blinding. One small trial cannot establish a
+general improvement. These fixtures are public and unsuitable as a secret
+benchmark for reviewers with access to this repository.

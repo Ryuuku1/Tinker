@@ -24,6 +24,8 @@ not already loaded. A delegated reviewer also reads the
    For a fix, trace a failing input against the original expectation and check
    any nearby behavior the request preserves. When tests change, distinguish
    added coverage from a weakened assertion that hides the original failure.
+   If two defects interact, try to isolate each with an example that still
+   fails after the other is fixed. Flag any dependence between the examples.
 3. Return findings with severity, file/line, concrete trigger, consequence and
    supporting evidence. Suggest a focused correction without implementing it.
    Avoid speculative warnings, duplicate findings and style-only noise.
