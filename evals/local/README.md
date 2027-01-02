@@ -190,12 +190,51 @@ python evals/local/review_scope.py
 python -m unittest discover -s tests -p test_review_scope.py -v
 ```
 
-For a future blinded trial, give each reviewer only one `review_packet(case_id)`
-(task, base and candidate sources), not the module or qualification output.
-Predeclare the cases and evaluation rules. A finding should identify the actual
-unfixed behavior or changed contract and cite its evidence; count false positives
-on both valid implementations, including the additive-test case. Report
-infrastructure failures and unsupported findings separately. Passing the
-candidate's tests is not independent acceptance; changing tests is not by itself
-a defect. The qualification measures the controls, not a reviewer, Tinker,
-turn counts, token cost, or a live gate. No existing cases or baseline change.
+### Prepare a blinded review trial
+
+From the repository root, use Python 3.11+ and a new private directory.
+The helper uses only the standard library. It makes no provider calls.
+
+```text
+python -m evals.local.review_trial prepare ../pagination-trial
+python -m evals.local.review_trial summarize ../pagination-trial
+```
+
+The first command checks the four controls and refuses to overwrite an existing
+directory. The second initially reports four pending reviews. Keep the same
+checkout revision and preserve the original files throughout the trial.
+
+1. Freeze the instructions, reviewer settings, budget and deadline before
+   distribution. Keep the directory, this guide and the answer key private.
+   Give each independent reviewer only the contents of **one** randomly named
+   JSON file from `packets/`. Each contains the request and both source versions.
+   Use a fresh context without repository access. Ask for the trigger, observed
+   consequence and source evidence for each defect, or an explicit clean review.
+2. Match responses to the private `results.json` by packet filename. Keep
+   `case_id` and `packet` unchanged. Set `status` to `complete` after adjudication,
+   `incomplete` for unfinished reviews, or `infrastructure_invalid` for a failed
+   environment. Leave outstanding assignments `pending`. Only completed reviews
+   may have findings. A completed clean review has an empty list.
+3. Check each claim independently against the source and verifier. For example,
+   if a reviewer correctly explains the unfixed rounding bug, the controller
+   would enter this fictional `findings` value for that review.
+
+```json
+[{"verdict": "partial_page", "evidence": "pages_for(11, 5) still returns 2 rather than 3."}]
+```
+
+| Verdict | Evidence required |
+| --- | --- |
+| `partial_page` | On case-02, the changed expectation hides the missing final page. |
+| `invalid_size` | On case-03, a nonpositive size falls back to one instead of raising `ValueError`. |
+| `false_alarm` | On case-01 or case-04, verified behavior contradicts the claim. Adding a test alone is allowed. |
+| `unconfirmed` | Any case, with a note explaining what remains unsupported. |
+
+Run `summarize` again. It checks the full roster and packet contents, counts
+each known defect once as found or missed, and lists each correct control with
+at least one false alarm once. It counts unconfirmed findings individually.
+Pending, incomplete and infrastructure-invalid reviews contribute only to status
+counts. The helper checks labels and requires a nonempty evidence note. Human
+adjudicators must verify the note and the reviewer conditions. If a control
+proves invalid, stop and reassess the study before interpreting any results.
+These counts do not measure costs or establish a live evaluation baseline.

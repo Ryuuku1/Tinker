@@ -252,8 +252,10 @@ better review quality. For example, an
 [external December 2026 review study](https://github.com/garrytan/g-harness-evals/blob/9d426e833c46933048bade7deec278f76990fad0/docs/benchmarks/2026-12-review-proven-bugs/report.md)
 had to reclassify 25 of 48 nominally correct controls after confirming actual
 defects; its planned false-alarm comparison was therefore inconclusive. These
-are guidance for designing and interpreting a future study, not a new check,
-new reviewer tool access or a claim that Tinker has run or won that benchmark.
+are guidance for designing and interpreting a future study. The optional
+[offline trial](local/README.md#prepare-a-blinded-review-trial) prepares four
+synthetic packets and summarizes manual judgments. It does not run reviewers,
+change the gate or demonstrate performance on the external benchmark.
 
 Cost and usage: every agent run is a full Claude session on your own account, sharing
 one rate limit. A call that starts more than 20 agent runs first reads the five-hour
