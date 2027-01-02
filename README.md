@@ -247,6 +247,21 @@ add `--model opus` to a few runs of the cases a change aims at when the week all
 
 ### 7. Keep it up to date
 
+Tinker's default branch is now `main`. For an older clone, first check
+`git status -sb` and `git remote -v`. If you are on a clean `master` with
+no local commits, no existing local `main` and the usual Tinker `origin`,
+run these commands once from the clone. Stop if any command fails.
+
+```bash
+git fetch origin --prune
+git branch -m master main
+git branch --set-upstream-to=origin/main main
+git remote set-head origin -a
+```
+
+If you have local work or a custom branch setup, preserve it and check
+your tracking branches before updating. The updater does not rename branches.
+
 ```bash
 python scripts/update.py --dry-run   # fetches, then says what it would pull and reinstall
 python scripts/update.py             # fast-forwards, reinstalls stale apps and refreshes packages

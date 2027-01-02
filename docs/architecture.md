@@ -248,7 +248,7 @@ twice more, and runs a case short in the baseline again at the baseline's own co
 (found by its tree fingerprint, recorded as `baselineTopUp`), so both sides compare
 equal run counts. The learn pass depends on this gate. Live runs measure Claude Code
 only; other hosts keep the observed-evidence process above. The unit tests run in
-GitHub Actions on Windows, Ubuntu and macOS for every push to `master` and every pull
+GitHub Actions on Windows, Ubuntu and macOS for every push to `main` and every pull
 request.
 
 ## Persistence and isolation
