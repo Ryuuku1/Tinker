@@ -397,9 +397,14 @@ from cache metrics when any of its timestamps is missing, malformed or future, o
 its main/helper attribution is inconsistent. Tool-call counts and shares use observed
 lower-bound counts (anonymous tool blocks are not summed across repeated snapshots).
 Malformed JSON, duplicate keys, invalid UTF-8 and nonfinite numbers are rejected;
-unreadable eligible files are flagged. An explicit Claude request with a damaged
-message is an incomplete observation, even if its usage fields are unavailable.
-Missing records cannot be inventoried.
+unreadable eligible files are flagged. Discovery errors (an inaccessible selected root,
+a failed directory listing or unreadable entry metadata) also mark coverage partial
+and are counted in `usage_quality.discovery_errors` without printing paths or claiming
+a number of missing transcripts. Observed totals are preserved; an inaccessible
+root is not evidence that no sessions occurred. Missing optional roots still yield
+empty reports. An explicit Claude request with a damaged message is an incomplete
+observation, even if its usage fields are unavailable. Missing records cannot be
+inventoried.
 Codex counts each compatible
 cumulative thread trajectory once, sums distinct workers under their root session,
 and separates gross input into ordinary, cache-read and cache-write tokens. Ambiguous

@@ -433,32 +433,50 @@ def read_claude_session(files, session, ledger=None, seen=None):
                     session["cost"] += cost
 
 
-def recent(directory, pattern, days, scope=None):
+def scan_recent(directory, pattern, days, scope):
+    """Eligible files and whether the selected root was identified as a directory."""
+    def discovery_error():
+        if scope is not None:
+            scope["discovery_errors"] = scope.get("discovery_errors", 0) + 1
+
     cutoff = time.time() - days * 86400
     found = []
     root = Path(directory)
-    pending = [root] if root.is_dir() else []
-    # Only the selected root may be an alias. Inspect descendants before descending or reading.
+    # Only the selected root may be an alias. Unlike is_dir(), stat() lets
+    # a failed observation be distinguished from an absent optional root.
+    try:
+        if not stat.S_ISDIR(root.stat().st_mode):
+            return [], False
+    except (FileNotFoundError, NotADirectoryError):
+        return [], False
+    except (OSError, ValueError):
+        discovery_error()
+        return [], False
+    pending = [root]
     while pending:
         folder = pending.pop()
         try:
-            children = list(folder.iterdir())
+            for path in folder.iterdir():
+                try:
+                    info = path.lstat()
+                except OSError:
+                    discovery_error()
+                    continue
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    if scope is not None:
+                        scope["skipped_redirected_entries"] = scope.get("skipped_redirected_entries", 0) + 1
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                elif stat.S_ISREG(info.st_mode) and path.match(pattern) and info.st_mtime >= cutoff:
+                    found.append(path)
         except OSError:
-            continue
-        for path in children:
-            try:
-                info = path.lstat()
-            except OSError:
-                continue
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                if scope is not None:
-                    scope["skipped_redirected_entries"] = scope.get("skipped_redirected_entries", 0) + 1
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                pending.append(path)
-            elif stat.S_ISREG(info.st_mode) and path.match(pattern) and info.st_mtime >= cutoff:
-                found.append(path)
-    return sorted(found)
+            discovery_error()
+    return sorted(found), True
+
+
+def recent(directory, pattern, days, scope=None):
+    return scan_recent(directory, pattern, days, scope)[0]
 
 
 def claude_sessions(directory, days, ledger=None):
@@ -777,8 +795,10 @@ def codex_sessions(directory, days, quality=None):
         session["cache_write"] += write
         session["output"] += output
     if quality is not None:
-        quality.update(observed, partial=any(value for key, value in observed.items() if key != "deduplicated_snapshots"))
+        quality.update(observed, partial=bool(scope.get("discovery_errors")) or
+                       any(value for key, value in observed.items() if key != "deduplicated_snapshots"))
         quality.pop("skipped_redirected_entries", None)
+        quality.pop("discovery_errors", None)
         quality.update(scope)
     return list(groups.values())
 
@@ -809,27 +829,31 @@ def aggregate(sessions, priced):
 
 def build_report(days, claude_dir, codex_dir, display_costs=None):
     scope = {}
-    ledger = claude_ledger(recent(claude_dir, "*.jsonl", days, scope), Path(claude_dir))
+    paths, claude_root_is_dir = scan_recent(claude_dir, "*.jsonl", days, scope)
+    ledger = claude_ledger(paths, Path(claude_dir))
     ledger[3].update(scope)
+    ledger[3]["partial"] |= bool(scope.get("discovery_errors"))
     claude_rows, unpriced = aggregate(claude_sessions(claude_dir, days, ledger), True)
     codex_quality = {}
     codex_rows, _ = aggregate(codex_sessions(codex_dir, days, codex_quality), False)
     return {"days": days, "prices_as_of": PRICES_AS_OF,
             "hosts": [{"host": "claude", "workflows": claude_rows, "unpriced_models": unpriced,
                        "cache": cache_lines(Path(claude_dir), days, ledger, display_costs)
-                       if Path(claude_dir).is_dir() else None,
+                       if claude_root_is_dir else None,
                        "usage_quality": ledger[3]},
                       {"host": "codex", "workflows": codex_rows, "unpriced_models": [], "usage_quality": codex_quality},
                       {"host": "antigravity", "supported": False, "workflows": [], "unpriced_models": []}]}
 
 
-def render_cache(cache, detail, display_costs=None):
+def render_cache(cache, detail, display_costs=None, *, discovery_incomplete=False):
     main, helpers = cache["main"], cache["helpers"]
     out = [f"Cache, main chats ({cache['window']}):"]
     if not main["requests"] and not helpers["requests"]:
-        return out + ["  no requests in the window"]
+        return out + ["  no requests observed in accessible transcripts" if discovery_incomplete
+                      else "  no requests in the window"]
     if not main["requests"]:
-        out.append(f"  no main-chat requests; {helpers['requests']} helper requests in {helpers['threads']} threads, "
+        main_empty = "no main-chat requests observed" if discovery_incomplete else "no main-chat requests"
+        out.append(f"  {main_empty}; {helpers['requests']} helper requests in {helpers['threads']} threads, "
                    f"${helpers['est_usd']:,.2f}")
     else:
         split = main["usd_split"] if display_costs is None else display_costs
@@ -873,9 +897,10 @@ def render(report, cache_detail=False, display_costs=None):
             out.append(f"{host['host']}: not supported (no local transcript format verified)")
             continue
         out.append(f"{host['host']}" + (" (tokens only, no prices)" if host["host"] == "codex" else ""))
+        quality = host.get("usage_quality", {})
+        discovery_errors = quality.get("discovery_errors", 0)
         if host["host"] == "claude":
             out.append(f"Workflows: resolved responses in transcripts changed in the last {report['days']} days.")
-            quality = host.get("usage_quality", {})
             if quality.get("partial"):
                 out.append("Partial observed coverage: ambiguous, invalid, unidentified or untimed observations; not complete spend. Tool and history metrics may be lower bounds.")
             if quality.get("ambiguous_helper_parent_paths"):
@@ -884,7 +909,6 @@ def render(report, cache_detail=False, display_costs=None):
         elif host["host"] == "codex":
             out.append(f"Workflows: observed cumulative counters from transcripts changed in the last {report['days']} days; "
                        "requests are distinct counter changes, not verified provider requests.")
-            quality = host.get("usage_quality", {})
             if quality.get("partial"):
                 out.append("Partial observed coverage: unverifiable snapshots or threads omitted; not complete spend.")
             if quality.get("context_window_limited_threads"):
@@ -895,7 +919,9 @@ def render(report, cache_detail=False, display_costs=None):
                            "only observed compatible pre-event prefixes are counted.")
             if quality.get("deduplicated_snapshots"):
                 out.append(f"Deduplicated {quality['deduplicated_snapshots']} compatible thread snapshot(s).")
-        skipped = host.get("usage_quality", {}).get("skipped_redirected_entries", 0)
+        if discovery_errors:
+            out.append(f"Could not inspect {discovery_errors} transcript location(s); counts cover observed usage only.")
+        skipped = quality.get("skipped_redirected_entries", 0)
         if skipped:
             out.append(f"Skipped {skipped} linked/reparse descendant entries without following them.")
         out.append("| Workflow | Sessions | Requests | Avg context | Output | Est. USD | USD/session |")
@@ -906,11 +932,13 @@ def render(report, cache_detail=False, display_costs=None):
             out.append(f"| {row['workflow']} | {row['sessions']} | {row['requests']} | {row['avg_context'] / 1000:.0f}k "
                        f"| {row['output'] / 1e6:.2f}M | {usd} | {per} |")
         if not host["workflows"]:
-            out.append("(no sessions in the window)")
+            out.append("(no sessions observed in accessible transcripts)" if discovery_errors
+                       else "(no sessions in the window)")
         if host["unpriced_models"]:
             out.append("Unpriced models (tokens counted, no cost): " + ", ".join(host["unpriced_models"]))
         if host.get("cache"):
-            out += [""] + render_cache(host["cache"], cache_detail, display_costs)
+            out += [""] + render_cache(host["cache"], cache_detail, display_costs,
+                                       discovery_incomplete=bool(discovery_errors))
     return "\n".join(out)
 
 
