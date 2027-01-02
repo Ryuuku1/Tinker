@@ -433,3 +433,28 @@ commits and hashes of the record bytes used. `NO_ALERT` (exit 0) means no
 such alert in these records, not a release gate pass or verified provider billing.
 The advisory does not authenticate result JSON, run models, pool top-ups, update
 baselines, or alter evaluation policy.
+
+## Optional coordination study
+
+For a research comparison of team workflows, distinguish successful standalone
+work from a successful combined result. Freeze a consumer-facing check for
+each shared assumption under study (for example units, a default, or ordering).
+Run the same check on the common base, each standalone change and the combined
+result with the same inputs and environment. Count a merge-only regression
+only when that check passed on the base and both standalone changes and failed
+on the combination. Report standalone failures, checks that only apply after
+combination, missing evidence and textual merge conflicts separately.
+
+For example, one fictional shop change includes a 20-cent packaging charge in
+the displayed total of a 125-cent item; the other adds item count to an export
+whose merchandise subtotal must exclude packaging. The changes touch different
+files and pass separately, but the combined export gives 145 rather than
+125 cents if it reads the displayed price. Check that the export still uses the
+merchandise price and that the display still includes packaging. Keep these
+changes ordered around their shared contract as in
+[Slices](../policies/workspace.md#slices); this example does not make them
+eligible for parallel work. [STaLe's controlled interference study](https://arxiv.org/abs/2609.25396v1)
+shows why constructed failures do not estimate real-world prevalence.
+[AsynCodeBench](https://arxiv.org/abs/2609.32662v1) illustrates how whole-task
+test scores and individual dependency checks can diverge. This is optional
+research guidance, not a workflow change or evidence of Tinker performance.
